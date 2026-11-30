@@ -317,3 +317,38 @@ helper with **no arguments** (`""` in sudoers syntax), not general permission to
 and unwritable by the service account. Validate the rule with `visudo -cf` before installing
 it in `/etc/sudoers.d/`. Do not test recovery on an open instrument: it resets the shared
 camera interfaces. Changes to driver code take effect after restarting Voxel.
+
+### Acquisition companions and laser-power telemetry
+
+`manifest.json` holds acquisition status, planned volumes, settings, hardware snapshots and
+dataset locations. Each continuous volume's `scan.json` holds the executed plan, encoder
+position and DAQ-clock time/sample index for each camera exposure marker, validation results,
+and transitions on configured digital input lines (`recorded.readback.digital_events`). Only
+wired/configured inputs are observed; these are not measurements of optical laser output.
+Failed continuous passes can retain `scan_failure.json`. Diagnostic continue-on-error runs
+also write acquisition-level `diagnostics.json`. Operational journals live in the station's
+SQLite records and are associated with acquisition windows; they are not a per-frame power log.
+
+New acquisitions additionally write `laser_power.jsonl` alongside `manifest.json`. The first
+JSON line describes the schema, acquisition ID, clocks and fields. Subsequent sample lines
+contain a laser ID, fresh source-reported power (`source_power_mw`, mW), reference setpoint,
+output percentage, enable states, modulation mode and wavelength where supported. Each line
+includes volume/task/profile/phase context at read start, UTC completion time and monotonic
+start/end times relative to the file's start. Partial failures are null with explicit errors;
+missing readings are never replaced with cached readings or zero. Unchanged readings are
+retained. A footer records acquisition outcome, sample batches and telemetry completion.
+
+Normal laser property streaming waits 0.5 s after reading, giving at most approximately 2 Hz;
+serial I/O and contention slow it down, and only changed values are normally published.
+The companion makes additional read-only queries at a nominal 1 Hz (no overlapping sample
+batches or catch-up bursts); actual read intervals are stored. It never enables a source or
+changes a setpoint. Source-reported power is not calibrated specimen-plane power and is not
+synchronized to camera exposures or TTL gates; digital gating can alias slow software reads.
+Use external photodiode/DAQ measurements when per-exposure optical energy is required.
+
+Telemetry covers the acquisition, including dark frames and pauses, and is finalized on
+completion, cancellation or failure. Local files are flushed after every batch, so partial
+records survive an interrupted process. S3 output is spooled locally and uploaded at
+finalization; failed uploads retain the spool and log its path. Telemetry failures are logged
+without failing image acquisition. Existing datasets are not modified or backfilled. The new
+writer takes effect after the next Voxel service restart.
