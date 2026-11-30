@@ -1,6 +1,9 @@
 from unittest.mock import AsyncMock
 
+import pytest
+
 from vxl.devices.camera.base import SnapshotFrameInfo
+from vxl.instrument import OperationRejectedError
 
 
 async def test_snapshot_builds_metadata_with_current_property_api(opened_instrument, monkeypatch):
@@ -32,3 +35,14 @@ async def test_snapshot_builds_metadata_with_current_property_api(opened_instrum
     assert process.call_args.kwargs["save_path"] is None
     for handle in instrument._hal.lasers.values():
         assert not await handle.props.get_value("is_output_enabled")
+
+
+async def test_stationary_captures_reject_offline_fallback_hardware(opened_instrument):
+    instrument = opened_instrument
+    instrument._hal._device_interfaces["camera_1"] = instrument._hal._device_interfaces["camera_1"].model_copy(
+        update={"is_fallback": True}
+    )
+    with pytest.raises(OperationRejectedError, match="Hardware unavailable: camera_1"):
+        await instrument.snapshot(save_tiff=False)
+    with pytest.raises(OperationRejectedError, match="Hardware unavailable: camera_1"):
+        await instrument.run_snr_diagnostics(num_frames=4, dark_frames=0)

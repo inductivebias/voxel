@@ -542,6 +542,7 @@ class Instrument:
     ) -> AsyncIterator[tuple[list[Channel], list[Illumination], tuple[float, float, float] | None]]:
         """Lock instrument, prepare stationary hardware, and guard ``_snapshot_active``."""
         async with self._lock:
+            self._require_connected_hardware()
             self._ensure_not_busy(action)
             if isinstance(self._activity.value, PreviewActivity):
                 await self._stop_preview()
