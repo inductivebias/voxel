@@ -131,7 +131,13 @@ async def test_instrument_snapshot_and_snr_end_to_end(opened_instrument: Instrum
     assert Path(report.report_path).is_file()
     assert Path(report.metrics_path).is_file()
     assert all(cam.previews == {} for cam in report.cameras.values())
-    assert "Stationary SNR, Photobleaching" in opened_instrument.get_snr_report_html(report.report_id)
+    html_report = opened_instrument.get_snr_report_html(report.report_id)
+    assert "Stationary SNR, Photobleaching" in html_report
+    assert "@ ? mW" not in html_report
+    metrics = json.loads(Path(report.metrics_path).read_text(encoding="utf-8"))
+    laser_meta = next(iter(metrics["lasers"].values()))
+    assert laser_meta["source_power_setpoint_mw"] is not None
+    assert "output_level_percent" in laser_meta
 
 
 def test_stationary_snr_dark_fallbacks_and_bleach_accuracy() -> None:
