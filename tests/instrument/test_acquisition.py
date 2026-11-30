@@ -1,4 +1,5 @@
 import asyncio
+import json
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
@@ -125,6 +126,10 @@ async def test_acquisition_manifest_tracks_completed_dataset(
     assert location.path == str(tmp_path / "data/run/volumes/000001/single_gfp/gfp.ome.zarr")
     assert persisted.state_snapshot == instrument.state.value.model_dump(mode="json")
     assert (tmp_path / "data/run/manifest.json").is_file()
+    power_rows = [json.loads(line) for line in (tmp_path / "data/run/laser_power.jsonl").read_text().splitlines()]
+    assert power_rows[0]["acquisition_id"] == str(started.id)
+    assert any(row["type"] == "sample" for row in power_rows)
+    assert power_rows[-1]["acquisition_status"] == "completed"
     assert not (tmp_path / "data/run/record.json").exists()
     assert not writer.released
     assert isinstance(instrument.activity.value, IdleActivity)

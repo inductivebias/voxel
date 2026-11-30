@@ -68,6 +68,7 @@ from .errors import (
     ViolationLoc,
 )
 from .jog import StageJog
+from .laser_telemetry import LaserPowerRecorder
 from .metadata import ExperimentMetadata, resolve_metadata_class
 from .planning import resolve_xy, resolve_z
 from .scanning import ContinuousPass, plan_continuous_pass
@@ -1750,7 +1751,29 @@ class Instrument:
     async def _execute_acquisition(self, manifest: AcquisitionManifest) -> None:
         """Execute every volume in a running manifest and finalize the acquisition."""
         diagnostics: list[dict[str, Any]] = []
+
+        def telemetry_context() -> dict[str, Any]:
+            activity = self._activity.value
+            active = activity.acquisition if isinstance(activity, CaptureActivity) else None
+            if active is None:
+                return {"activity": activity.kind}
+            volume = manifest.volumes[active.volume_index]
+            return {
+                "volume_index": active.volume_index,
+                "task": volume.task,
+                "profile": volume.profile,
+                "phase": active.phase,
+            }
+
+        telemetry = LaserPowerRecorder(
+            self._system.resolve_storage(manifest.storage).target / "laser_power.jsonl",
+            self._hal.lasers,
+            self._hal.device_interfaces,
+            acquisition_id=str(manifest.id),
+            context=telemetry_context,
+        )
         try:
+            await telemetry.start()
             for volume_index in range(len(manifest.volumes)):
                 try:
                     manifest = await self._execute_volume(manifest, volume_index)
@@ -1799,6 +1822,7 @@ class Instrument:
                 logger.exception("Failed to persist failure for acquisition %s", manifest.id)
             logger.exception("Acquisition aborted")
         finally:
+            await telemetry.stop(status=str(manifest.status))
             # Keep each camera's writer ring resident across acquisitions so subsequent runs reuse
             # its workers and shared memory unless the batch geometry changes (or the instrument closes).
             if not self._cleanup_errors:
