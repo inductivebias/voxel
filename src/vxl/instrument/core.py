@@ -389,10 +389,6 @@ class Instrument:
                 for camera in self._hal.cameras.values():
                     self.fov.add_triggers(camera.frame_area_um)
                 await self._apply_profile(self._active_profile_id.value)
-                # Start warming imaging sources without waiting or permitting output.
-                await _gather_hardware(
-                    *(self._hal.lasers[uid].call("source_enable", wait=False) for uid in self._imaging_laser_ids())
-                )
                 for cam_id, camera in self._hal.cameras.items():
                     await self._subscribe_camera(cam_id, camera)
                 await self.profile_fovs.refresh()
@@ -432,6 +428,13 @@ class Instrument:
             await self._history.clear()
         if errors := [result for result in results if isinstance(result, BaseException)]:
             raise BaseExceptionGroup("Instrument shutdown failed", errors)
+
+    def _require_connected_hardware(self) -> None:
+        offline = sorted(uid for uid, interface in self._hal.device_interfaces.items() if interface.is_fallback)
+        if offline:
+            raise OperationRejectedError(
+                f"Hardware unavailable: {', '.join(offline)}. Power on the devices and reopen the instrument."
+            )
 
     async def start_preview(self) -> None:
         """Start preview for the preview channels."""
@@ -761,6 +764,7 @@ class Instrument:
         Capture the requested tasks, or all tasks if omitted, in traversal order. Validate camera storage
         access before creating the acquisition record; progress is published through ``activity``.
         """
+        self._require_connected_hardware()
         storage = request.storage
         # Snapshot state and enter the capture activity in one locked transition, so an edit cannot commit
         # between planning and freezing the run state. The lock is released before preflight and capture; the
@@ -923,7 +927,7 @@ class Instrument:
         for node_id, devices in groups:
             for device_id, config in devices.items():
                 interface = interfaces.get(device_id)
-                if config.autosave == "*" or interface is None:
+                if config.autosave == "*" or interface is None or interface.is_fallback:
                     continue
                 loc: ViolationLoc = ("hal", "devices", device_id, "autosave")
                 if node_id is not None:
@@ -941,6 +945,8 @@ class Instrument:
         return violations
 
     def _profile_interface_violations(self, interfaces: Mapping[str, DeviceInterface]) -> list[Violation]:
+        interfaces = {uid: interface for uid, interface in interfaces.items() if not interface.is_fallback}
+        offline = {uid for uid, interface in self._hal.device_interfaces.items() if interface.is_fallback}
         violations = []
         for profile_id, profile in self._store.value.imaging.profiles.items():
             profile_loc = ("state", "imaging", "profiles", profile_id)
@@ -955,7 +961,7 @@ class Instrument:
                         )
                     )
 
-            for device_id, props in profile.props.items():
+            for device_id, props in ((uid, props) for uid, props in profile.props.items() if uid not in offline):
                 interface = interfaces.get(device_id)
                 if interface is None:
                     violations.append(
@@ -985,7 +991,9 @@ class Instrument:
                             )
                         )
 
-            for device_id, commands in profile.setup.items():
+            for device_id, commands in (
+                (uid, commands) for uid, commands in profile.setup.items() if uid not in offline
+            ):
                 interface = interfaces.get(device_id)
                 if interface is None:
                     violations.append(
@@ -1216,6 +1224,7 @@ class Instrument:
 
     async def _start_preview(self) -> None:
         """Start preview for the preview channels. Caller holds ``self._lock``."""
+        self._require_connected_hardware()
         if not isinstance(self._activity.value, IdleActivity):
             logger.warning("Preview or Acquisition already running")
             return
@@ -1393,6 +1402,13 @@ class Instrument:
 
         async def _apply_device_props(device_id: str, props: Mapping[str, Any]) -> None:
             handle = self._hal.devices[device_id]
+            interface = self._hal.device_interfaces[device_id]
+            if interface.is_fallback:
+                props = {
+                    name: value
+                    for name, value in props.items()
+                    if name in interface.properties and interface.properties[name].access == "rw"
+                }
             if capturing and device_id in self._hal.cameras:
                 props = {
                     name: value
@@ -1448,6 +1464,8 @@ class Instrument:
 
     async def _run_setup_commands(self) -> None:
         for device_id, commands in self.active_profile.setup.items():
+            if self._hal.device_interfaces[device_id].is_fallback:
+                continue
             result = await self._hal.devices[device_id].run_commands(commands)
             if not result.is_ok:
                 failed = sorted(name for name, command_result in result.results.items() if not command_result.is_ok)
@@ -1462,7 +1480,11 @@ class Instrument:
     async def _autosave_properties(self, device_id: str, results: PropResults) -> None:
         """Persist selected user edits only; workflow writes use device handles directly."""
         selection = self._hal.topology.device_configs[device_id].autosave
-        if not selection or device_id not in self._settable_devices():
+        if (
+            not selection
+            or device_id not in self._settable_devices()
+            or self._hal.device_interfaces[device_id].is_fallback
+        ):
             return
         interface = self._hal.device_interfaces[device_id]
         updates = {

@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from serial.tools import list_ports
 
 pytest.importorskip("zaber_motion", reason="needs the vxl-drivers `zaber` extra")
 
@@ -398,10 +399,9 @@ def test_zaber_hub_detects_devices_by_serial_and_reserves_each_axis_once(
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
-        ({}, "exactly one of port or host"),
         (
             {"port": "/dev/zaber", "host": "zaber-12345.local"},
-            "exactly one of port or host",
+            "at most one of port or host",
         ),
         ({"port": ""}, "port must not be empty"),
         ({"host": ""}, "host must not be empty"),
@@ -1499,3 +1499,40 @@ def test_zaber_setting_and_command_accessors(controller):
     assert axis.command("get pos") == "250000"
     axis.close()
     hub.close()
+
+
+def test_zaber_network_discovery_deduplicates_services(monkeypatch):
+    monkeypatch.setattr(list_ports, "comports", list)
+    monkeypatch.setattr(
+        zaber.Tools,
+        "discover_tcp_devices",
+        lambda **_kw: [
+            SimpleNamespace(serial_number=77, address="10.0.0.77"),
+            SimpleNamespace(serial_number=77, address="10.0.0.77"),
+        ],
+    )
+    opened = []
+    monkeypatch.setattr(zaber.Connection, "open_tcp", lambda *args: opened.append(args) or "connection")
+    assert zaber.open_zaber_connection(port=None, host=None, tcp_port=55551) == "connection"
+    assert opened == [("10.0.0.77", 55551)]
+
+
+def test_zaber_discovery_rejects_ambiguous_controllers(monkeypatch):
+    monkeypatch.setattr(list_ports, "comports", list)
+    monkeypatch.setattr(
+        zaber.Tools,
+        "discover_tcp_devices",
+        lambda **_kw: [
+            SimpleNamespace(serial_number=77, address="10.0.0.77"),
+            SimpleNamespace(serial_number=88, address="10.0.0.88"),
+        ],
+    )
+    with pytest.raises(zaber.ZaberDiscoveryError, match="Expected one Zaber"):
+        zaber.open_zaber_connection(port=None, host=None, tcp_port=55551)
+
+
+def test_axis_selects_only_detected_controller(controller):
+    hub, _, _, _ = controller
+    axis = zaber.ZaberLinearAxis("x", hub=hub, axis_number=1)
+    assert axis.device_serial == 12345
+    axis.close()

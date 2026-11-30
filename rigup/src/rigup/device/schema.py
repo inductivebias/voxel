@@ -184,6 +184,7 @@ class CommandInfo(AttributeInfo):
 
 
 class DeviceInterface(BaseModel):
+    is_fallback: bool = False
     uid: str
     type: str
     commands: dict[str, CommandInfo]

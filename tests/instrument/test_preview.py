@@ -57,7 +57,7 @@ async def test_preview_orders_output_and_preserves_selection_on_reconfiguration(
 ) -> None:
     instrument, events = opened_instrument, preview_operations
     laser = instrument._hal.lasers["laser_488"]
-    assert (await laser.props.get("is_source_enabled")).ok["is_source_enabled"].value
+    assert not (await laser.props.get("is_source_enabled")).ok["is_source_enabled"].value
     await instrument.select_route("excitation_side", "left")
     await instrument.set_preview_channels(["gfp"])
     await instrument.start_preview()

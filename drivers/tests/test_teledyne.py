@@ -1074,3 +1074,73 @@ def test_geometry_replaces_pyvcam_roi_instead_of_appending(binning: int) -> None
         roi = native.rois[0]
         assert (roi.s1, roi.p1, roi.s2, roi.p2) == (x, y, x + w - 1, y + h - 1)
         assert (roi.sbin, roi.pbin) == (binning, binning)
+
+
+def test_automatic_recovery_logs_permission_failure(monkeypatch, tmp_path, caplog):
+    helper = tmp_path / "recovery-helper"
+    helper.touch()
+    monkeypatch.setattr(teledyne.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(teledyne._PVCAM_STATE, "local_claims", 0)
+    monkeypatch.setattr(teledyne, "claimed_pvcam_interfaces", list)
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append((args, kwargs))
+        return SimpleNamespace(returncode=1, stderr="sudo: a password is required", stdout="")
+
+    monkeypatch.setattr(teledyne.subprocess, "run", run)
+    assert not teledyne.try_non_interactive_host_recovery(helper)
+    assert calls[0][0] == ["sudo", "-n", str(helper)]
+    assert calls[0][1]["timeout"] == 30.0
+    assert "a password is required" in caplog.text
+
+
+def test_automatic_recovery_never_runs_with_claimed_camera(monkeypatch, tmp_path):
+    helper = tmp_path / "recovery-helper"
+    helper.touch()
+    monkeypatch.setattr(teledyne._PVCAM_STATE, "local_claims", 0)
+    monkeypatch.setattr(teledyne, "claimed_pvcam_interfaces", lambda: ["pvcamPCIE_0"])
+
+    def run(*_args, **_kwargs):
+        pytest.fail("must not reset a claimed camera")
+
+    monkeypatch.setattr(teledyne.subprocess, "run", run)
+    assert not teledyne.try_non_interactive_host_recovery(helper)
+
+
+def test_discovery_recovers_once_after_device_write_timeouts(monkeypatch, tmp_path):
+    device = FakeDevice(serial=SERIAL, name="pvcamPCIE_0")
+    monkeypatch.setattr(teledyne._PVCAM_STATE, "initialized", False)
+    monkeypatch.setattr(teledyne._PVCAM_STATE, "local_claims", 0)
+    monkeypatch.setattr(teledyne, "PVCAM_CLAIM_DIR", tmp_path)
+    monkeypatch.setattr(teledyne, "list_pvcam_camera_names", lambda **_kw: ["pvcamPCIE_0"])
+    calls = []
+
+    def recover():
+        calls.append("recover")
+        return True
+
+    def open_device(_name):
+        if not calls:
+            raise RuntimeError("PL_ERR_DDI_DEVICE_WRITE_FAILED")
+        return device
+
+    monkeypatch.setattr(teledyne, "try_non_interactive_host_recovery", recover)
+    monkeypatch.setattr(teledyne, "pvcam_runtime", lambda **_kw: None)
+    monkeypatch.setattr(teledyne, "open_pvcam_device", open_device)
+    assert teledyne.discover_camera(SERIAL) is device
+    assert calls == ["recover"]
+
+
+def test_discovery_does_not_reset_for_wrong_serial(monkeypatch):
+    device = FakeDevice(serial="OTHER", name="pvcamPCIE_0")
+    install_devices(monkeypatch, device)
+    monkeypatch.setattr(teledyne._PVCAM_STATE, "initialized", False)
+    monkeypatch.setattr(teledyne._PVCAM_STATE, "local_claims", 0)
+
+    def recover():
+        pytest.fail("a responding camera with another serial does not need a host reset")
+
+    monkeypatch.setattr(teledyne, "try_non_interactive_host_recovery", recover)
+    with pytest.raises(teledyne.KinetixDiscoveryError, match="no PVCAM camera has serial"):
+        teledyne.discover_camera(SERIAL)

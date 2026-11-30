@@ -7,7 +7,7 @@ from typing import ClassVar, cast, final
 import numpy as np
 from vxlib.vector import IVec2D, Vec2D
 
-from rigup import enumerated, numeric, numeric_int
+from rigup import describe, enumerated, numeric, numeric_int
 from vxl.devices.camera.base import (
     BINNING_OPTIONS,
     PIXEL_FMT_TO_DTYPE,
@@ -122,6 +122,7 @@ class SimulatedCamera(Camera):
         self._pixel_format = cast("PixelFormat", pixel_format)
 
     @enumerated(options=["Sensitivity", "Speed", "Dynamic Range", "Sub-Electron"])
+    @describe(label="Sensor Mode")
     def sensor_mode(self) -> str:
         return self._sensor_mode
 

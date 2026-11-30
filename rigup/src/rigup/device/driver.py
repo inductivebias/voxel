@@ -65,6 +65,7 @@ class DeviceController[D: "Device"]:
         # Build interface
         self._interface = DeviceInterface(
             uid=device.uid,
+            is_fallback=getattr(device, "_is_fallback", False),
             type=device.__DEVICE_TYPE__,
             commands={name: cmd.info for name, cmd in self._commands.items()},
             properties=all_properties,

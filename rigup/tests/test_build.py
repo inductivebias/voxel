@@ -289,4 +289,6 @@ class TestFallback:
         assert built["dependent_with_fallback"].value == 11
         assert isinstance(built["wrapper_without_fallback"], _DependentDevice)
         assert built["wrapper_without_fallback"].dependency is built["hub"]
-
+        assert getattr(built["hub"], "_is_fallback", False)
+        assert getattr(built["dependent_with_fallback"], "_is_fallback", False)
+        assert getattr(built["wrapper_without_fallback"], "_is_fallback", False)

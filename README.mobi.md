@@ -283,3 +283,37 @@ python3 scripts/tune_zaber_scan.py \
   --data-root /data/users/cfxuser \
   --apply-best
 ```
+
+### Controller discovery and opening with devices off
+
+Omit `host` and `port` from `vxl_drivers.axes.zaber.ZaberHub.init` to discover a single
+controller over mDNS or a Zaber USB serial port. Omit `device_serial` from each
+`ZaberLinearAxis.init` to use the single detected device. Explicit connection and serial
+settings still work. Discovery refuses ambiguous controllers; axis numbers remain explicit
+because discovery cannot determine which stage is the microscope's X, Y or Z axis.
+
+Known hardware drivers can fall back when a component is unavailable. These substitutes
+are marked `is_fallback` in their device interface, including dependent wrappers. Opening
+keeps hardware-only profile settings intact, skips unsupported fallback settings and setup
+commands, and does not warm or enable laser sources. Preview, snapshots and acquisition
+reject an instrument with fallback devices and identify the unavailable devices. Power on
+missing devices, then close and reopen the instrument to retry connections; the web server
+can keep running. A responding laser can remain disabled by its key until preview requests
+source enable. Turning a key does not automatically begin preview or acquisition.
+
+For camera communication faults, `vxl-pvcam-diagnose --open` tests identity without acquiring
+frames. When interfaces exist but both heads time out, stop camera use before running
+`vxl-pvcam-diagnose --recover --open`. Host driver recovery may require administrator access.
+
+Automatic PVCAM recovery is attempted at most once per camera discovery after an empty
+interface list or failed head communication. It is skipped if a head is already claimed or
+if another serial responds successfully. Recovery runs only the fixed root-owned
+`/usr/local/sbin/voxel-recover-pvcam` helper via `sudo -n`, with a 30-second timeout; failures
+are logged with the helper's error. A missing or unpowered camera still falls back normally.
+
+The service account needs a one-time, administrator-installed sudoers rule allowing that
+helper with **no arguments** (`""` in sudoers syntax), not general permission to run
+`modprobe`, `tee`, or `setpci`. The helper and its parent directory must remain root-owned
+and unwritable by the service account. Validate the rule with `visudo -cf` before installing
+it in `/etc/sudoers.d/`. Do not test recovery on an open instrument: it resets the shared
+camera interfaces. Changes to driver code take effect after restarting Voxel.

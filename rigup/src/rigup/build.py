@@ -87,6 +87,8 @@ def _record_build_result[T](
 ) -> T | BuildError:
     if used_fallback:
         fell_back.add(uid)
+        if obj is not None and hasattr(obj, "__dict__"):
+            obj.__dict__["_is_fallback"] = True
     if obj is not None:
         built[uid] = obj
     if error is not None:
@@ -205,7 +207,7 @@ def build_objects[T](cfgs: BuildGroupSpec, base_cls: type[T] = object) -> BuildO
     return built, errors
 
 
-def _extract_deps_from_init(cfgs: BuildGroupSpec, uid: str, init: Mapping[str, Any]) -> set[str]:
+def _extract_deps_from_init(cfgs: Mapping[str, object], uid: str, init: Mapping[str, Any]) -> set[str]:
     """Extract device UIDs referenced in an init kwargs mapping."""
     deps: set[str] = set()
 
@@ -368,6 +370,9 @@ def _construct_with_fallback[T](
 
     obj, error = _construct(uid, cfg, built, base_cls)
     if error is None or cfg.fallback is None or obj is not None:
+        if obj is not None and hasattr(obj, "__dict__"):
+            dependencies = _extract_deps_from_init(built, uid, cfg.init)
+            obj.__dict__["_is_fallback"] = any(getattr(built[d], "_is_fallback", False) for d in dependencies)
         return obj, error, False
 
     logger.warning(
