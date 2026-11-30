@@ -1914,12 +1914,7 @@ class Instrument:
             )
         return await self._finalize_darkfield_metadata(manifest, volume.profile, tracker)
 
-    async def _execute_acquisition(self, manifest: AcquisitionManifest) -> None:
-        """Execute every volume in a running manifest and finalize the acquisition."""
-        diagnostics: list[dict[str, Any]] = []
-        last_vol = {(vol.task, vol.profile): idx for idx, vol in enumerate(manifest.volumes) if vol.acquire_dark_frames}
-        trackers: dict[tuple[str, str], _DarkfieldTracker] = {}
-
+    def _make_laser_telemetry(self, manifest: AcquisitionManifest) -> LaserPowerRecorder:
         def telemetry_context() -> dict[str, Any]:
             activity = self._activity.value
             active = activity.acquisition if isinstance(activity, CaptureActivity) else None
@@ -1933,13 +1928,20 @@ class Instrument:
                 "phase": active.phase,
             }
 
-        telemetry = LaserPowerRecorder(
+        return LaserPowerRecorder(
             self._system.resolve_storage(manifest.storage).target / "laser_power.jsonl",
             self._hal.lasers,
             self._hal.device_interfaces,
             acquisition_id=str(manifest.id),
             context=telemetry_context,
         )
+
+    async def _execute_acquisition(self, manifest: AcquisitionManifest) -> None:
+        """Execute every volume in a running manifest and finalize the acquisition."""
+        diagnostics: list[dict[str, Any]] = []
+        last_vol = {(vol.task, vol.profile): idx for idx, vol in enumerate(manifest.volumes) if vol.acquire_dark_frames}
+        trackers: dict[tuple[str, str], _DarkfieldTracker] = {}
+        telemetry = self._make_laser_telemetry(manifest)
         try:
             await telemetry.start()
             for volume_index, vol in enumerate(manifest.volumes):
