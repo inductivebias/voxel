@@ -1,12 +1,14 @@
 """Zaber continuous-axis drivers using the Zaber Motion Library ASCII API."""
 
+import logging
 import math
 import threading
 import time
 from collections.abc import Callable
 from typing import Any
 
-from zaber_motion import Units
+from serial.tools import list_ports
+from zaber_motion import Tools, Units
 from zaber_motion.ascii import (
     Axis,
     AxisType,
@@ -18,7 +20,7 @@ from zaber_motion.ascii import (
     TriggerCondition,
 )
 from zaber_motion.ascii import Device as ZaberDevice
-from zaber_motion.exceptions import CommandFailedException, RequestTimeoutException
+from zaber_motion.exceptions import CommandFailedException, MotionLibException, RequestTimeoutException
 
 from rigup import Device, describe
 from vxl.devices.axes.continuous import (
@@ -33,6 +35,7 @@ from vxl.devices.axes.continuous import (
 from vxl.devices.base import DeviceType
 
 DEFAULT_TIMEOUT_S = 2.0
+_LOG = logging.getLogger(__name__)
 _POLL_INTERVAL_S = 0.05
 # Voxel streams every axis property each 0.05 s, and each position read also checks the limits.
 # Limits, speed, and acceleration rarely change, so read each at most once a second; writes made
@@ -99,10 +102,32 @@ class ZaberDiscoveryError(ConnectionError):
 
 def open_zaber_connection(*, port: str | None, host: str | None, tcp_port: int) -> Connection:
     """Open one Zaber ASCII connection over serial or TCP."""
+    if host is None and port is None:
+        # Deduplicate the chain/device-only services advertised by the same controller.
+        try:
+            found = {d.serial_number: d.address for d in Tools.discover_tcp_devices(duration=2000)}
+        except MotionLibException as error:
+            _LOG.warning("Zaber network discovery failed: %s", error)
+            found = {}
+        serial_ports = [
+            p.device
+            for p in list_ports.comports()
+            if "zaber" in (p.manufacturer or "").lower()
+            and str(p.serial_number) not in {str(serial) for serial in found}
+        ]
+        if len(found) + len(serial_ports) != 1:
+            raise ZaberDiscoveryError(
+                f"Expected one Zaber controller; discovered {len(found)} network "
+                f"and {len(serial_ports)} serial controllers"
+            )
+        if found:
+            host = next(iter(found.values()))
+        else:
+            port = serial_ports[0]
     if host is not None:
         return Connection.open_tcp(host, tcp_port)
     if port is None:
-        raise ValueError("provide a Zaber port or host")
+        raise ZaberDiscoveryError("No Zaber connection found")
     return Connection.open_serial_port(port, test_port=True)
 
 
@@ -829,8 +854,8 @@ class ZaberHub(Device[DeviceType]):
         tcp_port: int = Connection.TCP_PORT_DEVICE_ONLY,
         timeout_s: float = DEFAULT_TIMEOUT_S,
     ) -> None:
-        if (port is None) == (host is None):
-            raise ValueError("provide exactly one of port or host")
+        if port is not None and host is not None:
+            raise ValueError("provide at most one of port or host")
         if port is not None and not port.strip():
             raise ValueError("Zaber port must not be empty")
         if host is not None and not host.strip():
@@ -931,7 +956,7 @@ class ZaberLinearAxis(ContinuousAxis):
         uid: str,
         *,
         hub: ZaberHub,
-        device_serial: int,
+        device_serial: int | None = None,
         axis_number: int = 1,
         units: str = "um",
         speed: float | None = None,
@@ -963,6 +988,11 @@ class ZaberLinearAxis(ContinuousAxis):
             raise ValueError("Window and TTL status must use distinct outputs")
         super().__init__(uid=uid, units=units)
         self.hub = hub
+        if device_serial is None:
+            serials = hub.device_serials
+            if len(serials) != 1:
+                raise ZaberDiscoveryError(f"Expected one Zaber device; found: {serials}")
+            device_serial = serials[0]
         self.device_serial = device_serial
         self.axis_number = axis_number
         self._position_unit, self._velocity_unit, self._acceleration_unit = _UNITS[units]

@@ -1,6 +1,7 @@
 """Teledyne Photometrics Kinetix camera driver on PVCAM through the PyVCAM wrapper."""
 
 import fcntl
+import logging
 import math
 import os
 import re
@@ -32,6 +33,8 @@ from vxl.devices.camera.base import (
     TriggerMode,
     TriggerPolarity,
 )
+
+logger = logging.getLogger(__name__)
 
 PVCAM_ROOT = Path("/opt/pvcam")
 PVCAM_RECOVERY_HELPER = Path("/usr/local/sbin/voxel-recover-pvcam")
@@ -344,9 +347,20 @@ def try_non_interactive_host_recovery(helper: Path | None = None, *, retrain_bri
             check=False,
             timeout=30.0,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired) as error:
+        logger.warning("Automatic PVCAM recovery could not complete: %s", error)
         return False
-    return result.returncode == 0
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()[:2000] or f"exit status {result.returncode}"
+        logger.warning(
+            "Automatic PVCAM recovery failed: %s. The Voxel service user needs permission "
+            "to run the root-owned %s helper without an authentication prompt.",
+            detail,
+            target,
+        )
+        return False
+    logger.info("Automatic PVCAM host recovery completed; retrying camera discovery")
+    return True
 
 
 def open_pvcam_device(name: str) -> "PyvcamDevice":
@@ -611,6 +625,7 @@ def discover_camera(serial: str) -> PyvcamDevice:
     with _PVCAM_RUNTIME_LOCK:
         was_initialized = _PVCAM_STATE.initialized
     names = list_pvcam_camera_names()
+    recovery_attempted = not names
     if not names and try_non_interactive_host_recovery():
         pvcam_runtime(reinit=True)
         names = list_pvcam_camera_names(reinit_if_empty=False)
@@ -627,7 +642,8 @@ def discover_camera(serial: str) -> PyvcamDevice:
     with _PVCAM_RUNTIME_LOCK:
         can_reinit = _PVCAM_STATE.local_claims == 0
     if can_reinit and not in_use:
-        recovered = try_non_interactive_host_recovery()
+        # A responding head with another serial is a configuration mismatch, not a host fault.
+        recovered = not recovery_attempted and not found and try_non_interactive_host_recovery()
         if recovered or was_initialized:
             pvcam_runtime(reinit=True)
             retry_names = list_pvcam_camera_names(reinit_if_empty=False)

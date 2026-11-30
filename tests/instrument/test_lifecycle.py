@@ -5,11 +5,13 @@ from pathlib import PurePosixPath
 from types import SimpleNamespace
 
 import pytest
+from vxl_drivers.cameras import teledyne
 from vxl_records import SQLiteRecords, StorageSpec
 from vxlib.reactivity import Cell
 
 from rigup import CommandRequest, DeviceInterface, DeviceProps
 from vxl.devices.laser.simulated import SimulatedLaser
+from vxl.hal.core import _with_simulated_fallbacks
 from vxl.instrument import (
     AcquisitionRequest,
     Activity,
@@ -290,3 +292,29 @@ async def test_acquisition_validates_plan_after_acquiring_lock(instrument: Instr
         assert not acquisition.done()
     with pytest.raises(OperationRejectedError, match="No tasks planned"):
         await acquisition
+
+
+async def test_instrument_opens_with_camera_offline_and_keeps_saved_hardware_settings(instrument, monkeypatch):
+    def unavailable(*_args, **_kwargs):
+        raise ConnectionError("camera is switched off")
+
+    monkeypatch.setattr(teledyne.Kinetix, "__init__", unavailable)
+    cfg = instrument.hardware_config.devices["camera_1"]
+    cfg.target = "vxl_drivers.cameras.teledyne.Kinetix"
+    cfg.init.clear()
+    cfg.autosave = ["sensor_mode", "hardware_only_setting"]
+    profile = next(iter(instrument._store.value.imaging.profiles.values()))
+    profile.props.setdefault("camera_1", {})["hardware_only_setting"] = "preserve me"
+    # HAL's rig config is materialized in the instrument constructor.
+    instrument._hal.rig._config = _with_simulated_fallbacks(instrument.hardware_config)
+    await instrument.open()
+    try:
+        assert instrument.device_interfaces["camera_1"].is_fallback
+        assert profile.props["camera_1"]["hardware_only_setting"] == "preserve me"
+        assert (
+            not (await instrument._hal.lasers["laser_488"].props.get("is_source_enabled")).ok["is_source_enabled"].value
+        )
+        with pytest.raises(OperationRejectedError, match="Hardware unavailable: camera_1"):
+            await instrument.start_preview()
+    finally:
+        await instrument.close()
