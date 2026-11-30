@@ -801,11 +801,15 @@ def render_snr_html_report(
         if stage_xyz_um
         else "Stationary"
     )
-    badges = " ".join(
-        f'<span class="badge badge-laser">{html.escape(lid)}: {info.get("wavelength", "")}nm'
-        f" @ {info.get('power_setpoint_mw', info.get('power_mw', '?'))} mW</span>"
-        for lid, info in laser_summary.items()
-    )
+
+    def _laser_badge(lid: str, info: dict[str, Any]) -> str:
+        pwr = info.get("source_power_setpoint_mw", info.get("power_setpoint_mw", info.get("power_mw", "?")))
+        pct = info.get("output_level_percent")
+        lvl = f" ({pct:g}%)" if isinstance(pct, (int, float)) else ""
+        wl = info.get("wavelength", "")
+        return f'<span class="badge badge-laser">{html.escape(lid)}: {wl}nm @ {pwr} mW{lvl}</span>'
+
+    badges = " ".join(_laser_badge(lid, info) for lid, info in laser_summary.items())
     meta = {"report_id": report_id, "instrument_name": instrument_name, "profile_id": profile_id}
     html_doc = _REPORT_TEMPLATE.substitute(
         **{k: html.escape(v) for k, v in meta.items()},

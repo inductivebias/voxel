@@ -600,23 +600,22 @@ class Instrument:
                 with suppress(Exception):
                     await _gather_hardware(*(ch.camera.capture_frames_raw(0) for ch in chans))
 
-    def _camera_capture_info(self, cam: CameraHandle) -> tuple[tuple[float, float], float]:
+    async def _camera_capture_info(self, cam: CameraHandle) -> tuple[tuple[float, float], float]:
         cam_idx = next((i for i, cid in enumerate(self._hal.topology.detection) if cid == cam.uid), 0)
         sampling = default_camera_sampling_yz(cam.uid, cam_idx)
-        exp_val = m.value if (m := cam.props.cached_model("exposure_time_ms")) is not None else None
+        exp_val = await cam.props.get_value("exposure_time_ms")
         return (sampling.z, sampling.y), float(exp_val) if isinstance(exp_val, (int, float)) else 10.0
 
-    def _laser_summary(self, laser_chans: Sequence[Illumination]) -> dict[str, dict[str, Any]]:
+    async def _laser_summary(self, laser_chans: Sequence[Illumination]) -> dict[str, dict[str, Any]]:
         lasers = self.active_profile.lasers
+        fields = ("wavelength", "source_power_setpoint_mw", "output_level_percent")
+        results = await asyncio.gather(*(ch.laser.props.get(*fields) for ch in laser_chans))
         return {
             ch.uid: {
-                "wavelength": m.value if (m := ch.laser.props.cached_model("wavelength")) is not None else None,
-                "power_setpoint_mw": (
-                    m.value if (m := ch.laser.props.cached_model("power_setpoint_mw")) is not None else None
-                ),
+                **{k: res.ok[k].value if k in res.ok else None for k in fields},
                 "modulation_mode": lasers.get(ch.uid, "software"),
             }
-            for ch in laser_chans
+            for ch, res in zip(laser_chans, results, strict=True)
         }
 
     async def snapshot(self, *, save_tiff: bool = True) -> SnapshotResult:
@@ -636,11 +635,11 @@ class Instrument:
                 "profile_id": profile_id,
                 "timestamp": now.isoformat(),
                 "stage_xyz_um": list(stage_xyz) if stage_xyz is not None else None,
-                "lasers": self._laser_summary(laser_chans),
+                "lasers": await self._laser_summary(laser_chans),
             }
 
             async def _process_one(ch: Channel) -> tuple[str, SnapshotFrameInfo]:
-                px_um, exp_ms = self._camera_capture_info(ch.camera)
+                px_um, exp_ms = await self._camera_capture_info(ch.camera)
                 fname = (
                     f"snapshot_{now:%Y%m%d_%H%M%S}_{profile_id}_{ch.uid}_{ch.camera.uid}"
                     f"{pos_part}_{round(exp_ms)}ms.tif"
@@ -684,7 +683,7 @@ class Instrument:
             out_dir = self._system.store / self.path.stem / "snr_diagnostics" / report_id
 
             async def _analyze_one(ch: Channel) -> tuple[str, CameraSnrAnalysis]:
-                px_um, exp_ms = self._camera_capture_info(ch.camera)
+                px_um, exp_ms = await self._camera_capture_info(ch.camera)
                 return ch.camera.uid, await ch.camera.analyze_snr_buffer(
                     output_dir=str(out_dir),
                     channel_id=ch.uid,
@@ -694,7 +693,7 @@ class Instrument:
                 )
 
             cam_analyses = dict(await _gather_hardware(*(_analyze_one(ch) for ch in chans)))
-            laser_summary = self._laser_summary(laser_chans)
+            laser_summary = await self._laser_summary(laser_chans)
 
         report_path = await asyncio.to_thread(
             render_snr_html_report,
