@@ -160,6 +160,13 @@ export class DeviceHandle {
     this.props.set(name, new Prop(model, info));
   }
 
+  /** Whether the active backend driver is a simulated implementation (configured or fallback). */
+  get isSimulated(): boolean {
+    if (this.interface?.is_fallback) return true;
+    const driver = this.interface?.driver ?? '';
+    return driver.includes('.simulated.') || driver.split('.').at(-1)?.startsWith('Simulated') === true;
+  }
+
   /** Read a property's model and assert its concrete type; `undefined` on mismatch/absence. */
   protected typedProp<T extends AnyPropModel>(name: string, ctor: new (...args: never[]) => T): T | undefined {
     const model = this.getProp(name)?.model;
@@ -172,6 +179,7 @@ export class AxisHandle extends DeviceHandle {
   lowerLimit = $derived.by(() => this.typedProp('lower_limit', NumericModel));
   upperLimit = $derived.by(() => this.typedProp('upper_limit', NumericModel));
   isMoving = $derived.by(() => this.typedProp('is_moving', BoolModel));
+  isHomed = $derived.by(() => this.typedProp('is_homed', BoolModel) ?? this.typedProp('homed', BoolModel));
   jogAvailable = $derived.by(() => this.typedProp('jog_available', BoolModel));
   range = $derived((this.upperLimit?.value ?? 100) - (this.lowerLimit?.value ?? 0));
 

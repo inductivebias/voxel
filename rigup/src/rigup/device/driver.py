@@ -67,6 +67,7 @@ class DeviceController[D: "Device"]:
             uid=device.uid,
             is_fallback=getattr(device, "_is_fallback", False),
             type=device.__DEVICE_TYPE__,
+            driver=f"{type(device).__module__}.{type(device).__qualname__}",
             commands={name: cmd.info for name, cmd in self._commands.items()},
             properties=all_properties,
         )

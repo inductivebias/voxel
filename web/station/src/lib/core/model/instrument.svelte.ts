@@ -278,6 +278,11 @@ export class Instrument {
     void this.#syncMetadataSchema();
   }
 
+  /** Reopen the session in-place to retry any simulated or disconnected hardware. */
+  async refreshConnections(): Promise<void> {
+    await this.#client.post(`${this.#stationBase}/sessions/${encodeURIComponent(this.sessionId)}/refresh`);
+  }
+
   /** Replace every runtime field from one authoritative complete Station session view. */
   applySession(session: SessionView): void {
     if (session.info.id !== this.sessionId) return;

@@ -151,44 +151,58 @@ class Station:
             if state.status is not StationStatus.IDLE:
                 raise RuntimeError(f"station cannot open a session while {state.status}")
 
-            instrument_home = self._instrument_home(instrument_name)
-            if not instrument_home.is_dir():
-                raise FileNotFoundError(f"No instrument '{instrument_name}' under {self.instruments_dir}")
+            return await self._open_instrument_locked(instrument_name, uuid4())
 
-            await self._state.set(StationState(status=StationStatus.OPENING))
-            instrument: Instrument | None = None
-            try:
-                instrument = (
-                    self._instrument_factory(instrument_home, self._records)
-                    if self._instrument_factory is not None
-                    else Instrument.from_path(instrument_home, records=self._records, system=self._config)
-                )
-                await instrument.open()
-                self._instrument = instrument
-                session_id = uuid4()
-                self._session_info = SessionInfo(
-                    id=session_id,
-                    instrument_name=instrument_name,
-                )
-                self._session_teardowns.append(instrument.activity.subscribe(self._refresh_session_view))
-                self._session_teardowns.append(instrument.active_profile_id.subscribe(self._refresh_session_view))
-                self._session_teardowns.append(instrument.preview_channels.subscribe(self._refresh_session_view))
-                self._session_teardowns.append(instrument.stream_revision.subscribe(self._refresh_session_view))
-                self._session_teardowns.append(instrument.fov.subscribe(self._refresh_session_view))
-                self._session_teardowns.append(instrument.state.subscribe(self._refresh_session_view))
-                self._session_teardowns.append(instrument.history.subscribe(self._refresh_session_view))
-                self._session_teardowns.append(instrument.profile_fovs.subscribe(self._refresh_session_view))
-                self._session_teardowns.append(instrument.planned_volumes.subscribe(self._refresh_session_view))
-                self._session_teardowns.append(instrument.default.subscribe(self._refresh_session_view))
-                self._session_teardowns.append(instrument.device_props_updates.subscribe(self._refresh_device_view))
-                self._session_teardowns.append(instrument.preview.subscribe(self._feed.publish_preview))
-                session_view = self._build_session_view(instrument)
-            except BaseException as launch_error:
-                await self._teardown_failed_launch(instrument, launch_error)
-                raise
+    async def refresh_session(self, session_id: UUID) -> SessionInfo:
+        """Close and reopen the active session in-place to retry simulated or disconnected hardware."""
+        async with self._lifecycle_lock:
+            state = self._state.value
+            if state.status is not StationStatus.ACTIVE or state.session is None:
+                raise RuntimeError("station has no active instrument session")
+            if state.session.info.id != session_id:
+                raise RuntimeError(f"instrument session '{session_id}' is not active")
+            instrument_name = state.session.info.instrument_name
+            await self._close_session_locked(session_id)
+            return await self._open_instrument_locked(instrument_name, session_id)
 
-            await self._state.set(StationState(status=StationStatus.ACTIVE, session=session_view))
-            return session_view.info
+    async def _open_instrument_locked(self, instrument_name: str, session_id: UUID) -> SessionInfo:
+        instrument_home = self._instrument_home(instrument_name)
+        if not instrument_home.is_dir():
+            raise FileNotFoundError(f"No instrument '{instrument_name}' under {self.instruments_dir}")
+
+        await self._state.set(StationState(status=StationStatus.OPENING))
+        instrument: Instrument | None = None
+        try:
+            instrument = (
+                self._instrument_factory(instrument_home, self._records)
+                if self._instrument_factory is not None
+                else Instrument.from_path(instrument_home, records=self._records, system=self._config)
+            )
+            await instrument.open()
+            self._instrument = instrument
+            self._session_info = SessionInfo(
+                id=session_id,
+                instrument_name=instrument_name,
+            )
+            self._session_teardowns.append(instrument.activity.subscribe(self._refresh_session_view))
+            self._session_teardowns.append(instrument.active_profile_id.subscribe(self._refresh_session_view))
+            self._session_teardowns.append(instrument.preview_channels.subscribe(self._refresh_session_view))
+            self._session_teardowns.append(instrument.stream_revision.subscribe(self._refresh_session_view))
+            self._session_teardowns.append(instrument.fov.subscribe(self._refresh_session_view))
+            self._session_teardowns.append(instrument.state.subscribe(self._refresh_session_view))
+            self._session_teardowns.append(instrument.history.subscribe(self._refresh_session_view))
+            self._session_teardowns.append(instrument.profile_fovs.subscribe(self._refresh_session_view))
+            self._session_teardowns.append(instrument.planned_volumes.subscribe(self._refresh_session_view))
+            self._session_teardowns.append(instrument.default.subscribe(self._refresh_session_view))
+            self._session_teardowns.append(instrument.device_props_updates.subscribe(self._refresh_device_view))
+            self._session_teardowns.append(instrument.preview.subscribe(self._feed.publish_preview))
+            session_view = self._build_session_view(instrument)
+        except BaseException as launch_error:
+            await self._teardown_failed_launch(instrument, launch_error)
+            raise
+
+        await self._state.set(StationState(status=StationStatus.ACTIVE, session=session_view))
+        return session_view.info
 
     @asynccontextmanager
     async def instrument(self, session_id: UUID) -> AsyncIterator[Instrument]:
