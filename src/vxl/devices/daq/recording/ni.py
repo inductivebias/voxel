@@ -353,11 +353,12 @@ class NiPositionRecorder(PositionRecorder):
     def arm(self, request: RecorderArm) -> None:
         if self._pass is not None:
             raise RuntimeError(f"{self.uid}: a pass is already recording; finish or abort it first")
+        markers = self._markers_for(request)
         lease = self._hub.reserve_input_task(
             self.uid,
-            counters=1 + len(self._markers),
+            counters=1 + len(markers),
             timed_di_lines=self._clock_lines,
-            input_pfis=(self.encoder_a, self._encoder_b, *self._markers.values()),
+            input_pfis=(self.encoder_a, self._encoder_b, *markers.values()),
         )
         recording = _Pass(self.uid, lease, block_samples=self._block_samples, rate_hz=self._rate_hz)
         try:
@@ -397,7 +398,10 @@ class NiPositionRecorder(PositionRecorder):
 
     def _configure(self, recording: _Pass, request: RecorderArm) -> None:
         """Create and commit every task, verify the readbacks, and build the associator."""
+        requested_filter_s = self.filter_s if request.filter_s is None else request.filter_s
         lease = recording.lease
+        markers = self._markers_for(request)
+        marker_items = list(markers.items())
         encoder_a, encoder_b, *marker_terminals = lease.input_pfi_paths
         clock_source = f"/{self._hub.device_name}/di/SampleClock"
 
@@ -414,14 +418,14 @@ class NiPositionRecorder(PositionRecorder):
         encoder.ci_encoder_a_input_term = encoder_a
         encoder.ci_encoder_b_input_term = encoder_b
         for prefix in _ENCODER_FILTERS:
-            _apply_input_filter(encoder, prefix, self.filter_s)
-        synchronized = self.filter_s == 0
+            _apply_input_filter(encoder, prefix, requested_filter_s)
+        synchronized = requested_filter_s == 0
         encoder.ci_encoder_a_input_dig_sync_enable = synchronized
         encoder.ci_encoder_b_input_dig_sync_enable = synchronized
 
         edge_channels: dict[str, CIChannel] = {}
-        for index, (name, counter, terminal) in enumerate(
-            zip(self._markers, lease.counter_paths[1:], marker_terminals, strict=True)
+        for index, ((name, _), counter, terminal) in enumerate(
+            zip(marker_items, lease.counter_paths[1:], marker_terminals, strict=True)
         ):
             task = recording.add_task(f"marker{index}")
             recording.edges[name] = task
@@ -429,7 +433,7 @@ class NiPositionRecorder(PositionRecorder):
             channel.ci_count_edges_term = terminal
             # A marker may observe an encoder terminal for diagnostics. NI shares
             # each PFI's filter and synchronization across counters and rejects conflicts.
-            marker_filter_s = self.filter_s if terminal in (encoder_a, encoder_b) else 0.0
+            marker_filter_s = requested_filter_s if terminal in (encoder_a, encoder_b) else 0.0
             _apply_input_filter(channel, "ci_count_edges_dig_fltr", marker_filter_s)
             channel.ci_count_edges_dig_sync_enable = synchronized if terminal in (encoder_a, encoder_b) else False
             edge_channels[name] = channel
@@ -454,7 +458,7 @@ class NiPositionRecorder(PositionRecorder):
         for task in recording.tasks.values():
             task.control(TaskMode.TASK_COMMIT)
 
-        filters, filter_s, filter_clock_s = _read_encoder_filters(encoder, enabled=self.filter_s > 0)
+        filters, filter_s, filter_clock_s = _read_encoder_filters(encoder, enabled=requested_filter_s > 0)
         rate_hz = clock.timing.samp_clk_rate
         _require(rate_hz == self._rate_hz, f"Sample clock rate was coerced from {self._rate_hz} to {rate_hz} Hz")
         for actual, expected, name in (
@@ -476,7 +480,7 @@ class NiPositionRecorder(PositionRecorder):
         )
 
         recording.associator = PassAssociator(
-            request, list(self._markers), rate_hz=rate_hz, filter_s=filter_s, filter_clock_s=filter_clock_s
+            request, list(markers), rate_hz=rate_hz, filter_s=filter_s, filter_clock_s=filter_clock_s
         )
         recording.readback = {
             "device": self._hub.device_name,
@@ -497,11 +501,11 @@ class NiPositionRecorder(PositionRecorder):
                         else 0.0
                     ),
                 }
-                for name, counter, terminal in zip(
-                    self._markers, lease.counter_paths[1:], marker_terminals, strict=True
+                for (name, _), counter, terminal in zip(
+                    marker_items, lease.counter_paths[1:], marker_terminals, strict=True
                 )
             },
-            "filter_requested_s": self.filter_s,
+            "filter_requested_s": requested_filter_s,
             "filter_s": filter_s,
             "filter_clock_s": filter_clock_s,
             "filters": filters,

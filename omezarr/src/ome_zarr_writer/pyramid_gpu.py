@@ -23,6 +23,10 @@ from ome_zarr_writer.preprocess import (
     _grid_3d,
 )
 
+# Numba logs routine CUDA allocation/deallocation at INFO for every frame.
+# Keep driver warnings and errors while avoiding a flooded camera log feed.
+logging.getLogger("numba.cuda.cudadrv.driver").setLevel(logging.WARNING)
+
 log = logging.getLogger(__name__)
 
 _BLOCK_MODES: dict[DownscaleType, int] = {DownscaleType.MEAN: 0, DownscaleType.MAX: 1, DownscaleType.MIN: 2}

@@ -367,7 +367,7 @@ def filter_and_bin_2d(
     if bin_y == 1 and bin_x == 1 and pf == PreFilterType.NONE:
         return frame
     return filter_and_bin_volume(
-        frame[np.newaxis, ...],
+        np.ascontiguousarray(frame).reshape((1, *frame.shape)),
         bin_y=bin_y,
         bin_x=bin_x,
         pre_filter=pf,
