@@ -17,10 +17,23 @@ GeneratorState = Literal["fresh", "ready", "running"]
 _PORTS_ADAPTER = TypeAdapter(dict[str, str])
 
 
+class GenerationCountDiscrepancy(BaseModel, frozen=True):
+    """Unconfirmed one-cycle shortfall; the caller must reconcile independent recordings."""
+
+    generated: int = Field(ge=0)
+    expected: int = Field(gt=0)
+    samples_per_cycle: int = Field(gt=0)
+
+    @property
+    def message(self) -> str:
+        return f"AO generated {self.generated} samples per channel, expected {self.expected}"
+
+
 class EdgeDivision(BaseModel, frozen=True):
     """One edge-paced run: play ``cycles`` cycles, each after ``divider`` rising edges on the edge source,
     the first after ``initial_delay`` edges."""
 
+    filter_s: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     cycles: int = Field(ge=1, le=2**32 - 1)
     divider: int = Field(ge=4, le=2**32 - 1)
     initial_delay: int = Field(ge=2, le=2**32 - 1)
@@ -127,10 +140,12 @@ class SignalGeneratorController(DeviceController["SignalGenerator"]):
         self._state = "ready"
 
     @describe(label="Wait Until Done", desc="Block until the current finite generation completes")
-    async def wait_until_done(self, timeout_s: float) -> None:
+    async def wait_until_done(
+        self, timeout_s: float, *, reconcile_count: bool = False
+    ) -> GenerationCountDiscrepancy | None:
         if self._state != "running":
             raise RuntimeError(f"wait_until_done requires running state, got {self._state}")
-        await self._run_sync(self.device.wait_until_done, timeout_s)
+        return await self._run_sync(self.device.wait_until_done, timeout_s, reconcile_count=reconcile_count)
 
 
 class SignalGenerator(Device):
@@ -234,7 +249,7 @@ class SignalGenerator(Device):
         """
 
     @abstractmethod
-    def wait_until_done(self, timeout_s: float) -> None:
+    def wait_until_done(self, timeout_s: float, *, reconcile_count: bool = False) -> GenerationCountDiscrepancy | None:
         """Block until the current finite acquisition completes.
 
         Only valid after ``start(repeat=N)`` or ``start_paced`` — raises ``RuntimeError``
@@ -242,6 +257,10 @@ class SignalGenerator(Device):
         task was never started). Raises on timeout via the underlying driver. Drivers
         that count generated samples also raise ``RuntimeError`` when the run did not
         play exactly the requested number of cycles.
+
+        With ``reconcile_count=True``, an edge-paced driver's one-cycle shortfall may
+        be returned instead. The caller must verify complete electrical triggers and
+        camera capture before treating it as a warning. Other mismatches still raise.
         """
 
     def resolve_signals(self, signals: Signals) -> dict[str, np.ndarray]:
@@ -300,8 +319,11 @@ class SignalGeneratorHandle(DeviceHandle["SignalGenerator"]):
     async def stop(self) -> None:
         await self.call("stop")
 
-    async def wait_until_done(self, timeout_s: float) -> None:
-        await self.call("wait_until_done", timeout_s)
+    async def wait_until_done(
+        self, timeout_s: float, *, reconcile_count: bool = False
+    ) -> GenerationCountDiscrepancy | None:
+        value = await self.call("wait_until_done", timeout_s, reconcile_count=reconcile_count)
+        return GenerationCountDiscrepancy.model_validate(value) if value is not None else None
 
     async def get_loaded(self) -> Signals | None:
         val = await self.props.get_value("loaded")

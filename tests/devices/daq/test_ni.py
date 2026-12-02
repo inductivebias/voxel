@@ -370,6 +370,28 @@ class TestNiSignalGeneratorEdgePacing:
         with pytest.raises(RuntimeError, match="expected 400"):
             generator.wait_until_done(timeout_s=2.0)
 
+    @pytest.mark.parametrize("generated", [100, 150, 200, 400])
+    def test_reconciliation_only_defers_one_whole_cycle_shortfall(self, monkeypatch, generated):
+        monkeypatch.setattr(ni, "time", _FakeClock())
+        generator, fake = _set_up_ni_generator(monkeypatch, _EDGE_TRIGGER)
+        generator.start_paced(_DIVISION)
+        fake.latest("ao_test_ao").out_stream.total_samp_per_chan_generated = generated
+        if generated == 200:
+            result = generator.wait_until_done(2.0, reconcile_count=True)
+            assert result is not None
+            assert result.model_dump() == {"generated": 200, "expected": 300, "samples_per_cycle": 100}
+        else:
+            with pytest.raises(RuntimeError, match="expected 300"):
+                generator.wait_until_done(2.0, reconcile_count=True)
+
+    def test_reconciliation_does_not_relax_periodic_output(self, monkeypatch):
+        monkeypatch.setattr(ni, "time", _FakeClock())
+        generator, fake = _set_up_ni_generator(monkeypatch, CounterTrigger())
+        generator.start(repeat=4)
+        fake.latest("ao_test_ao").out_stream.total_samp_per_chan_generated = 300
+        with pytest.raises(RuntimeError, match="expected 400"):
+            generator.wait_until_done(2.0, reconcile_count=True)
+
 
 @pytest.mark.parametrize("generated", [300, 400])
 def test_window_gate_uses_finite_counter_with_rising_edge_start_trigger_and_checks_exact_cycles(monkeypatch, generated):

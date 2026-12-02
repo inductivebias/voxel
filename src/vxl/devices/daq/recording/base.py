@@ -35,14 +35,23 @@ class RecorderArm(BaseModel, frozen=True, allow_inf_nan=False):
         spacing: Expected travel between consecutive exposures.
         first_exposure: Inclusive window for the first exposure's position.
         speed: Expected scan speed in axis units per second, for the tolerance.
+        markers: Camera marker names expected during this pass. ``None`` records every configured marker.
     """
 
+    filter_s: float | None = Field(default=None, ge=0)
     origin: float
     edge_spacing: float = Field(gt=0)
     frames: int = Field(ge=1)
     spacing: float = Field(gt=0)
     first_exposure: tuple[float, float]
     speed: float = Field(gt=0)
+    markers: list[str] | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _unique_markers(self) -> Self:
+        if self.markers is not None and len(set(self.markers)) != len(self.markers):
+            raise ValueError("marker names must be unique")
+        return self
 
     @model_validator(mode="after")
     def _ordered_window(self) -> Self:
@@ -352,6 +361,16 @@ class PositionRecorder(Device):
     @describe(label="Input Filter", units="s", desc="Requested encoder input filter width; 0 is unfiltered")
     def filter_s(self) -> float:
         return self._filter_s
+
+    def _markers_for(self, request: RecorderArm) -> dict[str, str]:
+        """Return the configured marker terminals expected by this pass."""
+        names = list(self._markers) if request.markers is None else request.markers
+        unknown = sorted(set(names) - self._markers.keys())
+        if unknown:
+            raise ValueError(f"{self.uid}: unknown exposure markers {unknown}")
+        if not names:
+            raise ValueError(f"{self.uid}: a recording pass needs at least one exposure marker")
+        return {name: self._markers[name] for name in names}
 
     @property
     @abstractmethod

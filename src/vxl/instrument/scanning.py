@@ -89,10 +89,14 @@ def plan_continuous_pass(
             f"the {cycle:g} s cycle and {scan.rearm_margin_s:g} s re-arm margin do not fit between planes "
             f"{z_step / fastest:g} s apart at {scan.speed_tolerance:.0%} above the planned speed"
         )
-    if pacing.filter_s >= edge / (4 * fastest):
-        violations.append(
-            f"the {pacing.filter_s * 1e6:g} us encoder filter rejects the {edge / (4 * fastest) * 1e6:g} us "
-            "encoder transitions at this speed"
+    # Keep the configured width as a ceiling; reserve 75% of the fastest
+    # quadrature phase for filter-clock quantization and transition margin.
+    filter_s = min(pacing.filter_s, edge / (16 * fastest))
+    if filter_s < pacing.filter_s:
+        filter_s = max(
+            v
+            for v in (0.0, 0.1e-6, 0.5e-6, 1e-6, 2.56e-6, 5.12e-6, 10.24e-6, 20.48e-6, 100e-6, 200e-6)
+            if v <= filter_s
         )
 
     window, window_errors = _window_plan(pacing, info, z_start, frames * z_step)
@@ -132,7 +136,12 @@ def plan_continuous_pass(
             f"leaves the scan axis range [{lower:g}, {upper:g}]"
         )
     try:
-        division = EdgeDivision(cycles=frames, divider=max(divider, _MIN_DIVIDER), initial_delay=initial_delay)
+        division = EdgeDivision(
+            cycles=frames,
+            divider=max(divider, _MIN_DIVIDER),
+            initial_delay=initial_delay,
+            filter_s=filter_s if filter_s != pacing.filter_s else None,
+        )
     except ValidationError:
         violations.append(f"{frames} planes of {divider} edges exceed the generator's 32-bit counters")
         division = None

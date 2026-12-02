@@ -124,6 +124,13 @@ The encoder has an unknown initial phase: nominal sample locations are not exact
 position comparisons. `scan.json` records measured exposure locations and validates their
 spacing and counts. A complete capture with spacing, reversal, or first-exposure-position deviations completes with spatial
 warnings, retained in the scan recording and volume manifest and shown in acquisition history.
+For camera-trigger-only profiles, an NI AO status count exactly one waveform short can also
+complete with a warning: all cameras must have finished capture, all FIRE counts must match,
+and each recorded trigger loopback must contain every complete pulse, beginning and ending
+LOW without truncation. The reported/expected sample counts remain in `scan.json` under
+`generation_count`. Missing evidence, other output waveforms, larger or partial-cycle
+shortfalls, excess output, and capture/write/cleanup errors remain failures. This reconciles
+a status-count discrepancy; it does not establish why NI reported the short count.
 Missing/extra exposures, invalid recordings, and capture/write/cleanup
 errors still fail the run in normal mode. A completed volume means the capture finished, not that spatial sampling
 has been independently validated. Existing Z-volume continuous configurations retain their prior behavior;
