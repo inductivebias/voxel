@@ -17,6 +17,7 @@
     type TileOrder,
     type XYMode
   } from '$lib/core/model';
+  import { roundScanEnd } from '$lib/core/model/planning';
   import { prefs } from '$lib/core/prefs';
   import { getSpatialUnit } from '$lib/core/spatial-units';
   import FieldRow from '$lib/features/run/FieldRow.svelte';
@@ -117,7 +118,12 @@
   }
 
   function updateScan(patch: Partial<LineScan>, context: EditContext = {}): void {
-    if (task?.scan) patchTask({ scan: { ...task.scan, ...patch } }, context);
+    if (!task?.scan) return;
+    const scan = { ...task.scan, ...patch };
+    if ('start' in patch || 'end' in patch || 'spacing' in patch) {
+      scan.end = roundScanEnd(scan.start, scan.end, scan.spacing);
+    }
+    patchTask({ scan }, context);
   }
 
   function updateRows(patch: Partial<NonNullable<LineScan['y_stack']>>, context: EditContext = {}): void {
@@ -383,6 +389,7 @@
               {disabled}
             />
           </FieldRow>
+          <p class="text-xs text-fg-muted">End rounds up to the next full sampling step from Start.</p>
           <FieldRow label="Sampling">
             <NumberBox
               value={task.scan.spacing}

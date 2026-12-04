@@ -85,7 +85,7 @@ def test_plan_continuous_pass_reports_every_violation_together() -> None:
     )
 
     assert planned is None
-    reasons = ["not a whole number", "beyond the scan axis", "do not fit between planes", "encoder filter", "leaves"]
+    reasons = ["not a whole number", "beyond the scan axis", "do not fit between planes", "leaves"]
     for reason in reasons:
         assert any(reason in violation for violation in violations), f"missing {reason!r} in {violations}"
 
@@ -228,3 +228,21 @@ def test_plan_continuous_pass_accounts_for_s_curve_ramptime_and_clears_window_be
     ramp = 75.0
     decel_start = planned.end - ramp
     assert decel_start > planned.window[1]
+
+
+def test_fast_scan_automatically_shortens_filter():
+    planned, errors = plan_continuous_pass(
+        z_start=6000,
+        z_step=2.4,
+        frames=833,
+        signals=make_signals("0.1 ms", "2 ms"),
+        scan=SCAN,
+        info=INFO.model_copy(update={"edge_spacing": 0.1}),
+        pacing=PACING.model_copy(update={"filter_s": 200e-6}),
+        limits=(0, 200000),
+        camera_rate_hz=450,
+    )
+    assert not errors
+    assert planned is not None
+    assert planned.division.filter_s is not None
+    assert planned.division.filter_s == pytest.approx(5.12e-6)
