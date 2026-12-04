@@ -3,6 +3,7 @@ import time
 from threading import Event, Thread
 from typing import Any
 
+from rigup import describe
 from vxl.devices.axes.continuous import (
     ContinuousAxis,
     ContinuousScanInfo,
@@ -147,6 +148,7 @@ class SimulatedContinuousAxis(ContinuousAxis):
         self._backlash = 0.0
         self._home = 0.0
         self._is_moving = False
+        self._is_homed = False
         self._movement_thread: Thread | None = None
         self._stop_event = Event()
         self._jog_velocity = 0.0
@@ -229,6 +231,13 @@ class SimulatedContinuousAxis(ContinuousAxis):
     def go_home(self, *, wait: bool = False, timeout_s: float | None = None) -> None:
         """Move to the home position."""
         self.move_abs(self._home, wait=wait, timeout_s=timeout_s)
+        self._is_homed = True
+
+    @property
+    @describe(label="Is Homed", stream=True)
+    def is_homed(self) -> bool:
+        """Whether the axis has been homed."""
+        return self._is_homed
 
     def move_vel(self, velocity: float) -> None:
         """Jog at a signed velocity until stopped, halting at the soft limits like a real controller."""

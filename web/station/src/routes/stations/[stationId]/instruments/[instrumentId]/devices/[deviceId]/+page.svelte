@@ -2,14 +2,15 @@
   import { resolve } from '$app/paths';
   import { page } from '$app/state';
   import { getPageInstrument } from '$lib/context.svelte';
-  import { buildDeviceTopology, resolveDeviceConfig } from '$lib/core/model';
-  import { processDetail, processLabel, roleLabel } from '$lib/features/devices';
+  import { AxisHandle, buildDeviceTopology, resolveDeviceConfig } from '$lib/core/model';
+  import { deviceStatus, hardwareLabel, processDetail, processLabel, roleLabel } from '$lib/features/devices';
   import Properties from '$lib/features/devices/Properties.svelte';
   import { issues } from '$lib/features/issues';
   import { channelHref, deviceHref } from '$lib/navigation';
   import PageHeader from '$lib/shell/PageHeader.svelte';
-  import { LinkChip, JsonView, Section } from '@voxel/kit';
+  import { Badge, Button, LinkChip, JsonView, Section } from '@voxel/kit';
   import { cn } from '@voxel/kit/cn';
+  import { reportFailure } from '@voxel/kit/failures';
   import { displayName } from '@voxel/kit/format';
 
   const selected = getPageInstrument();
@@ -31,6 +32,22 @@
   );
   const autosave = $derived(config?.autosave === '*' ? 'All settings' : config?.autosave?.join(', '));
   const dependencies = $derived([...new Set(entry?.dependencies.map((reference) => reference.deviceId) ?? [])]);
+  const status = $derived(instrument ? deviceStatus(device) : null);
+  const homed = $derived(device instanceof AxisHandle ? device.isHomed?.value : undefined);
+  const hardware = $derived(selected.hal ? hardwareLabel(selected.hal, deviceId, device) : null);
+  const needsReconnect = $derived(Boolean(instrument && (!device || !device.connected || device.isSimulated)));
+
+  let refreshing = $state(false);
+
+  async function reinitialize() {
+    if (!instrument || refreshing) return;
+    refreshing = true;
+    try {
+      await reportFailure(instrument.refreshConnections());
+    } finally {
+      refreshing = false;
+    }
+  }
 </script>
 
 <PageHeader
@@ -41,7 +58,27 @@
     },
     { label: displayName(deviceId) }
   ]}
-/>
+>
+  {#snippet trailing()}
+    {#if homed !== undefined}
+      <Badge tone={homed ? 'success' : 'warning'}>{homed ? 'Homed' : 'Unhomed'}</Badge>
+    {/if}
+    {#if status}
+      <Badge tone={status.tone}>{status.label}</Badge>
+    {/if}
+    {#if needsReconnect}
+      <Button
+        variant="quiet"
+        size="sm"
+        disabled={refreshing || instrument?.busy}
+        onclick={reinitialize}
+        title="Reconnect simulated or disconnected devices"
+      >
+        {refreshing ? 'Re-initializing…' : 'Re-initialize'}
+      </Button>
+    {/if}
+  {/snippet}
+</PageHeader>
 
 {#if selected.hal && entry && config}
   {@const hal = selected.hal}
@@ -68,6 +105,10 @@
       >
         <dt class="text-fg-muted">Role</dt>
         <dd class="min-w-0 text-fg">{roleLabel(hal, deviceId, entry.role, device)}</dd>
+        {#if hardware}
+          <dt class="text-fg-muted">Hardware</dt>
+          <dd class="min-w-0 text-fg">{hardware}</dd>
+        {/if}
         <dt class="text-fg-muted">Runs on</dt>
         <dd class="min-w-0 text-fg">
           {processLabel(entry.nodeId)}

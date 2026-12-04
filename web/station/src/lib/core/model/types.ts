@@ -694,6 +694,8 @@ export interface CommandInfo {
 export interface DeviceInterface {
   uid: string;
   type: string;
+  driver?: string;
+  is_fallback?: boolean;
   commands: Record<string, CommandInfo>;
   properties: Record<string, PropertyInfo>;
 }

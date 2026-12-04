@@ -94,15 +94,81 @@ const ROLE_LABELS: Record<DeviceRole, string> = {
   other: 'Device'
 };
 
+export interface DeviceStatusBadge {
+  label: string;
+  tone: 'neutral' | 'success' | 'warning' | 'danger';
+}
+
+export function deviceStatus(device?: DeviceHandle): DeviceStatusBadge {
+  if (!device || !device.connected) return { label: 'Disconnected', tone: 'danger' };
+  if (device.isSimulated) return { label: 'Simulated', tone: 'warning' };
+  if (device instanceof LaserHandle) {
+    return device.outputEnabled?.value === true
+      ? { label: 'Connected', tone: 'success' }
+      : { label: 'Idle', tone: 'neutral' };
+  }
+  if (device instanceof CameraHandle) {
+    return streaming(device) ? { label: 'Connected', tone: 'success' } : { label: 'Idle', tone: 'neutral' };
+  }
+  return { label: 'Connected', tone: 'success' };
+}
+
+const DRIVER_BRANDS: Record<string, string> = {
+  ObisSource: 'Coherent OBIS',
+  ObisController: 'Coherent OBIS Controller',
+  LuxxSource: 'Omicron LuxX',
+  StradusSource: 'Vortran Stradus',
+  MpbVflSource: 'MPB Communications',
+  MPBVFL: 'MPB Communications',
+  GenesisMxSource: 'Coherent Genesis MX',
+  TeledyneCamera: 'Teledyne',
+  PcoCamera: 'PCO',
+  EGrabberCamera: 'Euresys eGrabber',
+  XimeaCamera: 'XIMEA',
+  ZaberLinearAxis: 'Zaber',
+  ZaberHub: 'Zaber Controller',
+  MMCAxis: 'Micronix MMC',
+  ASIAxis: 'ASI Stage',
+  TigerHub: 'ASI Tiger Controller',
+  FW212C: 'Thorlabs FW212C',
+  NiDaqmx: 'NI-DAQmx',
+  NiSignalGenerator: 'NI-DAQmx Signal Generator',
+  NiPositionRecorder: 'NI-DAQmx Position Recorder'
+};
+
+function stringProp(device: DeviceHandle | undefined, name: string): string | null {
+  const val = device?.getProp(name)?.value;
+  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : null;
+}
+
+/** Human-readable hardware name + model number (e.g. "Coherent OBIS LX 488-150"). */
+export function hardwareLabel(hal: HALConfig, deviceId: string, device?: DeviceHandle): string | null {
+  const cls = driverClass(hal, deviceId);
+  const brand = (cls ? DRIVER_BRANDS[cls] : undefined) ?? cls;
+  if (!brand) return null;
+
+  const model =
+    stringProp(device, 'model') ??
+    stringProp(device, 'identity') ??
+    stringProp(device, 'peripheral_name') ??
+    stringProp(device, 'device_name');
+
+  if (!model) return brand;
+  if (model.toLowerCase().includes(brand.toLowerCase())) return model;
+  return `${brand} ${model}`;
+}
+
 export function roleLabel(hal: HALConfig, deviceId: string, role: DeviceRole, device?: DeviceHandle): string {
   if (role === 'stage') {
     const axis = (['x', 'y', 'z'] as const).find((candidate) => hal.stage[candidate] === deviceId);
     return axis ? `Stage ${stageAxisLabel(hal.stage.labels, axis)}` : ROLE_LABELS.stage;
   }
   if (role !== 'other') return ROLE_LABELS[role];
+  const hw = hardwareLabel(hal, deviceId, device);
+  if (hw) return hw;
   const type = device?.interface?.type;
   if (type && type !== 'generic') return displayName(type);
-  return driverClass(hal, deviceId) ?? ROLE_LABELS.other;
+  return ROLE_LABELS.other;
 }
 
 export function processLabel(nodeId: string | null): string {

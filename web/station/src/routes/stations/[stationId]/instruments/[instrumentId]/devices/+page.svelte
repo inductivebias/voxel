@@ -1,15 +1,23 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
   import { getPageInstrument } from '$lib/context.svelte';
-  import { buildDeviceTopology, groupDevicesByNode } from '$lib/core/model';
+  import { AxisHandle, buildDeviceTopology, groupDevicesByNode } from '$lib/core/model';
   import { type DeviceGrouping, prefs } from '$lib/core/prefs';
-  import { deviceReading, processDetail, processLabel, roleLabel } from '$lib/features/devices';
+  import {
+    deviceReading,
+    deviceStatus,
+    hardwareLabel,
+    processDetail,
+    processLabel,
+    roleLabel
+  } from '$lib/features/devices';
   import { groupDevicesForNavigation } from '$lib/features/devices/groups';
   import { type IssueLevel, issues, issueText, LEVEL_DOT, LEVEL_TONE } from '$lib/features/issues';
   import { deviceHref } from '$lib/navigation';
   import PageHeader from '$lib/shell/PageHeader.svelte';
-  import { Badge, RadioBar, Section } from '@voxel/kit';
+  import { Badge, Button, RadioBar, Section } from '@voxel/kit';
   import { cn } from '@voxel/kit/cn';
+  import { reportFailure } from '@voxel/kit/failures';
   import { displayName } from '@voxel/kit/format';
   import { ArrowRight } from '@voxel/kit/icons';
 
@@ -58,10 +66,32 @@
       level: found.some((condition) => condition.level === 'error') ? 'error' : 'warning'
     };
   }
+  let refreshing = $state(false);
+
+  async function refreshConnections() {
+    if (!instrument || refreshing) return;
+    refreshing = true;
+    try {
+      await reportFailure(instrument.refreshConnections());
+    } finally {
+      refreshing = false;
+    }
+  }
 </script>
 
 <PageHeader items={[{ label: 'Devices' }]}>
   {#snippet trailing()}
+    {#if instrument}
+      <Button
+        variant="quiet"
+        size="sm"
+        disabled={refreshing || instrument.busy}
+        onclick={refreshConnections}
+        title="Reconnect simulated or disconnected devices"
+      >
+        {refreshing ? 'Refreshing…' : 'Refresh connections'}
+      </Button>
+    {/if}
     <span class="text-sm text-fg-muted">Group by</span>
     <RadioBar
       value={grouping}
@@ -83,6 +113,12 @@
           {@const found = instrument ? issues.about({ device: deviceId }) : []}
           {@const reading = device ? deviceReading(device) : null}
           {@const changed = instrument?.divergence.get(deviceId)?.changed.size ?? 0}
+          {@const role = topology.get(deviceId)?.role ?? 'other'}
+          {@const roleText = roleLabel(hal, deviceId, role, device)}
+          {@const hwText = hardwareLabel(hal, deviceId, device)}
+          {@const subtitle = hwText && hwText !== roleText ? `${roleText} · ${hwText}` : roleText}
+          {@const status = instrument ? deviceStatus(device) : null}
+          {@const homed = device instanceof AxisHandle ? device.isHomed?.value : undefined}
           <li class="mx-2">
             <a
               href={deviceHref(selected.params, deviceId)}
@@ -93,10 +129,16 @@
                 {#if reading}
                   <span class="min-w-0 truncate text-sm text-fg-muted tabular-nums">{reading}</span>
                 {/if}
+                {#if homed !== undefined}
+                  <Badge tone={homed ? 'success' : 'warning'}>{homed ? 'Homed' : 'Unhomed'}</Badge>
+                {/if}
+                {#if status}
+                  <Badge tone={status.tone}>{status.label}</Badge>
+                {/if}
               </span>
               <span class="flex min-w-0 items-center gap-2">
                 <span class="min-w-0 flex-1 truncate text-sm text-fg-muted">
-                  {roleLabel(hal, deviceId, topology.get(deviceId)?.role ?? 'other', device)}
+                  {subtitle}
                 </span>
                 {#if changed}
                   {@const summary = `${changed} ${changed === 1 ? 'setting differs' : 'settings differ'} from ${profile}`}
