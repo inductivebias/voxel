@@ -8,8 +8,8 @@ export type JogVector = [x: number, y: number, z: number];
 export type JogSpeed = 'slow' | 'med' | 'fast';
 
 export const JOG_SPEEDS: readonly { id: JogSpeed; label: string; scale: number }[] = [
-  { id: 'slow', label: 'Slow', scale: 1 / 3 },
-  { id: 'med', label: 'Med', scale: 2 / 3 },
+  { id: 'slow', label: 'Slow', scale: 1 / 30 },
+  { id: 'med', label: 'Med', scale: 1 / 3 },
   { id: 'fast', label: 'Fast', scale: 1 }
 ];
 

@@ -33,15 +33,15 @@ test('remapped stage labels route left stick to physical X/Y and right stick to 
   assert.deepEqual(jog([0, 0, 0, -1], SIGNS, 1, xScanLabels), [0, 1, 0]);
 });
 
-test('speed presets scale Slow/Med/Fast cleanly with Fast at 3x Slow', () => {
+test('speed presets retain previous slow as medium and add a tenfold slower setting', () => {
   const [slow, med, fast] = JOG_SPEEDS;
   assert.equal(slow.id, 'slow');
   assert.equal(med.id, 'med');
   assert.equal(fast.id, 'fast');
-  assert.ok(Math.abs(fast.scale / slow.scale - 3) < 1e-12);
-  assert.ok(Math.abs(med.scale / slow.scale - 2) < 1e-12);
-  assert.deepEqual(jog([1, 0, 0, 0], SIGNS, slow.scale), [1 / 3, 0, 0]);
-  assert.deepEqual(jog([0, 0, 0, -1], SIGNS, med.scale), [0, 0, 2 / 3]);
+  assert.ok(Math.abs(fast.scale / slow.scale - 30) < 1e-12);
+  assert.ok(Math.abs(med.scale / slow.scale - 10) < 1e-12);
+  assert.deepEqual(jog([1, 0, 0, 0], SIGNS, slow.scale), [1 / 30, 0, 0]);
+  assert.deepEqual(jog([0, 0, 0, -1], SIGNS, med.scale), [0, 0, 1 / 3]);
 });
 
 test('response curve is slow near center, monotonic, and bounded on diagonals', () => {
