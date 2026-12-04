@@ -36,6 +36,7 @@ from vxlib.schema import FrozenModel
 from rigup import DeviceHandle, DeviceInterface, DeviceProps, PropResults, Result
 from vxl.devices.axes import ContinuousAxisHandle, StepMode, TTLStepperConfig
 from vxl.devices.camera import CameraHandle, CaptureState, SensorROI
+from vxl.devices.camera.base import TriggerMode
 from vxl.devices.daq.clocked import Signals
 from vxl.devices.daq.recording import RecorderArm
 from vxl.hal import HAL, ContinuousScan, HardwareTopology
@@ -2265,11 +2266,19 @@ class Instrument:
         report_progress: bool = True,
     ) -> int:
         total = volume.frames_total if num_frames is None else num_frames
-        signals = self._store.value.imaging.profiles[volume.profile].sync.values()
-        period = max((float(s.duration) + float(s.rest_time) for s in signals), default=1.0)
+        if enable_lasers:
+            signals = self._store.value.imaging.profiles[volume.profile].sync.values()
+            period = max((float(s.duration) + float(s.rest_time) for s in signals), default=1.0)
+            trigger_mode = TriggerMode.ON
+        else:
+            exposures = await asyncio.gather(
+                *(ch.camera.props.get_value("exposure_time_ms") for ch in channels.values())
+            )
+            period = max((float(exposure) / 1000 for exposure in exposures), default=1.0)
+            trigger_mode = TriggerMode.OFF
         for batch_idx in range(math.ceil(total / batch_z)):
             frames = min(batch_z, total - batch_idx * batch_z)
-            await _gather_hardware(*(ch.camera.begin_batch(frames) for ch in channels.values()))
+            await _gather_hardware(*(ch.camera.begin_batch(frames, trigger_mode) for ch in channels.values()))
             if batch_idx == 0 and enable_lasers:
                 await _gather_hardware(
                     *(
@@ -2277,7 +2286,8 @@ class Instrument:
                         for ch in self._profile_lasers(self._store.value.imaging.profiles[volume.profile])
                     )
                 )
-            await self._start_signal_generators(repeat=frames)
+            if enable_lasers:
+                await self._start_signal_generators(repeat=frames)
             try:
                 async with asyncio.timeout(30.0 + 2 * frames * period):
                     while True:
@@ -2286,7 +2296,8 @@ class Instrument:
                             break
                         await asyncio.sleep(0.05)
             finally:
-                await self._stop_signal_generators()
+                if enable_lasers:
+                    await self._stop_signal_generators()
             if report_progress:
                 await self._update_acquisition(manifest, frames_captured=min((batch_idx + 1) * batch_z, total))
         return total

@@ -158,9 +158,9 @@ class CameraHandle(DeviceHandle[Camera]):
         """Free the writer ring (workers + shared memory); the next open_stack re-allocates it cold."""
         await self.call("release_writer")
 
-    async def begin_batch(self, num_frames: int) -> None:
+    async def begin_batch(self, num_frames: int, trigger_mode: TriggerMode = TriggerMode.ON) -> None:
         """Arm and start grabbing num_frames frames in the background. Poll capture_state for completion."""
-        await self.call("begin_batch", num_frames)
+        await self.call("begin_batch", num_frames, trigger_mode)
 
     async def captured_frames(self) -> int:
         """Number of frames collected in the current stack."""
