@@ -18,6 +18,7 @@ from vxl_records import (
 from vxlib.vector import Vec3D
 
 from vxl.devices.camera import CaptureState
+from vxl.devices.camera.base import TriggerMode
 from vxl.hal.topology import AcquisitionGeometry
 from vxl.instrument import (
     AcquisitionRequest,
@@ -45,6 +46,7 @@ class _Writer:
         self.opened_kwargs: list[dict[str, object]] = []
         self.opened_subpaths: list[PurePosixPath] = []
         self.updated_darkfield: list[tuple[PurePosixPath, dict[str, object]]] = []
+        self.batch_triggers: list[tuple[int, TriggerMode]] = []
 
     async def check_writable(self, _storage: StorageSpec) -> None:
         return
@@ -71,8 +73,8 @@ class _Writer:
         _ = storage
         self.updated_darkfield.append((subpath, darkfield))
 
-    async def begin_batch(self, _num_frames: int) -> None:
-        return
+    async def begin_batch(self, num_frames: int, trigger_mode: TriggerMode = TriggerMode.ON) -> None:
+        self.batch_triggers.append((num_frames, trigger_mode))
 
     async def capture_state(self) -> CaptureState:
         return CaptureState.CLOSED if self._closing else CaptureState.DONE
@@ -324,9 +326,9 @@ async def test_stepped_batch_capture_starts_signal_generators_with_finite_batch_
     orig_stop = daq.stop
     orig_begin_batch = writer.begin_batch
 
-    async def begin_batch(frames: int) -> None:
+    async def begin_batch(frames: int, trigger_mode: TriggerMode = TriggerMode.ON) -> None:
         events.append(("batch", frames))
-        await orig_begin_batch(frames)
+        await orig_begin_batch(frames, trigger_mode)
 
     async def start(repeat: int | None = None) -> None:
         events.append(("start", repeat))
@@ -388,6 +390,9 @@ async def test_dark_frame_acquisition_before_and_conditional_after(
         expected_subpaths.append(PurePosixPath("volumes/000001/single_gfp/gfp.ome.zarr/dark/after"))
     assert writer.opened_subpaths == expected_subpaths
     assert writer.opened_kwargs[0]["num_frames"] == count
+    full, rem = divmod(count, 64)
+    expected_dark = [(64, TriggerMode.OFF)] * full + ([(rem, TriggerMode.OFF)] if rem else [])
+    assert writer.batch_triggers == [*expected_dark, (1, TriggerMode.ON), *(expected_dark if expect_after else [])]
 
     vol_df = persisted.volumes[0].darkfield
     assert vol_df is not None
