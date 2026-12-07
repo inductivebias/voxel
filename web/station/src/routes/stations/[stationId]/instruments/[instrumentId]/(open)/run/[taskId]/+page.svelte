@@ -126,8 +126,8 @@
 
   const cameraIds = $derived(instrument ? Object.keys(instrument.hal.detection) : []);
 
-  function cameraSampling(cameraId: string, index: number): CameraSamplingYZ {
-    return task?.scan?.camera_sampling_yz?.[cameraId] ?? defaultCameraSamplingYZ(cameraId, index);
+  function cameraSampling(cameraId: string): CameraSamplingYZ | undefined {
+    return task?.scan?.camera_sampling_yz?.[cameraId];
   }
 
   function updateCameraSampling(
@@ -137,7 +137,7 @@
     context: EditContext = {}
   ): void {
     if (!task?.scan) return;
-    const next = { ...cameraSampling(cameraId, index), ...patch };
+    const next = { ...(cameraSampling(cameraId) ?? defaultCameraSamplingYZ(cameraId, index)), ...patch };
     updateScan({ camera_sampling_yz: { ...task.scan.camera_sampling_yz, [cameraId]: next } }, context);
   }
 
@@ -397,11 +397,11 @@
             />
           </FieldRow>
           {#each cameraIds as cameraId, camIndex (cameraId)}
-            {@const sampling = cameraSampling(cameraId, camIndex)}
+            {@const sampling = cameraSampling(cameraId)}
             <FieldRow label={`${displayName(cameraId)} YZ`}>
               {#each ['y', 'z'] as const as axis (axis)}
                 <NumberBox
-                  value={sampling[axis]}
+                  value={sampling?.[axis]}
                   min={0.001}
                   step={0.001}
                   bigStep={0.01}

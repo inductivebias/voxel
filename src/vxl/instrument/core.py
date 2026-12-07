@@ -1866,10 +1866,8 @@ class Instrument:
         return activity
 
     def _voxel_size_yx(self, volume: PlannedVolume, camera_id: str) -> tuple[float, float] | None:
-        if volume.scan is None:
+        if volume.scan is None or (sampling := volume.scan.resolve_camera_sampling_yz(camera_id)) is None:
             return None
-        cam_idx = next((i for i, cid in enumerate(self._hal.topology.detection) if cid == camera_id), 0)
-        sampling = volume.scan.resolve_camera_sampling_yz(camera_id, cam_idx)
         return (sampling.z, sampling.y)
 
     async def _await_pause_if_requested(self, manifest: AcquisitionManifest, volume_index: int) -> None:
@@ -2648,10 +2646,7 @@ class Instrument:
             final_error = error
             final = {"error": str(error)}
         camera_sampling_yz = (
-            {
-                cam_id: volume.scan.resolve_camera_sampling_yz(cam_id, idx).model_dump()
-                for idx, cam_id in enumerate(self._hal.topology.detection)
-            }
+            {cam_id: sampling.model_dump() for cam_id, sampling in volume.scan.camera_sampling_yz.items()}
             if volume.scan is not None
             else None
         )

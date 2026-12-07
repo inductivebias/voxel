@@ -1,10 +1,9 @@
 import type { AcquisitionTask, Bounds, CameraSamplingYZ, Point2D } from './types';
 
+/** The MOBI oblique rig's reference sampling; seeds the first edit, never applied unless saved on the task. */
 export function defaultCameraSamplingYZ(cameraId: string, index = 0): CameraSamplingYZ {
   const key = cameraId.trim().toLowerCase();
-  return key !== 'cam1' && key !== 'camera_1' && (key.endsWith('2') || key.endsWith('_1') || index === 1)
-    ? { y: 0.293, z: 0.254 }
-    : { y: 0.195, z: 0.169 };
+  return key.endsWith('2') || (!key.endsWith('1') && index === 1) ? { y: 0.293, z: 0.254 } : { y: 0.195, z: 0.169 };
 }
 
 export interface RegionBounds {

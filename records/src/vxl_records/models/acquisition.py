@@ -115,9 +115,12 @@ _DEFAULT_CAM2_YZ = CameraSamplingYZ(y=0.293, z=0.254)
 
 
 def default_camera_sampling_yz(camera_id: str, index: int = 0) -> CameraSamplingYZ:
-    """Return the default (y, z) sampling in µm for a camera."""
+    """Return the MOBI oblique rig's reference (y, z) sampling in µm for a camera; never applied automatically.
+
+    A name ending in 1 or 2 picks that camera; otherwise ``index`` 1 picks camera 2.
+    """
     key = camera_id.strip().lower()
-    if key not in ("camera_1", "cam1") and (key.endswith(("2", "_1")) or index == 1):
+    if key.endswith("2") or (not key.endswith("1") and index == 1):
         return _DEFAULT_CAM2_YZ
     return _DEFAULT_CAM1_YZ
 
@@ -135,9 +138,9 @@ class LineScan(RecordModel):
     target_frame_rate_hz: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     y_stack: YScanRows | None = None
 
-    def resolve_camera_sampling_yz(self, camera_id: str, index: int = 0) -> CameraSamplingYZ:
-        """Return the configured or default (y, z) sampling in µm for ``camera_id``."""
-        return self.camera_sampling_yz.get(camera_id) or default_camera_sampling_yz(camera_id, index)
+    def resolve_camera_sampling_yz(self, camera_id: str) -> CameraSamplingYZ | None:
+        """Return the configured (y, z) sampling in µm, or ``None`` to keep the magnification-derived size."""
+        return self.camera_sampling_yz.get(camera_id)
 
     @model_validator(mode="after")
     def _check_window(self) -> Self:

@@ -17,6 +17,7 @@ from vxl_records import (
     SQLiteRecords,
     StorageSpec,
     VolumeStatus,
+    default_camera_sampling_yz,
 )
 from vxl_records.models.acquisition import YScanRows
 
@@ -914,6 +915,28 @@ async def test_line_scan_writes_camera_sampling_yz_to_open_stack_and_scan_json(
     assert writer.opened_kwargs[0]["voxel_size_yx"] == (0.18, 0.21)
     scan_json = json.loads((tmp_path / "data/run/volumes/000001/single_gfp/scan.json").read_text())
     assert scan_json["camera_sampling_yz"]["camera_1"] == {"y": 0.21, "z": 0.18}
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x"}], indirect=True)
+async def test_line_scan_without_camera_sampling_keeps_magnification_voxel_size(
+    opened_instrument: Instrument,
+    writer: _Writer,
+    tmp_path: Path,
+) -> None:
+    await add_line(opened_instrument)
+    await opened_instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(opened_instrument.wait_acquisition(), timeout=10)
+    assert "voxel_size_yx" not in writer.opened_kwargs[0]
+    scan_json = json.loads((tmp_path / "data/run/volumes/000001/single_gfp/scan.json").read_text())
+    assert scan_json["camera_sampling_yz"] == {}
+
+
+@pytest.mark.parametrize(
+    ("camera_id", "index", "expected_y"),
+    [("camera_1", 1, 0.195), ("cam_1", 0, 0.195), ("cam1", 1, 0.195), ("camera_2", 0, 0.293), ("left", 1, 0.293)],
+)
+def test_default_camera_sampling_yz_names(camera_id: str, index: int, expected_y: float) -> None:
+    assert default_camera_sampling_yz(camera_id, index).y == expected_y
 
 
 @pytest.mark.parametrize("scan_options", [{"axis": "x"}], indirect=True)
