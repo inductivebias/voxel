@@ -148,7 +148,7 @@ class SimulatedContinuousAxis(ContinuousAxis):
         self._backlash = 0.0
         self._home = 0.0
         self._is_moving = False
-        self._is_homed = False
+        self._is_homed = True
         self._movement_thread: Thread | None = None
         self._stop_event = Event()
         self._jog_velocity = 0.0
