@@ -1,7 +1,7 @@
 import asyncio
 import json
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Literal, cast
 
 import pytest
 from ome_zarr_writer import ScaleLevel
@@ -398,8 +398,14 @@ async def test_dark_frame_acquisition_before_and_conditional_after(
     assert vol_df is not None
     assert vol_df["enabled"] is True
     assert vol_df["frames"] == count
-    assert vol_df["before"] == "dark/before.ome.zarr"
-    assert vol_df["after"] == ("dark/after.ome.zarr" if expect_after else None)
+    assert "before" not in vol_df
+    assert "after" not in vol_df
+    ch_df = cast("dict[str, dict[str, object]]", vol_df["channels"])["gfp"]
+    assert ch_df["before"] == "dark/before.ome.zarr"
+    assert ch_df["acquisition_before"] == "volumes/000001/single_gfp/gfp.ome.zarr/dark/before.ome.zarr"
+    assert ch_df["acquisition_after"] == (
+        "volumes/000001/single_gfp/gfp.ome.zarr/dark/after.ome.zarr" if expect_after else None
+    )
     assert len(writer.updated_darkfield) == 1
     assert writer.updated_darkfield[0][0] == PurePosixPath("volumes/000001/single_gfp/gfp")
     assert writer.updated_darkfield[0][1]["after"] == ("dark/after.ome.zarr" if expect_after else None)

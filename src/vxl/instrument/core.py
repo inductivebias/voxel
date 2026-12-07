@@ -116,16 +116,14 @@ class _DarkfieldTracker:
         )
         return rel, acq
 
-    def _base_meta(self, rel_before: str | None, rel_after: str | None) -> dict[str, Any]:
+    def _base_meta(self) -> dict[str, Any]:
         return {
             "enabled": True,
             "frames": self.frames,
             "lasers_off": True,
             "post_scan_threshold_s": self.threshold_s,
             "task_scan_duration_s": self.task_scan_duration_s,
-            "before": rel_before,
             "before_acquired_at": self.before_acquired_at,
-            "after": rel_after,
             "after_acquired_at": self.after_acquired_at,
         }
 
@@ -137,17 +135,18 @@ class _DarkfieldTracker:
             else (None, None)
         )
         return {
-            **self._base_meta(rel_before, rel_after),
+            **self._base_meta(),
+            "before": rel_before,
+            "after": rel_after,
             "acquisition_before": acq_before,
             "acquisition_after": acq_after,
         }
 
     def volume_meta(self, volume_index: int, profile_id: str, channel_ids: Sequence[str]) -> dict[str, Any]:
-        per_channel = {ch_id: self.channel_meta(volume_index, profile_id, ch_id) for ch_id in channel_ids}
-        first_ch = next(iter(per_channel.values()), {})
+        """Shared scalars plus per-channel paths; ``acquisition_*`` paths are relative to the acquisition root."""
         return {
-            **self._base_meta(first_ch.get("before"), first_ch.get("after")),
-            "channels": per_channel,
+            **self._base_meta(),
+            "channels": {ch_id: self.channel_meta(volume_index, profile_id, ch_id) for ch_id in channel_ids},
         }
 
 
