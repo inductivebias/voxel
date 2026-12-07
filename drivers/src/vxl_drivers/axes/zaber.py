@@ -808,16 +808,11 @@ class ZaberContinuousScanner(ContinuousScanner):
             raise RuntimeError(f"Zaber reported {', '.join(sorted(flags))} during the continuous scan")
         return busy
 
-    def _restore(self, *, disarm: bool = True) -> None:
+    def _restore(self) -> None:
         """Restore every snapshotted setting in order, attempting all; raises naming each failure."""
         if self._originals is None:
             return
         failures: list[tuple[str, Exception]] = []
-        if disarm:
-            try:
-                self._disarm_window()
-            except Exception as error:
-                failures.append(("window off", error))
         for name, value in self._originals.items():
             try:
                 self._set_verified(name, value)
@@ -837,7 +832,7 @@ class ZaberContinuousScanner(ContinuousScanner):
                 raise RuntimeError("prepare the continuous scan first")
         state = self._wait_settled("target", target)
         with self._lock:
-            self._restore(disarm=False)
+            self._restore()
         return {**state, "status_poll_timeouts": self._status_timeouts}
 
     def _stop(self) -> None:
@@ -869,7 +864,7 @@ class ZaberContinuousScanner(ContinuousScanner):
                 failures.append(("stop", error))
             else:
                 try:
-                    self._restore(disarm=False)
+                    self._restore()
                 except Exception as error:
                     failures.append(("restore", error))
         try:
