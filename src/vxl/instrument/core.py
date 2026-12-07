@@ -1974,7 +1974,10 @@ class Instrument:
                     )
                 if key in trackers and volume_index == last_vol[key]:
                     manifest = await self._finish_darkfield_group(manifest, vol, trackers[key])
+                paused_at = time.monotonic()
                 await self._await_pause_if_requested(manifest, volume_index)
+                for open_tracker in trackers.values():  # operator pauses are not scan time
+                    open_tracker.scan_started_mono += time.monotonic() - paused_at
             manifest = await self._records.acquisitions.complete_acquisition(manifest.id)
             await self._update_acquisition(manifest)
             logger.info(

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -892,6 +893,45 @@ async def test_xy_scan_pause_then_resume_or_stop(
             VolumeStatus.CANCELLED,
         ]
         assert writer.batches == [2]
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x"}], indirect=True)
+@pytest.mark.usefixtures("writer")
+async def test_pause_time_does_not_count_toward_dark_frame_threshold(
+    opened_instrument: Instrument,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    instrument = opened_instrument
+    await _add_y_stack(instrument, end=200.0)
+    await instrument.update_task(
+        instrument.state.value.plan[0].id, TaskPatch(acquire_dark_frames=True, dark_frame_count=2)
+    )
+    first_started, release_first = asyncio.Event(), asyncio.Event()
+    original_capture = instrument._capture_continuous
+
+    async def gated_capture(*args, **kwargs):
+        if not first_started.is_set():
+            first_started.set()
+            await release_first.wait()
+        return await original_capture(*args, **kwargs)
+
+    finalize = AsyncMock(side_effect=lambda manifest, *_: manifest)
+    monkeypatch.setattr(instrument, "_capture_continuous", gated_capture)
+    monkeypatch.setattr(instrument, "_capture_dark_frames", AsyncMock(return_value="2026-01-01T00:00:00+00:00"))
+    monkeypatch.setattr(instrument, "_finalize_darkfield_metadata", finalize)
+    started_at = time.monotonic()
+    await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(first_started.wait(), timeout=5)
+    await instrument.pause_acquisition()
+    release_first.set()
+    await _wait_paused(instrument)
+    await asyncio.sleep(1.5)
+    await instrument.resume_acquisition()
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=10)
+
+    wall_s = time.monotonic() - started_at
+    assert finalize.await_args is not None
+    assert finalize.await_args.args[2].task_scan_duration_s < wall_s - 1.4
 
 
 @pytest.mark.parametrize("scan_options", [{"axis": "x"}], indirect=True)
