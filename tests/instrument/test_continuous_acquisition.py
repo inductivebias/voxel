@@ -607,7 +607,8 @@ async def test_continuous_progress_uses_first_camera_before_completion(fail: boo
             await run
     else:
         await run
-    assert [call.kwargs["frames_captured"] for call in update.call_args_list] == [5, 10, 15]
+    # A complete pass publishes its final count; a failed one does not.
+    assert [call.kwargs["frames_captured"] for call in update.call_args_list] == [5, 10, 15, *([] if fail else [20])]
     assert all(call.args == (manifest,) for call in update.call_args_list)
     count_b.assert_not_awaited()
 
@@ -953,6 +954,7 @@ async def test_pass_tolerates_only_small_terminal_frame_timeouts(count, moving, 
     )
     if accepted:
         assert await run == {"a": count}
+        assert instrument._update_acquisition.await_args.kwargs == {"frames_captured": count}
     else:
         with pytest.raises(RuntimeError, match=message):
             await run
@@ -969,8 +971,9 @@ def test_shortfall_requires_matching_exposure_evidence(recorded_count):
         warnings=[],
     )
     if recorded_count != 4998:
-        with pytest.raises(RuntimeError, match="exposure records disagree"):
-            _warn_frame_shortfalls(recorded, {"camera_1": 4998}, 5000)
+        # A violation (not a raise) so scan.json is still written before the pass fails.
+        result = _warn_frame_shortfalls(recorded, {"camera_1": 4998}, 5000)
+        assert any("exposure records disagree" in error for error in result.errors)
     else:
         result = _warn_frame_shortfalls(recorded, {"camera_1": 4998}, 5000)
         assert result.errors == [other_error]

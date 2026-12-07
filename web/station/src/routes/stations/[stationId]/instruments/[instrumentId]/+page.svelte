@@ -407,7 +407,8 @@
       const record = await source.startAcquisition({
         storage: store === LOCAL_STORE ? { path } : { path, remote: { store, root, stage } },
         task_ids: taskIds,
-        continue_on_error: ignoreErrors
+        // Unchecked defers to an option armed via POST /acquisition/options.
+        continue_on_error: ignoreErrors || undefined
       });
       lastRunId = record.id;
     } catch (error) {

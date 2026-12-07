@@ -83,15 +83,18 @@ logger = logging.getLogger(__name__)
 def _warn_frame_shortfalls(recorded: RecordedPass, counts: dict[str, int], expected: int) -> RecordedPass:
     """Require independent exposure evidence before accepting a camera timeout."""
     warnings = list(recorded.warnings)
+    violations = list(recorded.violations)
     for camera_id, count in counts.items():
         if len(recorded.frames.get(camera_id, [])) != count:
-            raise RuntimeError(f"{camera_id}: captured {count} frames but exposure records disagree")
+            # A violation, not a raise, so scan.json still keeps the recorder evidence.
+            violations.append(f"{camera_id}: captured {count} frames but exposure records disagree")
+            continue
         warnings.append(f"{camera_id}: expected {expected} exposures, recorded {count}")
         warnings.append(
             f"{camera_id}: retained {count}/{expected} frames after frame timeout; "
             "use scan.json exposure positions to locate missing planes"
         )
-    return recorded.model_copy(update={"warnings": warnings})
+    return recorded.model_copy(update={"warnings": warnings, "violations": violations})
 
 
 def _complete_trigger_loopbacks(recorded: RecordedPass, cameras: set[str], frames: int) -> bool:
@@ -3076,8 +3079,10 @@ class Instrument:
                 )
                 and shortfalls
             ):
+                await self._update_acquisition(manifest, frames_captured=min(shortfalls.values()))
                 return shortfalls
             if not moving and all(state is CaptureState.DONE for state in states):
+                await self._update_acquisition(manifest, frames_captured=planned.division.cycles)
                 return None
             now = loop.time()
             if not moving:
