@@ -159,6 +159,19 @@ def test_stationary_snr_dark_fallbacks_and_bleach_accuracy() -> None:
     one_dark = compute_camera_snr_diagnostics(
         frames, dark_frames=np.full((1, h, w), 50, dtype=np.uint16), camera_id="cam_1_dark"
     )
-    assert one_dark.num_dark_frames == 1
-    assert one_dark.dark_offset_adu == pytest.approx(50.0, abs=0.5)
-    assert one_dark.read_noise_adu == 0.0
+    # One dark frame has no temporal variance, so it falls back to the no-dark estimate.
+    assert one_dark.num_dark_frames == 0
+    assert one_dark.dark_offset_adu == pytest.approx(no_dark.dark_offset_adu)
+    assert one_dark.read_noise_adu == pytest.approx(no_dark.read_noise_adu)
+    assert one_dark.read_noise_adu > 0.0
+
+
+def test_snr_request_rejects_single_dark_frame() -> None:
+    from pydantic import ValidationError  # noqa: PLC0415
+
+    from vxl.web.router import _SnrDiagnosticsRequest  # noqa: PLC0415
+
+    with pytest.raises(ValidationError, match="dark_frames must be 0 or at least 2"):
+        _SnrDiagnosticsRequest(dark_frames=1)
+    assert _SnrDiagnosticsRequest(dark_frames=0).dark_frames == 0
+    assert _SnrDiagnosticsRequest(dark_frames=2).dark_frames == 2

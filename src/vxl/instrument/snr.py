@@ -215,7 +215,7 @@ def _render_masks_overlay_png(
 def _dark_stats(
     mean_proj: np.ndarray, std_detrended: np.ndarray, dark_frames: np.ndarray | None, p1_all: float, p5_all: float
 ) -> tuple[int, float, float, np.ndarray]:
-    if dark_frames is not None and (d_arr := np.asarray(dark_frames)).ndim == 3 and d_arr.shape[0] >= 1:
+    if dark_frames is not None and (d_arr := np.asarray(dark_frames)).ndim == 3 and d_arr.shape[0] >= 2:
         dark_mean, _, read_map, _, _ = _stack_temporal_stats(d_arr)
         return (
             int(d_arr.shape[0]),
@@ -223,6 +223,7 @@ def _dark_stats(
             float(np.median(read_map)),
             np.maximum(mean_proj - dark_mean, np.float32(0.0)),
         )
+    # No usable dark stack (one frame has no temporal variance): estimate from the dimmest signal pixels.
     bg_floor = mean_proj <= p5_all
     read_noise = float(np.median(std_detrended[bg_floor])) if np.any(bg_floor) else 1.0
     return 0, p1_all, read_noise, np.maximum(mean_proj - np.float32(p1_all), np.float32(0.0))
@@ -803,11 +804,13 @@ def render_snr_html_report(
     )
 
     def _laser_badge(lid: str, info: dict[str, Any]) -> str:
-        pwr = info.get("source_power_setpoint_mw", info.get("power_setpoint_mw", info.get("power_mw", "?")))
+        pwr = info.get("source_power_setpoint_mw")
         pct = info.get("output_level_percent")
         lvl = f" ({pct:g}%)" if isinstance(pct, (int, float)) else ""
-        wl = info.get("wavelength", "")
-        return f'<span class="badge badge-laser">{html.escape(lid)}: {wl}nm @ {pwr} mW{lvl}</span>'
+        wl = info.get("wavelength")
+        wl_str = f"{html.escape(str(wl))}nm" if wl is not None else "?nm"
+        pwr_str = f"{html.escape(str(pwr))} mW" if pwr is not None else "? mW"
+        return f'<span class="badge badge-laser">{html.escape(lid)}: {wl_str} @ {pwr_str}{lvl}</span>'
 
     badges = " ".join(_laser_badge(lid, info) for lid, info in laser_summary.items())
     meta = {"report_id": report_id, "instrument_name": instrument_name, "profile_id": profile_id}

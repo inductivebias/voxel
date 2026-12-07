@@ -144,7 +144,8 @@ PIXEL_FMT_TO_VALID_BITS: dict[PixelFormat, ValidBits] = {
 
 BINNING_OPTIONS = [1, 2, 4, 8]
 GPU_BINNING_OPTIONS = [1, 2, 3, 4, 6, 8]
-GPU_BIN_MODE_OPTIONS = [mode.value for mode in BinningMode]
+# SUM is not offered: the kernel keeps uint16 and clips at 65535, and SNR/preview saturation use the raw bit depth.
+GPU_BIN_MODE_OPTIONS = [mode.value for mode in BinningMode if mode is not BinningMode.SUM]
 GPU_FILTER_OPTIONS = [flt.value for flt in PreFilterType]
 GPU_FILTER_SIZE_OPTIONS = [3, 5]
 
@@ -372,6 +373,7 @@ class CameraController(DeviceController["Camera"]):
 
         try:
             if num_frames <= 0:
+                self._diag_buffers.clear()  # a zero-frame call releases frames left by an aborted capture
                 return 0
             self._diag_buffers[slot_key] = await self._run_sync(_grab_all)
             return num_frames

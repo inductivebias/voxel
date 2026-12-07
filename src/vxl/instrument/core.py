@@ -26,7 +26,6 @@ from vxl_records import (
     StorageSpec,
     VolumeStatus,
     VoxelRecords,
-    default_camera_sampling_yz,
 )
 from vxlib.asyncio import settle
 from vxlib.history import Change, HistoryState, UndoHistory
@@ -581,30 +580,53 @@ class Instrument:
         lasers_on: bool = True,
     ) -> None:
         """Arm cameras, optionally gate lasers on, trigger ``num_frames``, and inhibit lasers immediately."""
-        await _gather_hardware(*(ch.camera.arm_capture(num_frames) for ch in chans))
-        captured = False
+        captured = body_failed = False
         try:
+            # Arm inside the try: if one camera fails, the not-captured cleanup frees the ones that armed.
+            await _gather_hardware(*(ch.camera.arm_capture(num_frames) for ch in chans))
             if lasers_on:
                 await _gather_hardware(*(ch.enable_laser_output() for ch in laser_chans))
                 await asyncio.sleep(0.015)  # allow APC laser modulation loop to settle before exposure
             await self._start_signal_generators()
             captured = True
             await _gather_hardware(*(ch.camera.capture_frames_raw(num_frames, slot_key=slot_key) for ch in chans))
+        except BaseException:
+            body_failed = True  # let the original error propagate; cleanup failures below are only logged
+            raise
         finally:
+            laser_error: Exception | None = None
             if lasers_on:
-                with suppress(Exception):
+                try:
                     await self._inhibit_laser_outputs()
-            with suppress(Exception):
+                except Exception as exc:
+                    logger.exception("Failed to inhibit laser outputs after gated capture")
+                    laser_error = exc
+            try:
                 await self._stop_signal_generators()
+            except Exception:
+                logger.exception("Failed to stop signal generators after gated capture")
             if not captured:
                 with suppress(Exception):
                     await _gather_hardware(*(ch.camera.capture_frames_raw(0) for ch in chans))
+            if laser_error is not None and not body_failed:
+                raise laser_error
 
     async def _camera_capture_info(self, cam: CameraHandle) -> tuple[tuple[float, float], float]:
-        cam_idx = next((i for i, cid in enumerate(self._hal.topology.detection) if cid == cam.uid), 0)
-        sampling = default_camera_sampling_yz(cam.uid, cam_idx)
-        exp_val = await cam.props.get_value("exposure_time_ms")
-        return (sampling.z, sampling.y), float(exp_val) if isinstance(exp_val, (int, float)) else 10.0
+        """Return the sample-space (y, x) pixel size in µm and the exposure in ms for a stationary capture.
+
+        A snapshot is not part of a plan, so there is no ``LineScan.camera_sampling_yz`` to resolve; use the
+        magnification-derived size (including hardware binning), as acquisition does when none is configured.
+        """
+        magnification = self._hal.topology.detection[cam.uid].magnification
+        pixel_size, binning, exp_val = await asyncio.gather(
+            cam.pixel_size_um.get(), cam.props.get_value("binning"), cam.props.get_value("exposure_time_ms")
+        )
+        b = int(binning) if isinstance(binning, (int, float)) and binning >= 1 else 1
+        px_um = (pixel_size.y * b / magnification, pixel_size.x * b / magnification)
+        if not isinstance(exp_val, (int, float)):
+            logger.warning("Camera %s returned exposure_time_ms=%r; recording 10 ms", cam.uid, exp_val)
+            return px_um, 10.0
+        return px_um, float(exp_val)
 
     async def _laser_summary(self, laser_chans: Sequence[Illumination]) -> dict[str, dict[str, Any]]:
         lasers = self.active_profile.lasers
@@ -670,29 +692,35 @@ class Instrument:
         """Capture stationary signal/dark frames, compute SNR/bleaching diagnostics, and write ``snr_report.html``."""
         if not 2 <= num_frames <= 256:
             raise OperationRejectedError("num_frames must be between 2 and 256")
-        if not 0 <= dark_frames <= 128:
-            raise OperationRejectedError("dark_frames must be between 0 and 128")
+        if not (dark_frames == 0 or 2 <= dark_frames <= 128):
+            raise OperationRejectedError("dark_frames must be 0 or between 2 and 128")
 
         async with self._stationary_capture("run stationary SNR diagnostics") as (chans, laser_chans, stage_xyz):
             profile_id = self._active_profile_id.value
-            await self._capture_gated_burst(chans, laser_chans, num_frames, slot_key="signal", lasers_on=True)
-            if dark_frames > 0:
-                await self._capture_gated_burst(chans, laser_chans, dark_frames, slot_key="dark", lasers_on=False)
-            now = datetime.datetime.now()
-            report_id = f"snr_{now:%Y%m%d_%H%M%S}_{profile_id}"
-            out_dir = self._system.store / self.path.stem / "snr_diagnostics" / report_id
+            try:
+                await self._capture_gated_burst(chans, laser_chans, num_frames, slot_key="signal", lasers_on=True)
+                if dark_frames > 0:
+                    await self._capture_gated_burst(chans, laser_chans, dark_frames, slot_key="dark", lasers_on=False)
+                now = datetime.datetime.now()
+                report_id = f"snr_{now:%Y%m%d_%H%M%S}_{profile_id}"
+                out_dir = self._system.store / self.path.stem / "snr_diagnostics" / report_id
 
-            async def _analyze_one(ch: Channel) -> tuple[str, CameraSnrAnalysis]:
-                px_um, exp_ms = await self._camera_capture_info(ch.camera)
-                return ch.camera.uid, await ch.camera.analyze_snr_buffer(
-                    output_dir=str(out_dir),
-                    channel_id=ch.uid,
-                    profile_id=profile_id,
-                    pixel_size_um=px_um,
-                    exposure_ms=exp_ms,
-                )
+                async def _analyze_one(ch: Channel) -> tuple[str, CameraSnrAnalysis]:
+                    px_um, exp_ms = await self._camera_capture_info(ch.camera)
+                    return ch.camera.uid, await ch.camera.analyze_snr_buffer(
+                        output_dir=str(out_dir),
+                        channel_id=ch.uid,
+                        profile_id=profile_id,
+                        pixel_size_um=px_um,
+                        exposure_ms=exp_ms,
+                    )
 
-            cam_analyses = dict(await _gather_hardware(*(_analyze_one(ch) for ch in chans)))
+                cam_analyses = dict(await _gather_hardware(*(_analyze_one(ch) for ch in chans)))
+            except BaseException:
+                # Release any signal/dark stack still buffered on a camera (up to GBs per camera).
+                with suppress(Exception):
+                    await _gather_hardware(*(ch.camera.capture_frames_raw(0) for ch in chans))
+                raise
             laser_summary = await self._laser_summary(laser_chans)
 
         report_path = await asyncio.to_thread(

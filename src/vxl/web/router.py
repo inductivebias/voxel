@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket
 from fastapi.responses import HTMLResponse
-from pydantic import AnyWebsocketUrl, BaseModel, Field, ValidationError
+from pydantic import AnyWebsocketUrl, BaseModel, Field, ValidationError, field_validator
 from vxl_records import (
     AcquisitionManifest,
     LogEntry,
@@ -156,6 +156,13 @@ class _SnapshotRequest(BaseModel):
 class _SnrDiagnosticsRequest(BaseModel):
     num_frames: int = Field(default=32, ge=2, le=256)
     dark_frames: int = Field(default=8, ge=0, le=128)
+
+    @field_validator("dark_frames")
+    @classmethod
+    def _no_single_dark_frame(cls, value: int) -> int:
+        if value == 1:
+            raise ValueError("dark_frames must be 0 or at least 2 (one frame gives no read-noise estimate)")
+        return value
 
 
 async def _get_preset(station: Station, preset_id: UUID) -> PresetRecord:
