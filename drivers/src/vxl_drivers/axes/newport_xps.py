@@ -30,18 +30,23 @@ class NewportXpsError(RuntimeError):
 
 
 def _xps_rpc(sock: socket.socket | None, rx: bytearray, cmd: str, timeout_s: float | None) -> tuple[int, str]:
-    if sock is None:
+    if sock is None or sock.fileno() == -1:
         raise ConnectionError("Newport XPS socket is closed")
-    sock.settimeout(timeout_s)
-    sock.sendall(cmd.encode("latin-1"))
-    while (end := rx.find(_EOT)) == -1:
-        if not (chunk := sock.recv(4096)):
-            raise ConnectionError(f"Newport XPS closed connection on {cmd!r}")
-        rx.extend(chunk)
-    code_str, sep, payload = bytes(rx[:end]).decode("latin-1").partition(",")
+    try:
+        sock.settimeout(timeout_s)
+        sock.sendall(cmd.encode("latin-1"))
+        while (end := rx.find(_EOT)) == -1:
+            if not (chunk := sock.recv(4096)):
+                raise ConnectionError(f"Newport XPS closed connection on {cmd!r}")
+            rx.extend(chunk)
+    except OSError:
+        # Drop the socket: a late reply would otherwise be read as the answer to the next command.
+        rx.clear()
+        _xps_close(sock)
+        raise
+    # Void calls may reply "0,EndOfAPI" or "0,,EndOfAPI"; both parse to an empty payload.
+    code_str, _, payload = bytes(rx[:end]).decode("latin-1").partition(",")
     del rx[: end + len(_EOT)]
-    if not sep:
-        raise RuntimeError(f"Malformed XPS reply to {cmd!r}")
     return int(code_str), payload
 
 
@@ -97,10 +102,15 @@ class NewportXpsContinuousScanner(ContinuousScanner):
     def __init__(self, ax: "NewportXpsAxis", info: ContinuousScanInfo, opts: Sequence[float | None]) -> None:
         self._ax, self._info, (self._jmin, self._jmax, self._prescaler) = ax, info, opts
         self._tol, self.originals, self._started = _SCAN_TOL[ax.units], None, False
+        self._ramp_known = self._jmax is not None
         ax.disable_pco(ignore_inactive=True)
 
     @property
     def info(self) -> ContinuousScanInfo:
+        # Without scan_max_jerk_time_s the scan uses the controller's jerk time; read it once the group is initialized.
+        if not self._ramp_known and self._ax.group_status not in _NOT_INIT_STATES:
+            self._info = self._info.model_copy(update={"ramptime_ms": self._ax.sgamma_mm()[3] * 1000.0})
+            self._ramp_known = True
         return self._info
 
     def _orig(self) -> list[float]:
@@ -221,24 +231,17 @@ class NewportXpsAxis(ContinuousAxis):
         self.firmware_version = hub.firmware_version
         self.scale, self.offset_mm, self._home_hw_mm = _UNIT_TO_MM[units], 0.0, 0.0
         self._motion_lock, self._motion_thread, self._motion_error = threading.Lock(), None, None
-        self._motion_rx, self._pending_sgamma, self._scanner = bytearray(), None, None
+        self._motion_rx, self._scanner = bytearray(), None
         self._motion_sock: socket.socket | None = socket.create_connection((hub.host, hub.port), timeout=hub.timeout_s)
         try:
             self._motion_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             s_mm = None if speed is None else speed * self.scale
             a_mm = None if acceleration is None else acceleration * self.scale
-            init_k = (s_mm, a_mm, min_jerk_time_s, max_jerk_time_s)
-            has_k = any(v is not None for v in init_k)
-            if self.group_status in _NOT_INIT_STATES:
-                self._pending_sgamma, jmax = init_k if has_k else None, max_jerk_time_s or 0.0
-            else:
-                sg = self.sgamma_mm()
-                if has_k:
-                    sg = [c if v is None else v for c, v in zip(sg, init_k, strict=True)]
-                    self.set_sgamma(sg)
-                jmax = sg[3]
+            self._kinematics = (s_mm, a_mm, min_jerk_time_s, max_jerk_time_s)
+            if self.group_status not in _NOT_INIT_STATES:
+                self._apply_kinematics()
             if scan_edge_spacing is not None and scan_acceleration is not None and scan_max_speed is not None:
-                r = (scan_max_jerk_time_s if scan_max_jerk_time_s is not None else jmax) * 1000.0
+                r = (scan_max_jerk_time_s or 0.0) * 1000.0
                 s, a, v = scan_edge_spacing, scan_acceleration, scan_max_speed
                 info = ContinuousScanInfo(edge_spacing=s, acceleration=a, max_speed=v, ramptime_ms=r)
                 opts = (scan_min_jerk_time_s, scan_max_jerk_time_s, scan_pco_prescaler)
@@ -259,6 +262,11 @@ class NewportXpsAxis(ContinuousAxis):
     def set_sgamma(self, v: Sequence[float]) -> None:
         p = self.positioner
         self.hub.command(f"PositionerSGammaParametersSet({p},{v[0]:.13g},{v[1]:.13g},{v[2]:.13g},{v[3]:.13g})")
+
+    def _apply_kinematics(self) -> None:
+        """Apply the configured speed/acceleration/jerk times; re-applied after every GroupInitialize."""
+        if any(v is not None for v in self._kinematics):
+            self.set_sgamma([c if v is None else v for c, v in zip(self.sgamma_mm(), self._kinematics, strict=True)])
 
     def disable_pco(self, *, ignore_inactive: bool) -> None:
         err, _ = self.hub.command_raw(f"PositionerPositionCompareDisable({self.positioner})")
@@ -284,6 +292,8 @@ class NewportXpsAxis(ContinuousAxis):
                     self._motion_error = ValueError(m) if err == _ERR_TRAVEL_LIMITS else NewportXpsError(err, m)
             except BaseException as exc:
                 self._motion_error = exc
+            if (exc := self._motion_error) is not None:  # wait=False moves may never call await_movement
+                self.log.warning("XPS motion %r failed: %s", cmd, exc)
 
         with self._motion_lock:
             if self.motion_active:
@@ -324,11 +334,7 @@ class NewportXpsAxis(ContinuousAxis):
         status = self.group_status
         if status in _NOT_INIT_STATES:
             self.hub.command(f"GroupInitialize({self.group})")
-            if self._pending_sgamma is not None:
-                self.set_sgamma(
-                    [c if v is None else v for c, v in zip(self.sgamma_mm(), self._pending_sgamma, strict=True)]
-                )
-                self._pending_sgamma = None
+            self._apply_kinematics()
             if self._scanner is not None:
                 self.disable_pco(ignore_inactive=True)
         if status in _NOT_INIT_STATES or status == _STATE_NOT_REFERENCED:

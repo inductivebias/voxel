@@ -34,6 +34,7 @@ class FakeXpsServer:
         self.commands: list[str] = []
         self.lock = threading.Lock()
         self.fragment_replies = False
+        self.bare_void_replies = False
         self.block_moves = False
         self.move_delay_s = 0.01
         self.abort_block_s = 0.0
@@ -116,7 +117,7 @@ class FakeXpsServer:
             if name == "GroupPositionCurrentGet":
                 return f"0,{grp.pos_mm:.13g}"
             if name == "GroupInitialize":
-                grp.status = 42
+                grp.status, grp.sgamma = 42, _Group().sgamma
             elif name == "GroupMotionEnable":
                 grp.status = 11
             elif name == "GroupJogModeEnable":
@@ -164,6 +165,8 @@ class _Handler(socketserver.BaseRequestHandler):
             reply = srv.handle(data.decode("latin-1"))
             if reply is None:
                 return
+            if srv.bare_void_replies and reply.endswith(","):
+                reply = reply[:-1]
             wire = reply.encode("latin-1") + _EOT
             with suppress(OSError):
                 if srv.fragment_replies:
@@ -216,10 +219,19 @@ def test_wire_framing_errors_and_timeouts() -> None:
         with pytest.raises(NewportXpsError) as exc:
             hub.command("GroupStatusGet(Group1,int *)")
         assert exc.value.code == -22
+        for bare in (False, True):  # void calls may reply "0,,EndOfAPI" or "0,EndOfAPI"
+            srv.bare_void_replies = bare
+            assert hub.command("GroupMotionEnable(Group1)") == ""
+            srv.fail_next["GroupStatusGet"] = -22
+            assert hub.command_raw("GroupStatusGet(Group1,int *)") == (-22, "")
         srv.hang_on_cmd = "GroupStatusGet"
         hub.timeout_s = 0.05
         with pytest.raises(TimeoutError):
             hub.command("GroupStatusGet(Group1,int *)")
+        srv.hang_on_cmd, hub.timeout_s = None, 0.5
+        time.sleep(0.3)  # the late status reply must not be read as the answer to the next command
+        with pytest.raises(ConnectionError):
+            hub.command("GroupPositionCurrentGet(Group1,double *)")
     with _server() as (srv2, hub2):
         srv2.drop_on_cmd = "GroupStatusGet"
         with pytest.raises(ConnectionError):
@@ -233,6 +245,9 @@ def test_concurrent_poll_abort_and_motion_guards() -> None:
         try:
             ax.move_abs(5000.0)
             assert ax.is_moving
+            deadline = time.monotonic() + 1.0  # the status poll can reach the server before the move command
+            while ax.group_status != 44 and time.monotonic() < deadline:
+                time.sleep(0.005)
             assert ax.group_status == 44
             _ = ax.position
             with pytest.raises(RuntimeError, match="already has an active motion"):
@@ -282,10 +297,11 @@ def test_jog_lifecycle_and_error_recovery() -> None:
 
 
 def test_go_home_state_machine_and_enable_motion() -> None:
-    with _server({"Group1": 0, "Group2": 42, "Group3": 20}) as (srv, hub):
+    with _server({"Group1": 0, "Group2": 42, "Group3": 20, "Group4": 0}) as (srv, hub):
         a1 = _scan_axis(hub, group="Group1", speed=12_000.0, acceleration=80_000.0, max_jerk_time_s=0.02)
         a2 = NewportXpsAxis("a2", hub=hub, group="Group2", units="mm")
         a3 = NewportXpsAxis("a3", hub=hub, group="Group3", units="mm")
+        a4 = _scan_axis(hub, group="Group4")
         try:
             a1.go_home(wait=True)
             assert a1.group_status == 11
@@ -296,14 +312,24 @@ def test_go_home_state_machine_and_enable_motion() -> None:
             a1.move_abs(5000.0, wait=True)
             a1.go_home(wait=True)
             assert a1.position == pytest.approx(2500.0)
+            scanner = a1.get_continuous_scanner()
+            assert scanner is not None
+            assert scanner.info.ramptime_ms == pytest.approx(20.0)
+            srv.groups["Group1"].status = 7  # e.g. after GroupKill; GroupInitialize resets SGamma
+            a1.go_home(wait=True)
+            assert srv.groups["Group1"].sgamma == pytest.approx([12.0, 80.0, 0.005, 0.02])
             a2.go_home(wait=True)
             assert any(c.startswith("GroupHomeSearch(Group2)") for c in srv.commands)
             with pytest.raises(RuntimeError, match=r"enable_motion\(\)"):
                 a3.go_home()
             a3.enable_motion()
             assert a3.group_status == 11
+            a4.go_home(wait=True)  # no jerk time configured: the scan ramp is read once the group is initialized
+            scanner4 = a4.get_continuous_scanner()
+            assert scanner4 is not None
+            assert scanner4.info.ramptime_ms == pytest.approx(50.0)
         finally:
-            for ax in (a1, a2, a3):
+            for ax in (a1, a2, a3, a4):
                 ax.close()
 
 
