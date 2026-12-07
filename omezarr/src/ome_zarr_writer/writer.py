@@ -498,6 +498,8 @@ class DatasetWriter:
             config.dataset.write_metadata(scratch)
         author_root = scratch if scratch is not None else self._target
 
+        # Point every slot's worker at this dataset's arrays. The worker does the downsample AND the
+        # write, so the main process opens no array writers of its own.
         resolved_gpu = (config.use_gpu or backend == ArrayWriter.Backend.GPU) if use_gpu is None else use_gpu
         ring.bind_output(
             OutputSetup(

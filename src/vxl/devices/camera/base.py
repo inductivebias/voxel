@@ -425,6 +425,12 @@ class CameraController(DeviceController["Camera"]):
         await self._run_sync(_update)
 
     def _size_ring(self, config: WriterConfig) -> int:
+        """Choose the depth of a ring the writer is about to allocate.
+
+        Called by ``begin_stack`` only on the allocating path, and only after the previous ring has been
+        released — so the RAM share read here is not depressed by memory this camera is giving back.
+        Refuses below ``MIN_SLOTS``: a single slot would serialize collect against flush.
+        """
         budget = self.ram_budget_bytes
         available = System.Ram.available_bytes()
         from ome_zarr_writer.pyramid_gpu import is_gpu_available  # noqa: PLC0415
