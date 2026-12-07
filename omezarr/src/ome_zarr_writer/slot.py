@@ -335,11 +335,9 @@ def _worker_process_and_write_gpu(max_level_value: int, filled_l0: int, batch_id
     z_end = min(z_start + setup.batch_z, setup.volume_z)
     flushed = 0
     written_bytes: int | None = None
-
-    with _gpu_worker_slot():
-        process_started = datetime.now(UTC)
-        ws: Any = None
-        try:
+    try:
+        with _gpu_worker_slot():
+            process_started = datetime.now(UTC)
             ws = _get_worker_gpu_workspace(l0_full, raw_full, max_level, setup.preprocess.has_spatial_op)
             d_levels: dict[ScaleLevel, Any] = {}
             try:
@@ -366,16 +364,18 @@ def _worker_process_and_write_gpu(max_level_value: int, filled_l0: int, batch_id
                 ws.release_device_buffers()
                 release_shared_encoder_device_buffers()
                 flush_gpu_deallocations()
-        except Exception as exc:
-            if "OUT_OF_MEMORY" in str(exc) or "OutOfMemory" in type(exc).__name__:
-                log.warning("GPU VRAM exhausted during batch processing (%s); falling back to CPU worker", exc)
-                if ws is not None:
-                    ws.release_device_buffers()
-                release_shared_encoder_device_buffers()
-                flush_gpu_deallocations()
-                if not all_gpu_writers:
-                    return _worker_process_and_write(max_level_value, filled_l0, batch_idx)
+    except Exception as exc:
+        if "OUT_OF_MEMORY" not in str(exc) and "OutOfMemory" not in type(exc).__name__:
             raise
+        # Outside the GPU slot: redo the batch on the CPU, and route GPU writers through their CPU
+        # (tensorstore) writer for the rest of this dataset so the retry cannot OOM on the encoder.
+        log.warning("GPU VRAM exhausted during batch processing (%s); falling back to CPU worker", exc)
+        release_shared_encoder_device_buffers()
+        flush_gpu_deallocations()
+        for writer in _WORKER_WRITERS.values():
+            if _is_gpu_writer(writer):
+                writer.use_cpu_fallback()  # type: ignore[attr-defined]
+        return _worker_process_and_write(max_level_value, filled_l0, batch_idx)
 
     if not all_gpu_writers:
         flushed = _write_host_levels(setup, batch_idx)

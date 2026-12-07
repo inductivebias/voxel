@@ -38,7 +38,7 @@ from typing import Any, Literal, Self, cast
 
 import numpy as np
 from cloudpathlib import S3Path
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from vxlib.vector import UIVec3D, UVec3D, Vec3D
 
 from ome_zarr_writer.array import ArrayWriter
@@ -56,7 +56,7 @@ from ome_zarr_writer.dataset import (
 )
 from ome_zarr_writer.preprocess import PreprocessConfig
 from ome_zarr_writer.sizing import MIN_SLOTS, RingSizingError, gpu_workspace_bytes
-from ome_zarr_writer.slot import BatchResult, BatchSlot, OutputSetup, SlotStage
+from ome_zarr_writer.slot import _GPU_CONCURRENT_WORKERS, BatchResult, BatchSlot, OutputSetup, SlotStage
 from ome_zarr_writer.storage import Local, S3Store, StagedS3, StagingConfig, Storage
 from ome_zarr_writer.transfer import TransferJob, run_s5cmd
 
@@ -146,6 +146,19 @@ class WriterConfig(WriterSettings):
     raw_frame_y: int | None = Field(default=None, ge=1)
     raw_frame_x: int | None = Field(default=None, ge=1)
     darkfield: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _check_raw_frame_matches_volume(self) -> Self:
+        for axis, raw, bin_, out in (
+            ("y", self.raw_frame_y, self.bin_y, self.volume_shape.y),
+            ("x", self.raw_frame_x, self.bin_x, self.volume_shape.x),
+        ):
+            if raw is not None and raw // bin_ != out:
+                raise ValueError(
+                    f"raw_frame_{axis}={raw} binned by bin_{axis}={bin_} gives {raw // bin_}, "
+                    f"but volume_shape.{axis}={out}; the camera frame and output volume must agree"
+                )
+        return self
 
     @cached_property
     def preprocess_config(self) -> PreprocessConfig:
@@ -965,7 +978,8 @@ class OMEZarrWriter:
             if effective_use_gpu:
                 free_vram = get_free_gpu_bytes()
                 shard = config.shard_shape if self._backend in (None, ArrayWriter.Backend.GPU) else None
-                needed = gpu_workspace_bytes(
+                # Up to _GPU_CONCURRENT_WORKERS slot workers hold a full workspace on the device at once.
+                needed = _GPU_CONCURRENT_WORKERS * gpu_workspace_bytes(
                     config.batch_shape,
                     config.max_level,
                     config.dtype,
@@ -974,7 +988,7 @@ class OMEZarrWriter:
                 )
                 if free_vram > 0 and needed > int(free_vram * 0.85):
                     log.warning(
-                        "GPU batch workspace (%d MiB) exceeds 85%% of free VRAM (%d MiB); falling back to CPU writer",
+                        "GPU batch workspaces (%d MiB) exceed 85%% of free VRAM (%d MiB); falling back to CPU writer",
                         needed // (1024 * 1024),
                         free_vram // (1024 * 1024),
                     )

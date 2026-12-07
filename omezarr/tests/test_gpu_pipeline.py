@@ -3,6 +3,7 @@
 import json
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 
@@ -213,6 +214,97 @@ def test_vram_fallback_downgrades_gpu_backend_and_ring_reuse_skips_sizer(
         assert sizer_calls == 1  # ring reused on second stack without re-calling sizer
     finally:
         writer.close()
+
+
+def test_vram_admission_counts_every_concurrent_gpu_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    cfg = WriterConfig(
+        volume_shape=UIVec3D(z=64, y=64, x=64),
+        voxel_size=UVec3D(z=1.0, y=0.5, x=0.5),
+        max_level=ScaleLevel.L0,
+        use_gpu=True,
+    )
+    one_worker = gpu_workspace_bytes(cfg.batch_shape, cfg.max_level, cfg.dtype, shard_shape=cfg.shard_shape)
+    monkeypatch.setattr("ome_zarr_writer.pyramid_gpu.is_gpu_available", lambda: True)
+    # Room for one worker's workspace but not for _GPU_CONCURRENT_WORKERS (2) of them.
+    monkeypatch.setattr("ome_zarr_writer.pyramid_gpu.get_free_gpu_bytes", lambda: int(one_worker * 1.5 / 0.85))
+    writer = OMEZarrWriter(slots=2, backend=ArrayWriter.Backend.GPU)
+    try:
+        writer.begin_stack(cfg, Local(target=tmp_path / "admit"))
+        assert writer._ring_use_gpu is False
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize(("raw_y", "raw_x", "bin_y", "bin_x"), [(64, 64, 1, 1), (66, 64, 2, 1), (32, 130, 1, 2)])
+def test_writer_config_rejects_raw_frame_that_does_not_bin_to_volume(raw_y: int, raw_x: int, bin_y: int, bin_x: int):
+    kwargs = {"volume_shape": UIVec3D(z=8, y=32, x=64), "voxel_size": UVec3D(z=1.0, y=1.0, x=1.0)}
+    with pytest.raises(ValueError, match="raw_frame_"):
+        WriterConfig(**kwargs, raw_frame_y=raw_y, raw_frame_x=raw_x, bin_y=bin_y, bin_x=bin_x)
+    # Agreeing geometry (including a remainder the binning crops) is accepted.
+    WriterConfig(**kwargs, raw_frame_y=65, raw_frame_x=64, bin_y=2, bin_x=1)
+    WriterConfig(**kwargs, raw_frame_y=32, bin_y=1)
+
+
+def test_gpu_worker_oom_falls_back_to_cpu_outside_gpu_slot(monkeypatch: pytest.MonkeyPatch):
+    import ome_zarr_writer.slot as slot_mod  # noqa: PLC0415
+
+    in_gpu_slot: list[bool] = []
+
+    @contextmanager
+    def _tracking_slot():
+        in_gpu_slot.append(True)
+        try:
+            yield
+        finally:
+            in_gpu_slot.pop()
+
+    def _oom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("Call to cuMemAlloc results in CUDA_ERROR_OUT_OF_MEMORY")
+
+    class _FakeGpuWriter:
+        def __init__(self) -> None:
+            self.cpu = False
+            self.writes: list[tuple[int, np.ndarray]] = []
+
+        def write_slice_gpu(self, *_args: object, **_kwargs: object) -> int:
+            raise AssertionError("GPU write after OOM")
+
+        def use_cpu_fallback(self) -> None:
+            self.cpu = True
+
+        def write_slice(self, _c: int, z0: int, arr: np.ndarray) -> int:
+            assert self.cpu
+            assert not in_gpu_slot
+            self.writes.append((z0, arr.copy()))
+            return arr.nbytes
+
+    vol = np.random.default_rng(1).integers(0, 4096, size=(8, 16, 16), dtype=np.uint16)
+    arrays = {ScaleLevel.L0: vol.copy(), ScaleLevel.L1: np.zeros((4, 8, 8), dtype=np.uint16)}
+    writers = {lvl: _FakeGpuWriter() for lvl in arrays}
+    setup = slot_mod.OutputSetup(
+        backend=ArrayWriter.Backend.GPU,
+        author_root=Path("unused"),
+        store=None,
+        channel=0,
+        levels=(ScaleLevel.L0, ScaleLevel.L1),
+        batch_z=8,
+        volume_z=8,
+        use_gpu=True,
+    )
+    monkeypatch.setattr("ome_zarr_writer.pyramid_gpu.is_gpu_available", lambda: True)
+    monkeypatch.setattr("ome_zarr_writer.pyramid_gpu.register_pinned_host_memory", lambda _arr: False)
+    monkeypatch.setattr(slot_mod, "_get_worker_gpu_workspace", _oom)
+    monkeypatch.setattr(slot_mod, "_gpu_worker_slot", _tracking_slot)
+    monkeypatch.setattr(slot_mod, "_WORKER_ARRAYS", arrays)
+    monkeypatch.setattr(slot_mod, "_WORKER_WRITERS", writers)
+    monkeypatch.setattr(slot_mod, "_WORKER_RAW", {})
+    monkeypatch.setattr(slot_mod, "_WORKER_STATE", {"setup": setup})
+
+    result = slot_mod._worker_process_and_write_gpu(ScaleLevel.L1.value, 8, 0)
+
+    assert result.flushed_bytes == vol.nbytes + arrays[ScaleLevel.L1].nbytes
+    np.testing.assert_array_equal(writers[ScaleLevel.L0].writes[0][1], vol)
+    assert writers[ScaleLevel.L1].writes[0][1].any()
 
 
 @pytest.mark.skipif(not _has_nvcomp(), reason="requires CUDA + nvidia.nvcomp")

@@ -51,12 +51,13 @@ def per_slot_bytes(
     shm = _shm_bytes(batch_shape, max_level, dtype, raw_batch_shape)
     worker_pyramid = 0
     worker_cast = 0
-    if not use_gpu:
-        for level in max_level.levels:
-            if level != ScaleLevel.L0:
-                voxels = _voxels(level.scale(batch_shape))
-                worker_pyramid += voxels * _F32_ITEMSIZE
-                worker_cast = max(worker_cast, voxels * dtype.itemsize)
+    # Charged even with use_gpu: the GPU worker falls back to the CPU one on a VRAM OOM, and begin_stack
+    # picks the CPU worker when VRAM is short.
+    for level in max_level.levels:
+        if level != ScaleLevel.L0:
+            voxels = _voxels(level.scale(batch_shape))
+            worker_pyramid += voxels * _F32_ITEMSIZE
+            worker_cast = max(worker_cast, voxels * dtype.itemsize)
     pinned = 2 * _voxels(shard_shape) * dtype.itemsize if use_gpu and shard_shape is not None else 0
     return shm + worker_pyramid + worker_cast + pinned
 

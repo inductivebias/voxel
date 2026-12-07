@@ -844,6 +844,12 @@ class GPUArrayWriter(ArrayWriter):
         if self._encoder is not None:
             self._encoder.release_device_buffers()
 
+    def use_cpu_fallback(self) -> None:
+        """Route every later write through the CPU ``TSArrayWriter`` (e.g. after a GPU OOM) until reopened."""
+        if self._target is not None:
+            self._ensure_fallback()
+        self.release_device_buffers()
+
     def warmup(self) -> None:
         if self._fallback is not None or self._spec is None:
             return
