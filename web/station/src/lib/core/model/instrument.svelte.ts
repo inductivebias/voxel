@@ -280,6 +280,7 @@ export class Instrument {
 
   /** Reopen the session in-place to retry any simulated or disconnected hardware. */
   async refreshConnections(): Promise<void> {
+    await this.edits.run(() => Promise.resolve()).catch(() => {});
     await this.#client.post(`${this.#stationBase}/sessions/${encodeURIComponent(this.sessionId)}/refresh`);
   }
 

@@ -151,7 +151,7 @@ class Station:
             if state.status is not StationStatus.IDLE:
                 raise RuntimeError(f"station cannot open a session while {state.status}")
 
-            return await self._open_instrument_locked(instrument_name, uuid4())
+            return await self._open_instrument_locked(instrument_name)
 
     async def refresh_session(self, session_id: UUID) -> SessionInfo:
         """Close and reopen the active session in-place to retry simulated or disconnected hardware."""
@@ -161,11 +161,13 @@ class Station:
                 raise RuntimeError("station has no active instrument session")
             if state.session.info.id != session_id:
                 raise RuntimeError(f"instrument session '{session_id}' is not active")
+            if self._instrument is not None and self._instrument.activity.value.kind != "idle":
+                raise RuntimeError("stop preview or capture before refreshing connections")
             instrument_name = state.session.info.instrument_name
             await self._close_session_locked(session_id)
-            return await self._open_instrument_locked(instrument_name, session_id)
+            return await self._open_instrument_locked(instrument_name)
 
-    async def _open_instrument_locked(self, instrument_name: str, session_id: UUID) -> SessionInfo:
+    async def _open_instrument_locked(self, instrument_name: str) -> SessionInfo:
         instrument_home = self._instrument_home(instrument_name)
         if not instrument_home.is_dir():
             raise FileNotFoundError(f"No instrument '{instrument_name}' under {self.instruments_dir}")
@@ -181,7 +183,7 @@ class Station:
             await instrument.open()
             self._instrument = instrument
             self._session_info = SessionInfo(
-                id=session_id,
+                id=uuid4(),
                 instrument_name=instrument_name,
             )
             self._session_teardowns.append(instrument.activity.subscribe(self._refresh_session_view))
