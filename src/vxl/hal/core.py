@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from pydantic import TypeAdapter
 
@@ -97,36 +98,51 @@ class RouteDimension:
         return labels.get(state.position) if not state.is_moving and state.position is not None else None
 
 
+def _simulated_axis_fallback(
+    init: Mapping[str, Any],
+    *,
+    scan_edge_spacing: float | None,
+    scan_max_speed: float | None = None,
+) -> BuildConfig:
+    """Build a ``SimulatedContinuousAxis`` fallback config from axis init kwargs."""
+    speed = float(init.get("speed") or 5000.0)
+    return BuildConfig(
+        target="vxl.devices.axes.simulated.SimulatedContinuousAxis",
+        init={
+            "units": str(init.get("units", "um")),
+            "lower_limit": -100_000.0,
+            "upper_limit": 200_000.0,
+            "speed": speed,
+            "acceleration": float(init.get("acceleration") or 100000.0),
+            "scan_edge_spacing": scan_edge_spacing,
+            "scan_acceleration": float(init.get("scan_acceleration") or 20000.0),
+            "scan_max_speed": scan_max_speed if scan_max_speed is not None else max(speed, 5000.0),
+        },
+    )
+
+
 def _default_device_fallback(cfg: DeviceConfig) -> BuildConfig | None:
     """Synthesize a simulated fallback ``BuildConfig`` for known hardware drivers when offline."""
     if cfg.fallback is not None:
         return cfg.fallback
     init = cfg.init
     match cfg.target:
-        case "vxl_drivers.axes.zaber.ZaberHub":
+        case "vxl_drivers.axes.zaber.ZaberHub" | "vxl_drivers.axes.newport_xps.NewportXpsHub":
             return BuildConfig(target="rigup.Device", init={})
         case "vxl_drivers.axes.zaber.ZaberLinearAxis":
-            units = str(init.get("units", "um"))
-            speed = float(init.get("speed") or 5000.0)
-            acceleration = float(init.get("acceleration") or 100000.0)
             scan_edge_spacing = (
                 float(init["scan_scale_period"]) / int(init["scan_interpolation"])
                 if "scan_scale_period" in init and "scan_interpolation" in init
                 else None
             )
-            scan_acceleration = float(init.get("scan_acceleration") or 20000.0)
-            return BuildConfig(
-                target="vxl.devices.axes.simulated.SimulatedContinuousAxis",
-                init={
-                    "units": units,
-                    "lower_limit": -100_000.0,
-                    "upper_limit": 200_000.0,
-                    "speed": speed,
-                    "acceleration": acceleration,
-                    "scan_edge_spacing": scan_edge_spacing,
-                    "scan_acceleration": scan_acceleration,
-                    "scan_max_speed": max(speed, 5000.0),
-                },
+            return _simulated_axis_fallback(init, scan_edge_spacing=scan_edge_spacing)
+        case "vxl_drivers.axes.newport_xps.NewportXpsAxis":
+            raw_spacing = init.get("scan_edge_spacing")
+            raw_max_speed = init.get("scan_max_speed")
+            return _simulated_axis_fallback(
+                init,
+                scan_edge_spacing=float(raw_spacing) if raw_spacing is not None else None,
+                scan_max_speed=float(raw_max_speed) if raw_max_speed else None,
             )
         case "vxl_drivers.axes.fw212c.FW212C" if "slots" in init:
             return BuildConfig(

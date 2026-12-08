@@ -131,8 +131,16 @@ See the [driver module](src/vxl_drivers/power_meters/thorlabs.py) for setup note
 | Micronix MMC-100 linear axis | `vxl_drivers.axes.mmc.MMCLinearAxis` | Configured with an `MMCHub` |
 | Zaber ASCII controller (for example X-MCC) | `vxl_drivers.axes.zaber.ZaberHub` | `zaber` extra |
 | Zaber linear axis | `vxl_drivers.axes.zaber.ZaberLinearAxis` | Configured with a `ZaberHub` |
+| Newport XPS-D controller | `vxl_drivers.axes.newport_xps.NewportXpsHub` | Built-in TCP socket support (port 5001) |
+| Newport XPS-D linear axis | `vxl_drivers.axes.newport_xps.NewportXpsAxis` | Configured with a `NewportXpsHub` |
 | Thorlabs MFF101 flip mount | `vxl_drivers.axes.thorlabs.MFF101` | `thorlabs` extra |
 | Thorlabs FW212C filter wheel | `vxl_drivers.axes.fw212c.FW212C` | Serial support included; found by USB serial |
+
+`NewportXpsHub` and `NewportXpsAxis` target Newport XPS-D controllers with XPS-DRV11 drivers (for example XML210,
+XML350, and vertical GTS30V stages). `halt()` issues `GroupMoveAbort` (controlled deceleration with servo power held,
+safe for vertical GTS30V stages) rather than `GroupKill`. On the XPS-D chassis, Position Compare Output (PCO)
+quadrature A/B export is available on slots **1, 2, 5, and 6** only — install scanning XML210/XML350 stages in slots
+1 and 2, and the vertical GTS30V stage in slot 3.
 
 `vxl-zaber-diagnose` (or `python -m vxl_drivers.axes.zaber_probe --diagnose`) reads controller
 `system.voltage`, `system.temperature`, device and per-axis warnings, and motion settings without
