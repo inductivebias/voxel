@@ -8,7 +8,7 @@
   import StageGizmo from '$lib/features/stage/StageGizmo.svelte';
   import { deviceHref } from '$lib/navigation';
   import PageHeader from '$lib/shell/PageHeader.svelte';
-  import { Button, NumberBox, Section, Slider } from '@voxel/kit';
+  import { Badge, Button, NumberBox, Section, Slider } from '@voxel/kit';
   import { cn } from '@voxel/kit/cn';
   import { reportFailure } from '@voxel/kit/failures';
   import { displayName } from '@voxel/kit/format';
@@ -112,6 +112,7 @@
       {@const lower = handle.lowerLimit?.value}
       {@const upper = handle.upperLimit?.value}
       {@const home = handle.getProp('home')}
+      {@const homed = handle.isHomed?.value}
       {@const locked = deviceLocked(handle, instrument)}
       <Section variant="raised">
         {#snippet heading()}
@@ -131,9 +132,18 @@
           </span>
         {/snippet}
         {#snippet trailing()}
-          <span class="flex size-3 shrink-0 items-center justify-center">
+          <span class="flex shrink-0 items-center gap-2">
+            {#if handle.isSimulated}
+              <Badge tone="warning">Simulated</Badge>
+            {/if}
+            {#if homed !== undefined}
+              <Badge tone={homed ? 'success' : 'warning'}>{homed ? 'Homed' : 'Unhomed'}</Badge>
+            {/if}
             {#if moving}
-              <span role="status" aria-label="Moving" class="animate-in delay-250 fill-mode-backwards fade-in"
+              <span
+                role="status"
+                aria-label="Moving"
+                class="flex size-3 animate-in items-center justify-center delay-250 fill-mode-backwards fade-in"
                 ><Loader class="size-3 animate-spin text-fg-muted" /></span
               >
             {/if}

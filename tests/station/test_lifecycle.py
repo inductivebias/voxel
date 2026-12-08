@@ -12,6 +12,7 @@ from rigup import DeviceInterface, DeviceProps, PropertyModel
 from vxl.instrument import (
     Activity,
     Bounds,
+    CaptureActivity,
     IdleActivity,
     Instrument,
     InstrumentConfig,
@@ -134,6 +135,25 @@ async def test_close_ends_the_active_session_and_station_feed(station: Station, 
     assert station.state.value.status is StationStatus.CLOSED
     with pytest.raises(RuntimeError, match="station is closed"):
         await station.open_session("instrument")
+
+
+async def test_refresh_rejects_running_capture_and_reopens_under_a_new_session_id(
+    station: Station, instrument: FakeInstrument
+) -> None:
+    session = await station.open_session("instrument")
+
+    await instrument.activity.set(CaptureActivity())
+    with pytest.raises(RuntimeError, match="before refreshing"):
+        await station.refresh_session(session.id)
+    assert instrument.events == ["open"]
+
+    await instrument.activity.set(IdleActivity())
+    refreshed = await station.refresh_session(session.id)
+
+    assert instrument.events == ["open", "close", "open"]
+    assert refreshed.instrument_name == session.instrument_name
+    assert refreshed.id != session.id
+    assert station.state.value.status is StationStatus.ACTIVE
 
 
 async def test_session_open_failure_returns_to_idle_only_after_cleanup(

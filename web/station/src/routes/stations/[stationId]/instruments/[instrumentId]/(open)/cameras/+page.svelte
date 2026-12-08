@@ -7,7 +7,7 @@
   import { issues, LEVEL_TEXT } from '$lib/features/issues';
   import { deviceHref } from '$lib/navigation';
   import PageHeader from '$lib/shell/PageHeader.svelte';
-  import { Checkbox, NumberBox, RadioBar, Section, Select, Slider } from '@voxel/kit';
+  import { Badge, Checkbox, NumberBox, RadioBar, Section, Select, Slider } from '@voxel/kit';
   import { cn } from '@voxel/kit/cn';
   import { displayName } from '@voxel/kit/format';
 
@@ -158,30 +158,35 @@
           </a>
         {/snippet}
         {#snippet trailing()}
-          <div
-            class="flex h-5 shrink-0 divide-x divide-control-line overflow-hidden rounded-sm border border-control-line bg-element-bg font-mono text-[10px] tabular-nums"
-          >
-            <span
-              class="flex w-5 shrink-0 items-center justify-center"
-              role="img"
-              aria-label={status}
-              title={camera.error || status}
+          <div class="flex shrink-0 items-center gap-2">
+            {#if camera.isSimulated}
+              <Badge tone="warning">Simulated</Badge>
+            {/if}
+            <div
+              class="flex h-5 shrink-0 divide-x divide-control-line overflow-hidden rounded-sm border border-control-line bg-element-bg font-mono text-[10px] tabular-nums"
             >
               <span
-                class={cn(
-                  'size-2 rounded-full',
-                  !camera.connected
-                    ? 'bg-fg-faint'
-                    : camera.error
-                      ? 'bg-danger-fg'
-                      : camera.mode === 'PREVIEW'
-                        ? 'bg-accent-fg'
-                        : camera.mode === 'ACQUISITION'
-                          ? 'bg-success-fg'
-                          : 'bg-fg-muted/40'
-                )}
-              ></span>
-            </span>
+                class="flex w-5 shrink-0 items-center justify-center"
+                role="img"
+                aria-label={status}
+                title={camera.error || status}
+              >
+                <span
+                  class={cn(
+                    'size-2 rounded-full',
+                    !camera.connected
+                      ? 'bg-fg-faint'
+                      : camera.error
+                        ? 'bg-danger-fg'
+                        : camera.mode === 'PREVIEW'
+                          ? 'bg-accent-fg'
+                          : camera.mode === 'ACQUISITION'
+                            ? 'bg-success-fg'
+                            : 'bg-fg-muted/40'
+                  )}
+                ></span>
+              </span>
+            </div>
           </div>
         {/snippet}
 

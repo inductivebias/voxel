@@ -14,7 +14,7 @@
   import PropertyDivergenceDot from '$lib/features/imaging/PropertyDivergenceDot.svelte';
   import { deviceHref } from '$lib/navigation';
   import PageHeader from '$lib/shell/PageHeader.svelte';
-  import { NumberBox, RadioBar, Section, Select, Slider, Switch } from '@voxel/kit';
+  import { Badge, NumberBox, RadioBar, Section, Select, Slider, Switch } from '@voxel/kit';
   import { reportFailure } from '@voxel/kit/failures';
   import { Loader } from '@voxel/kit/icons';
 
@@ -183,6 +183,9 @@
         {/snippet}
         {#snippet trailing()}
           <div class="flex items-center gap-1">
+            {#if laser.isSimulated}
+              <Badge tone="warning">Simulated</Badge>
+            {/if}
             <span
               class="flex size-3 shrink-0 items-center justify-center"
               title={commandRunning ? commandLabel(laser) : undefined}

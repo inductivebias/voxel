@@ -187,6 +187,7 @@ class DeviceInterface(BaseModel):
     is_fallback: bool = False
     uid: str
     type: str
+    driver: str = ""
     commands: dict[str, CommandInfo]
     properties: dict[str, PropertyInfo]
 

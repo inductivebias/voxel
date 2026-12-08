@@ -306,6 +306,17 @@ async def close_session(station_id: UUID, session_id: UUID, station: StationDep)
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
+@station_router.post("/{station_id}/sessions/{session_id}/refresh")
+async def refresh_session(station_id: UUID, session_id: UUID, station: StationDep) -> SessionInfo:
+    station = _get_scoped_station(station_id, station)
+    try:
+        return await station.refresh_session(session_id)
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except (RuntimeError, TimeoutError) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
 @station_router.get("/{station_id}/metadata/schema")
 async def get_metadata_schema(station_id: UUID, target: str, station: StationDep) -> dict[str, Any]:
     _get_scoped_station(station_id, station)
