@@ -127,6 +127,8 @@ const DRIVER_BRANDS: Record<string, string> = {
   XimeaCamera: 'XIMEA',
   ZaberLinearAxis: 'Zaber',
   ZaberHub: 'Zaber Controller',
+  NewportXpsAxis: 'Newport XPS',
+  NewportXpsHub: 'Newport XPS Controller',
   MMCLinearAxis: 'Micronix MMC',
   TigerLinearAxis: 'ASI Stage',
   TigerHub: 'ASI Tiger Controller',

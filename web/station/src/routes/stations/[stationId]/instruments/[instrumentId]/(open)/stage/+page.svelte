@@ -133,6 +133,9 @@
         {/snippet}
         {#snippet trailing()}
           <span class="flex shrink-0 items-center gap-2">
+            {#if handle.isSimulated}
+              <Badge tone="warning">Simulated</Badge>
+            {/if}
             {#if homed !== undefined}
               <Badge tone={homed ? 'success' : 'warning'}>{homed ? 'Homed' : 'Unhomed'}</Badge>
             {/if}
