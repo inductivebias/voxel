@@ -62,6 +62,7 @@ _SCAN_OUTPUT_SETTLE_S = 0.2
 # scan, so one lost reply on a lossy controller link must not abort it.
 _SCAN_POLL_RETRIES = 3
 _SCAN_STOP_TIMEOUT_S = 5.0
+_SCAN_SETTLE_TIMEOUT_S = 1.0
 _ORIGINALS_STORAGE_KEY = "voxel.scan.originals"
 # How far the planned and measured positions may be from a scan's start or target: 1 µm in each unit.
 _SCAN_POSITION_TOLERANCE = {"nm": 1000.0, "um": 1.0, "mm": 0.001}
@@ -597,8 +598,24 @@ class ZaberContinuousScanner(ContinuousScanner):
             if abs(state[key] - position) > self._tolerance:
                 raise RuntimeError(
                     f"{key.replace('_', ' ')} {state[key]:g} {self._units} is not within "
-                    f"{self._tolerance:g} {self._units} of the scan {name} {position:g}"
+                    f"{self._tolerance:g} {self._units} of the scan {name} {position:g} "
+                    f"(offset {state[key] - position:+.6g} {self._units})"
                 )
+
+    def _wait_settled(self, name: str, position: float, state: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Allow idle encoder correction to finish without relaxing readiness checks."""
+        deadline = time.monotonic() + _SCAN_SETTLE_TIMEOUT_S
+        while True:
+            state = self._state() if state is None else state
+            try:
+                self._check_settled(state, name, position)
+                return state
+            except RuntimeError:
+                blocking = set(state["warnings"]) - ({"WV"} if self._ignore_voltage_warning else set())
+                if state["moving"] or not state["homed"] or blocking or time.monotonic() >= deadline:
+                    raise
+                time.sleep(_POLL_INTERVAL_S)
+                state = None
 
     def _check_ready(self, start: float) -> dict[str, Any]:
         """Read-only checks before prepare changes anything; returns the axis state."""
@@ -611,7 +628,7 @@ class ZaberContinuousScanner(ContinuousScanner):
                 if set(self._device.warnings.get_flags()).issubset(_TRANSIENT_WARNINGS):
                     self._device.warnings.clear_flags()
                 state = self._state()
-            self._check_settled(state, "start", start)
+            state = self._wait_settled("start", start, state)
             settings = self._axis.settings
             if settings.get(self._enable) != 0:
                 raise RuntimeError(f"{self._enable} is already on; another scan or tool is using the output")
@@ -661,8 +678,7 @@ class ZaberContinuousScanner(ContinuousScanner):
         time.sleep(_SCAN_OUTPUT_SETTLE_S)
         try:
             with self._lock:
-                state = self._state()
-                self._check_settled(state, "start", start)
+                state = self._wait_settled("start", start)
         except BaseException as error:
             try:
                 self.reset()
@@ -794,8 +810,8 @@ class ZaberContinuousScanner(ContinuousScanner):
             self._disarm_window()
             if self._originals is None:
                 raise RuntimeError("prepare the continuous scan first")
-            state = self._state()
-            self._check_settled(state, "target", target)
+        state = self._wait_settled("target", target)
+        with self._lock:
             self._restore()
         return {**state, "status_poll_timeouts": self._status_timeouts}
 
