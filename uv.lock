@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.13"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -3007,6 +3007,9 @@ dev = [
     { name = "pytest-asyncio" },
     { name = "ruff" },
 ]
+mobi = [
+    { name = "vxl-drivers", extra = ["pvcam-camera", "zaber"] },
+]
 
 [package.metadata]
 requires-dist = [
@@ -3044,6 +3047,7 @@ dev = [
     { name = "pytest-asyncio", specifier = ">=0.24.0" },
     { name = "ruff", specifier = ">=0.8.0" },
 ]
+mobi = [{ name = "vxl-drivers", extras = ["pvcam-camera", "zaber"], editable = "drivers" }]
 
 [[package]]
 name = "vxl-drivers"

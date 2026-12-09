@@ -137,7 +137,19 @@ acquisition, shutdown, driver protocol boundaries, storage, and web access. The 
 continuous-scan path still needs supervised commissioning on physical hardware; merging it does
 not establish optical timing, motion clearance, or device compatibility on another instrument.
 
-With the development environment and required extras installed:
+From the workspace root, sync the Mobi hardware bindings and web application with:
+
+```bash
+uv sync --all-packages --group mobi --extra web
+```
+
+The `mobi` group includes the PVCAM and Zaber Python bindings; the FW212C, OBIS, and LuxX
+drivers use serial support included in `vxl-drivers`. PVCAM also requires the vendor runtime and
+device driver on the host. Add any other needed extras to the same command. `uv sync` removes
+packages outside its selected set, so repeat `--group mobi --extra web` on later syncs as well.
+Ordinary `uv run` retains already installed extras unless `--exact` is specified.
+
+With that environment installed:
 
 ```bash
 uv run ruff check .

@@ -157,9 +157,11 @@ programmatically while `vxl` is running.
 Install only the optional dependency needed by the hardware being configured. From the Voxel workspace, for example:
 
 ```bash
-uv sync --package vxl-drivers --extra egrabber-camera
+uv sync --all-packages --group mobi --extra web --extra egrabber-camera
 ```
 
+This example retains the Mobi and web dependencies while adding Euresys support. Omit those selections if
+they are not needed, and include all desired extras on each `uv sync`, which removes unselected packages.
 Available extras are listed in [`pyproject.toml`](pyproject.toml). A Python extra may provide bindings without
 installing the vendor's native runtime, device driver, firmware, or license; follow the corresponding vendor's
 installation requirements as well.
@@ -173,7 +175,7 @@ and release hardware deterministically from `close()`.
 Run the hardware-independent checks from the workspace root:
 
 ```bash
-uv sync --all-packages --all-groups
+uv sync --all-packages --group mobi --extra web
 uv run ruff check drivers
 uv run basedpyright drivers
 uv run pytest drivers/tests

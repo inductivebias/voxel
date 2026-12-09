@@ -47,6 +47,10 @@ uv run vxl serve
 Open [http://localhost:8000](http://localhost:8000), create an instrument from the `simulated-local` template, and
 open it. The simulated configuration exercises the application without requiring microscope hardware.
 
+For the Mobi hardware configuration, use `uv sync --all-packages --group mobi --extra web`;
+see the [Mobi setup](README.mobi.md#status-and-verification). Each `uv sync` selects an environment
+and removes packages outside it, so include all groups and extras you need in the same command.
+
 The server binds loopback by default. For remote access, an SSH tunnel preserves that default.
 Direct remote serving requires `VOXEL_WEB_PASSWORD` and an explicit `--host`; the browser username is
 `voxel`. Put direct remote serving behind HTTPS. HTTP authentication establishes an HttpOnly session
@@ -68,7 +72,7 @@ The Qt interface is an early implementation and does not yet cover the complete 
 Qt dependencies and launch the same station:
 
 ```bash
-uv sync --all-packages --extra qt
+uv sync --all-packages --extra web --extra qt
 uv run vxl qt
 ```
 
@@ -148,7 +152,8 @@ The non-published [`bench`](bench/) workspace contains OME-Zarr performance and 
 
 ## Development
 
-Choose only the application extras needed for your work, or install the complete environment:
+Choose the application and hardware extras needed for your work, or install the complete environment
+(which includes optional vendor packages and may require their native SDKs):
 
 ```bash
 uv sync --all-packages --all-extras --all-groups

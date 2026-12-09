@@ -23,7 +23,7 @@ jobs:
         with:
           enable-cache: true
       - name: Sync workspace
-        run: uv sync --locked --all-packages --extra web --extra zaber
+        run: uv sync --locked --all-packages --group mobi --extra web
       - name: Ruff check
         run: uv run --locked ruff check
       - name: Type check (basedpyright)
@@ -39,7 +39,7 @@ jobs:
         with:
           enable-cache: true
       - name: Sync workspace
-        run: uv sync --locked --all-packages --extra web --extra zaber
+        run: uv sync --locked --all-packages --group mobi --extra web
       - name: Run unit tests
         run: uv run --locked pytest -m "not hardware and not slow" -q
 

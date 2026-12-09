@@ -79,8 +79,12 @@ ome-zarr-writer = { workspace = true }
 rigup = { workspace = true }
 vxlib = { workspace = true }
 vxl-records = { workspace = true }
+vxl-drivers = { workspace = true }
 
 [dependency-groups]
+mobi = [
+    "vxl-drivers[pvcam-camera,zaber]",
+]
 dev = [
     "basedpyright>=1.20.0",
     "httpx2>=2.16.0",
