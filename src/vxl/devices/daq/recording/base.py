@@ -43,6 +43,8 @@ class RecorderArm(BaseModel, frozen=True, allow_inf_nan=False):
     spacing: float = Field(gt=0)
     first_exposure: tuple[float, float]
     speed: float = Field(gt=0)
+    active_markers: list[str] | None = Field(default=None, min_length=1)
+    """Camera markers required for this pass; None validates every wired marker."""
 
     @model_validator(mode="after")
     def _ordered_window(self) -> Self:
@@ -132,6 +134,8 @@ class PassAssociator:
         if rate_hz * request.spacing / request.speed < 2:
             raise ValueError(f"A {rate_hz:g} Hz sample clock gives fewer than two samples between exposures")
         self._request = request
+        if request.active_markers is not None and set(request.active_markers) - set(markers):
+            raise ValueError("active markers must be configured recorder markers")
         self._rate_hz = rate_hz
         self.tolerance = request.edge_spacing / 4 + request.speed * (filter_s + filter_clock_s + 1 / rate_hz)
         self._tracks = {name: _MarkerTrack() for name in markers}
@@ -231,6 +235,8 @@ class PassAssociator:
 
         last_sample, last_reversal = -1, 0.0
         for name, track in self._tracks.items():
+            if self._request.active_markers is not None and name not in self._request.active_markers:
+                continue
             violations.extend(self._marker_violations(name, track, warnings=warnings))
             if track.samples and track.samples[-1] > last_sample:
                 last_sample, last_reversal = track.samples[-1], track.reversals[-1]

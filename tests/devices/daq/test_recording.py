@@ -42,6 +42,18 @@ def _associate(positions, counts, *, block: int | None = None, motion: int | Non
     return associator.result({"sample_rate_hz": RATE_HZ})
 
 
+def test_only_selected_markers_require_exposures():
+    positions, counts, _ = _ideal_pass()
+    counts["camera_b"] = np.zeros_like(counts["camera_b"])
+    request = REQUEST.model_copy(update={"active_markers": ["camera_a"]})
+    associator = PassAssociator(request, list(counts), rate_hz=RATE_HZ, filter_s=0, filter_clock_s=0)
+    associator.mark_motion(MOTION)
+    associator.add_block(positions, counts)
+    assert len(associator.result({}).frames["camera_a"]) == REQUEST.frames
+    with pytest.raises(ValueError, match="camera_b: expected"):
+        _associate(positions, counts)
+
+
 @pytest.mark.parametrize("block", [None, 1, 7, 64])
 def test_pass_associator_any_block_split_returns_each_exposure_position(block):
     positions, counts, edges = _ideal_pass()

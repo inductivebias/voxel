@@ -42,7 +42,10 @@ async def test_return_to_start_resets_window_before_moving():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finished", [False, True])
 @pytest.mark.parametrize("disarm_fails", [False, True])
-async def test_teardown_closes_window_first_and_continues_after_failure(monkeypatch, finished, disarm_fails):
+@pytest.mark.parametrize("ttl_available", [False, True])
+async def test_teardown_closes_window_first_and_continues_after_failure(
+    monkeypatch, finished, disarm_fails, ttl_available
+):
     events = []
 
     async def disarm():
@@ -61,7 +64,11 @@ async def test_teardown_closes_window_first_and_continues_after_failure(monkeypa
         events.append("abort/retry")
         return []
 
-    axis = SimpleNamespace(disarm_scan_window=disarm, reset_ttl_stepper=AsyncMock())
+    axis = SimpleNamespace(
+        disarm_scan_window=disarm,
+        reset_ttl_stepper=AsyncMock(),
+        props=SimpleNamespace(get_value=AsyncMock(return_value=ttl_available)),
+    )
     inst = SimpleNamespace(
         _all_lasers=list, _stop_signal_generators=stop, _abort_pass=abort, _close_stacks=AsyncMock(return_value=[])
     )
@@ -75,4 +82,5 @@ async def test_teardown_closes_window_first_and_continues_after_failure(monkeypa
     assert events[:3] == ["window", "laser/halt", "daq"]
     assert ("abort/retry" in events) is not finished
     assert len(errors) == int(disarm_fails)
+    assert axis.reset_ttl_stepper.await_count == int(ttl_available)
     inst._close_stacks.assert_awaited_once()
