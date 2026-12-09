@@ -14,6 +14,18 @@ READY = b"00001008\r\n"
 WARMING_UP = b"00001108\r\n"
 
 
+def test_unsupported_interlock_query_is_unknown_and_does_not_accept_failed_enable(monkeypatch):
+    transport = FakeTransport()
+    transport.replies["SYST:LOCK?"] = b"ERR-100\r\n"
+    monkeypatch.setattr(obis, "SerialTransport", lambda *_args, **_kwargs: transport)
+    protocol = obis.ObisProtocol("/dev/fake")
+    assert protocol.interlock_closed is None
+    transport.replies["SOUR:AM:STAT ON"] = b"OK\r\n"
+    transport.replies["SOUR:AM:STAT?"] = b"OFF\r\n"
+    with pytest.raises(obis.ObisProtocolError, match="ignored SOUR:AM:STAT ON"):
+        protocol.enable()
+
+
 class FakeTransport:
     def __init__(self, *, handshake: bool = True) -> None:
         self.handshake = handshake
