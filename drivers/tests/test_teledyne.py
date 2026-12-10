@@ -1056,7 +1056,7 @@ def test_timing_limit_cached_and_invalidated_by_settings(
 @pytest.mark.parametrize("binning", [1, 2, 4])
 def test_geometry_replaces_pyvcam_roi_instead_of_appending(binning: int) -> None:
     """Exercise real PyVCAM ROI-list behavior without opening PVCAM or camera hardware."""
-    native_type = pytest.importorskip("pyvcam.camera").Camera
+    native_type = pytest.importorskip("pyvcam.camera", exc_type=ImportError).Camera
     native = object.__new__(native_type)
     native._Camera__is_open = True
     native._Camera__sensor_size = (64, 48)

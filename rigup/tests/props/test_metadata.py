@@ -1,10 +1,16 @@
 """Numeric choices across controller, wire, and handle boundaries."""
 
 import pytest
+from rigup.device.props._common import PropertyModel
 from rigup.node import LocalAdapter
 from rigup.wire import pack, unpack
 
 from rigup import Device, DeviceController, DeviceHandle, PropResults, describe, numeric, numeric_int
+
+
+def test_tuple_property_remains_structured_on_wire():
+    model = PropertyModel.from_value(("software", "digital"))
+    assert model.model_dump(mode="json")["value"] == ["software", "digital"]
 
 
 class ChoicesDevice(Device):

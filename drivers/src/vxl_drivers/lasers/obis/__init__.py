@@ -175,8 +175,14 @@ class ObisProtocol:
         return bool(self.status & WARM_UP_STATUS_BIT)
 
     @property
-    def interlock_closed(self) -> bool:
-        state = self.query("SYST:LOCK?").upper()
+    def interlock_closed(self) -> bool | None:
+        try:
+            state = self.query("SYST:LOCK?").upper()
+        except ObisProtocolError as error:
+            # This Remote-only query is unsupported by standalone laser heads.
+            if str(error) == "OBIS rejected 'SYST:LOCK?': ERR-100":
+                return None
+            raise
         if state not in {"ON", "OFF"}:
             raise ObisProtocolError(f"OBIS reports invalid interlock state {state!r}")
         return state == "ON"
@@ -193,7 +199,7 @@ class ObisProtocol:
             return True
         if self.warming_up:
             raise ObisProtocolError(f"OBIS on {self.port!r} ignored SOUR:AM:STAT ON while warming up")
-        if not self.interlock_closed:
+        if self.interlock_closed is False:
             return False
         raise ObisProtocolError(f"OBIS on {self.port!r} ignored SOUR:AM:STAT ON")
 
@@ -339,7 +345,7 @@ class ObisSource(LaserSource):
             while self._protocol.warming_up:
                 if not checked_interlock:
                     checked_interlock = True
-                    if not self._protocol.interlock_closed:
+                    if self._protocol.interlock_closed is False:
                         self.log.warning(
                             "OBIS %s (%s nm) cannot emit while the keyswitch or interlock is off",
                             self._serial_number,
@@ -456,10 +462,10 @@ class ObisSource(LaserSource):
     @property
     @describe(
         label="Interlock Closed",
-        desc="Whether the LightHUB keyswitch and safety interlock permit emission.",
+        desc="Interlock readback; unknown when the laser head does not support this query.",
         stream=True,
     )
-    def interlock_closed(self) -> bool:
+    def interlock_closed(self) -> bool | None:
         self._ensure_open()
         return self._protocol.interlock_closed
 

@@ -1080,6 +1080,55 @@ def test_zaber_continuous_scan_status_poll_tolerates_three_consecutive_timeouts(
     hub.close()
 
 
+@pytest.mark.parametrize("unsettled_read", [1, 2])
+def test_zaber_scan_prepare_waits_for_encoder_settling(controller, monkeypatch, unsettled_read):
+    hub, _connection, sdk, _y_sdk = controller
+    axis, scanner = scan_axis(hub, monkeypatch)
+    read_state = scanner._state
+    reads = 0
+
+    def settling_state():
+        nonlocal reads
+        reads += 1
+        state = read_state()
+        if reads == unsettled_read:
+            state["encoder_position"] = SCAN_START - 1.2
+        return state
+
+    monkeypatch.setattr(scanner, "_state", settling_state)
+    prepared = scanner.prepare(start=SCAN_START, speed=2_000.0)
+    assert reads == 3
+    assert prepared["encoder_position"] == SCAN_START
+    assert not sdk.move_absolute_calls
+    scanner.reset()
+    axis.close()
+    hub.close()
+
+
+def test_zaber_scan_finish_waits_for_encoder_settling(controller, monkeypatch):
+    hub, _connection, sdk, _y_sdk = controller
+    axis, scanner = scan_axis(hub, monkeypatch)
+    scanner.prepare(start=SCAN_START, speed=2_000.0)
+    scanner.start(SCAN_TARGET)
+    sdk.busy = False
+    sdk.encoder_error = 1.2
+    read_state = scanner._state
+    reads = []
+
+    def settling_state():
+        state = read_state()
+        reads.append(state)
+        sdk.encoder_error = 0.0
+        return state
+
+    monkeypatch.setattr(scanner, "_state", settling_state)
+    final = scanner.finish(SCAN_TARGET)
+    assert len(reads) == 2
+    assert final["encoder_position"] == SCAN_TARGET
+    axis.close()
+    hub.close()
+
+
 def test_zaber_continuous_scan_finish_requires_the_axis_settled_at_target(
     controller: tuple[zaber.ZaberHub, FakeConnection, FakeAxis, FakeAxis],
     monkeypatch: pytest.MonkeyPatch,

@@ -1249,7 +1249,9 @@ class Instrument:
             await _gather_hardware(*(ch.camera.start_preview() for ch in chans))
             await self._reset_preview()
             with suppress(NotImplementedError, RuntimeError):
-                await self._hal.stage.scanning_axis.reset_ttl_stepper()
+                axis = self._hal.stage.scanning_axis
+                if await axis.props.get_value("ttl_stepping_available"):
+                    await axis.reset_ttl_stepper()
             await _gather_hardware(*(ch.enable_laser_output() for ch in laser_chans))
             await self._start_signal_generators()
             await self._activity.set(PreviewActivity(channels=tuple(ch.uid for ch in chans)))
@@ -2250,6 +2252,7 @@ class Instrument:
                 spacing=volume.z_step,
                 first_exposure=planned.first_exposure,
                 speed=planned.speed,
+                active_markers=sorted({ch.camera.uid for ch in channels.values()}),
             )
         )
         await _gather_hardware(*(ch.camera.begin_batch(planned.division.cycles) for ch in channels.values()))
@@ -2305,8 +2308,13 @@ class Instrument:
         await axis.disarm_scan_window()
         recorded = await recorder.finish(_RECORDER_FINISH_TIMEOUT_S)
         progress.recording = False
-        final = await axis.finish_continuous_scan(planned.end)
-        progress.finished = True
+        final_error = None
+        try:
+            final = await axis.finish_continuous_scan(planned.end)
+            progress.finished = True
+        except Exception as error:
+            final_error = error
+            final = {"error": str(error)}
         record = {
             "task": volume.task,
             "profile": volume.profile,
@@ -2330,6 +2338,8 @@ class Instrument:
         }
         target = self._system.resolve_storage(manifest.storage, subpath).target / "scan.json"
         await asyncio.to_thread(_write_json, target, record)
+        if final_error is not None:
+            raise final_error
         if recorded.errors:
             raise RuntimeError("Recorded pass is invalid: " + "; ".join(recorded.errors))
         if recorded.warnings:
@@ -2442,7 +2452,8 @@ class Instrument:
         if unfinished and progress is not None:
             errors.extend(await self._abort_pass(progress, scanning_axis))
         try:
-            await scanning_axis.reset_ttl_stepper()
+            if await scanning_axis.props.get_value("ttl_stepping_available"):
+                await scanning_axis.reset_ttl_stepper()
         except NotImplementedError:
             pass
         except Exception as error:

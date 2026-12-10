@@ -136,6 +136,11 @@ def record_paced_starts(instrument: Instrument, monkeypatch: pytest.MonkeyPatch)
     return divisions
 
 
+@pytest.mark.parametrize(
+    "scan_options",
+    [{}, {"markers": {"camera_1": "pfi4", "camera_2": "pfi0"}, "missing_frames": {"camera_2": [0, 1]}}],
+    indirect=True,
+)
 async def test_continuous_acquisition_captures_one_paced_pass_and_records_every_frame_position(
     opened_instrument: Instrument,
     records: SQLiteRecords,
@@ -830,3 +835,18 @@ async def test_diagnostic_mode_never_swallows_operator_cancellation(
     manifest = await records.acquisitions.get(started.id)
     assert manifest.status is AcquisitionStatus.CANCELLED
     assert writer.batches == []
+
+
+async def test_finish_failure_preserves_recorded_exposures(opened_instrument, records, writer, tmp_path, monkeypatch):
+    instrument = opened_instrument
+    await add_task(instrument)
+    axis = instrument._hal.stage.scanning_axis
+    monkeypatch.setattr(axis, "finish_continuous_scan", AsyncMock(side_effect=RuntimeError("endpoint unsettled")))
+    started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=10)
+    manifest = await records.acquisitions.get(started.id)
+    assert manifest.status is AcquisitionStatus.FAILED
+    scan = json.loads((tmp_path / "data/run/volumes/000001/single_gfp/scan.json").read_text())
+    assert scan["final"]["error"] == "endpoint unsettled"
+    assert len(scan["recorded"]["frames"]["camera_1"]) == 2
+    assert writer.batches == [2]

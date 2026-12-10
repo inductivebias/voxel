@@ -209,28 +209,57 @@ class Realtime:
         await websocket.send_bytes(cast("bytes", pack(view)))
 
     async def _receive(self, websocket: WebSocket) -> None:
-        while True:
-            message = await websocket.receive()
-            if message["type"] == "websocket.disconnect":
-                return
-            payload = message.get("bytes")
-            if payload is None:
-                log.warning("Ignoring a non-binary station control message")
-                continue
+        # Hardware commands may take longer than the stick update interval. Never
+        # replay a backlog of old velocities ahead of the latest release command.
+        pending: asyncio.Queue[StageJogUpdate | None] = asyncio.Queue(maxsize=1)
+
+        def replace(update: StageJogUpdate | None) -> None:
+            if pending.full():
+                pending.get_nowait()
+            pending.put_nowait(update)
+
+        async def drive() -> None:
+            session_id = None
             try:
-                update = _CONTROL_MESSAGE.validate_python(unpack(payload))
-            except Exception as error:
-                log.warning("Ignoring an invalid station control message: %s", error)
-                continue
-            try:
-                async with self._station.instrument(update.session_id) as instrument:
-                    match update:
-                        case PreviewViewportUpdate():
-                            instrument.update_viewport(update.viewport)
-                        case StageJogUpdate():
+                while (update := await pending.get()) is not None:
+                    session_id = update.session_id
+                    try:
+                        async with self._station.instrument(update.session_id) as instrument:
                             await instrument.jog_stage(update.velocity)
-            except RuntimeError as error:
-                log.debug("Ignoring a control message for an unavailable session: %s", error)
+                    except RuntimeError as error:
+                        log.debug("Ignoring jog for an unavailable session: %s", error)
+            finally:
+                if session_id is not None:
+                    with suppress(RuntimeError):
+                        async with self._station.instrument(session_id) as instrument:
+                            await instrument.jog_stage((0.0, 0.0, 0.0))
+
+        driver = asyncio.create_task(drive(), name="station-latest-jog")
+        try:
+            while True:
+                message = await websocket.receive()
+                if message["type"] == "websocket.disconnect":
+                    return
+                payload = message.get("bytes")
+                if payload is None:
+                    log.warning("Ignoring a non-binary station control message")
+                    continue
+                try:
+                    update = _CONTROL_MESSAGE.validate_python(unpack(payload))
+                except Exception as error:
+                    log.warning("Ignoring an invalid station control message: %s", error)
+                    continue
+                if isinstance(update, StageJogUpdate):
+                    replace(update)
+                    continue
+                try:
+                    async with self._station.instrument(update.session_id) as instrument:
+                        instrument.update_viewport(update.viewport)
+                except RuntimeError as error:
+                    log.debug("Ignoring a control message for an unavailable session: %s", error)
+        finally:
+            replace(None)
+            await driver
 
     @staticmethod
     async def _close_websocket(websocket: WebSocket) -> None:
