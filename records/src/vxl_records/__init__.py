@@ -38,6 +38,7 @@ from .models import (
     RemoteTarget,
     StorageSpec,
     VolumeStatus,
+    ZScanPlanes,
     default_camera_sampling_yz,
 )
 from .presets import PresetCatalog
@@ -84,5 +85,6 @@ __all__ = [
     "StorageSpec",
     "VolumeStatus",
     "VoxelRecords",
+    "ZScanPlanes",
     "default_camera_sampling_yz",
 ]

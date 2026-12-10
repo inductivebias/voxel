@@ -275,6 +275,7 @@ export interface LineScan {
   camera_rate_fraction?: number | null;
   target_frame_rate_hz?: number | null;
   y_stack?: { start: number; end: number; step: number } | null;
+  z_stack?: { start: number; end: number; step: number } | null;
   camera_sampling_yz?: Record<string, CameraSamplingYZ>;
 }
 

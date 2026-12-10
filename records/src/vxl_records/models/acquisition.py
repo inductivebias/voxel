@@ -103,6 +103,25 @@ class YScanRows(RecordModel):
         return [self.start + i * self.step for i in range(count)]
 
 
+class ZScanPlanes(RecordModel):
+    """Inclusive physical Z planes for an X scan, in micrometres."""
+
+    start: float = Field(allow_inf_nan=False)
+    end: float = Field(allow_inf_nan=False)
+    step: float = Field(default=200, gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _check_range(self) -> Self:
+        if self.end < self.start:
+            raise ValueError("Z end must be at least Z start")
+        return self
+
+    @property
+    def positions(self) -> list[float]:
+        count = math.floor((self.end - self.start) / self.step + 1e-9) + 1
+        return [self.start + i * self.step for i in range(count)]
+
+
 class CameraSamplingYZ(RecordModel):
     """Per-camera specimen-space (y, z) sampling in micrometres for line-scan volumes."""
 
@@ -137,6 +156,7 @@ class LineScan(RecordModel):
     camera_rate_fraction: float | None = Field(default=0.95, gt=0, lt=1, allow_inf_nan=False)
     target_frame_rate_hz: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     y_stack: YScanRows | None = None
+    z_stack: ZScanPlanes | None = None
 
     def resolve_camera_sampling_yz(self, camera_id: str) -> CameraSamplingYZ | None:
         """Return the configured (y, z) sampling in µm, or ``None`` to keep the magnification-derived size."""
@@ -146,6 +166,8 @@ class LineScan(RecordModel):
     def _check_window(self) -> Self:
         if self.y_stack is not None and self.axis != "x":
             raise ValueError("a Y array requires X sweeps")
+        if self.z_stack is not None and self.axis != "x":
+            raise ValueError("a Z stack requires X sweeps")
         count = (self.end - self.start) / self.spacing
         if count < 1 or not math.isclose(count, round(count), rel_tol=1e-9, abs_tol=1e-9):
             raise ValueError("line scan end must exceed start by a whole number of sample spacings")

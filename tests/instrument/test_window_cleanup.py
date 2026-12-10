@@ -26,7 +26,9 @@ async def test_return_to_start_resets_window_before_moving():
         events.append("move")
 
     axis = SimpleNamespace(reset_continuous_scan=reset, move_abs=move)
-    inst = SimpleNamespace(_volume_scan_axis=lambda _v: axis, _hold_violations=AsyncMock(return_value=[]))
+    inst = SimpleNamespace(
+        _volume_scan_axis=lambda _v: axis, _hold_violations=AsyncMock(return_value=[]), _position_stack_axes=AsyncMock()
+    )
     progress = _PassProgress()
     await Instrument._position_volume(
         cast("Instrument", inst),
@@ -72,6 +74,7 @@ async def test_teardown_inhibits_lasers_before_window_disarm_and_continues_after
     inst = SimpleNamespace(
         _all_lasers=list, _stop_signal_generators=stop, _abort_pass=abort, _close_stacks=AsyncMock(return_value=[])
     )
+    inst._halt_stack_axes = lambda progress: Instrument._halt_stack_axes(cast("Instrument", inst), progress)
     monkeypatch.setattr("vxl.instrument.core._disable_lasers_and_halt", disable)
     errors = await Instrument._teardown_capture(
         cast("Instrument", inst),

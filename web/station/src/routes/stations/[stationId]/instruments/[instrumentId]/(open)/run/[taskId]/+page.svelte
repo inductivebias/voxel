@@ -124,6 +124,15 @@
     if (task?.scan?.y_stack) updateScan({ y_stack: { ...task.scan.y_stack, ...patch } }, context);
   }
 
+  function updatePlanes(patch: Partial<NonNullable<LineScan['z_stack']>>, context: EditContext = {}): void {
+    if (!task?.scan?.z_stack) return;
+    const planes = { ...task.scan.z_stack, ...patch };
+    patchTask(
+      { scan: { ...task.scan, z_stack: planes }, z: { type: 'fixed', start: planes.start, end: planes.start } },
+      context
+    );
+  }
+
   const cameraIds = $derived(instrument ? Object.keys(instrument.hal.detection) : []);
 
   function cameraSampling(cameraId: string): CameraSamplingYZ | undefined {
@@ -144,6 +153,11 @@
   const sweepCount = $derived(
     task?.scan?.y_stack
       ? Math.floor((task.scan.y_stack.end - task.scan.y_stack.start) / task.scan.y_stack.step + 1e-9) + 1
+      : 1
+  );
+  const planeCount = $derived(
+    task?.scan?.z_stack
+      ? Math.floor((task.scan.z_stack.end - task.scan.z_stack.start) / task.scan.z_stack.step + 1e-9) + 1
       : 1
   );
   const zChunkEdge = $derived(instrument ? Math.max(64, 1 << instrument.state.output.max_level) : 128);
@@ -352,12 +366,12 @@
   {@const stage = instrument.stage}
   <div class="flex page-body flex-col gap-4 pb-0!">
     {#if task.scan}
-      <Section heading={task.scan.y_stack ? 'XY-Scan' : 'X-Scan'} variant="bordered">
+      <Section heading={task.scan.z_stack ? 'XYZ-Scan' : task.scan.y_stack ? 'XY-Scan' : 'X-Scan'} variant="bordered">
         <div class="flex flex-col gap-3">
           <FieldRow label="Axis">
             <Select
               value={task.scan.axis}
-              options={task.scan.y_stack ? (['x'] as const) : (['x', 'y', 'z'] as const)}
+              options={task.scan.y_stack || task.scan.z_stack ? (['x'] as const) : (['x', 'y', 'z'] as const)}
               formatLabel={(axis) => axis.toUpperCase()}
               onChange={(axis) => updateScan({ axis })}
               {disabled}
@@ -465,8 +479,53 @@
               />
             </FieldRow>
           {/if}
+          {#if task.scan.z_stack}
+            <FieldRow label="Z planes">
+              <StageNumericField
+                stage={instrument.stage}
+                axis="z"
+                value={task.scan.z_stack.start}
+                prefix="Start"
+                {unit}
+                onChange={(start, edit) => updatePlanes({ start }, edit)}
+                {disabled}
+              />
+              <StageNumericField
+                stage={instrument.stage}
+                axis="z"
+                value={task.scan.z_stack.end}
+                prefix="End"
+                {unit}
+                onChange={(end, edit) => updatePlanes({ end }, edit)}
+                {disabled}
+              />
+            </FieldRow>
+            <FieldRow label="Z step">
+              <NumberBox
+                value={task.scan.z_stack.step}
+                min={0.001}
+                step={0.001}
+                bigStep={10}
+                suffix="µm"
+                aria-label="Z step between Y groups"
+                onEditStart={() => instrument.edits.hold()}
+                onChange={(step, edit) => updatePlanes({ step }, edit)}
+                {disabled}
+              />
+              <Button variant="quiet" size="sm" onclick={() => updateScan({ z_stack: null })} {disabled}
+                >Remove Z stack</Button
+              >
+            </FieldRow>
+          {:else if task.scan.axis === 'x'}
+            <Button
+              variant="quiet"
+              size="sm"
+              onclick={() => updateScan({ z_stack: { start: task.z.start, end: task.z.start, step: 200 } })}
+              {disabled}>Add Z planes</Button
+            >
+          {/if}
           {#each ['x', 'y', 'z'] as const as axis}
-            {#if axis !== task.scan.axis && !(axis === 'y' && task.scan.y_stack)}
+            {#if axis !== task.scan.axis && !(axis === 'y' && task.scan.y_stack) && !(axis === 'z' && task.scan.z_stack)}
               <FieldRow label={`Hold ${axis.toUpperCase()}`}>
                 <StageNumericField
                   stage={instrument.stage}
@@ -481,7 +540,10 @@
           {/each}
           {@render darkFramesField()}
           <p class="text-sm text-fg-muted">
-            {#if task.scan.y_stack}
+            {#if task.scan.z_stack}
+              Each X end is exclusive. Complete all Y strips at a Z height, then advance Z by the inclusive plane step.
+              Stacked axes move between strips with laser output inhibited.
+            {:else if task.scan.y_stack}
               Each X end is exclusive. Y moves between sweeps, up to the inclusive Y end in whole steps. Z must already
               be at its hold position. Every sweep runs in positive X and is saved as a separate volume.
             {:else}
@@ -515,16 +577,24 @@
                       speed
                     ).toFixed(1)} s
                   </li>
-                  {#if task.scan.y_stack}
-                    <li>Y sweeps: {sweepCount.toLocaleString()} at {task.scan.y_stack.step} µm steps</li>
+                  {#if task.scan.y_stack || task.scan.z_stack}
+                    <li>Z planes: {planeCount.toLocaleString()}</li>
+                    {#if task.scan.y_stack}<li>
+                        Y sweeps: {sweepCount.toLocaleString()} at {task.scan.y_stack.step} µm steps per Z plane
+                      </li>{/if}
                     <li>
                       Total frames per camera: {(
-                        Math.round((task.scan.end - task.scan.start) / task.scan.spacing) * sweepCount
+                        Math.round((task.scan.end - task.scan.start) / task.scan.spacing) *
+                        sweepCount *
+                        planeCount
                       ).toLocaleString()}
                     </li>
                     <li>
-                      Total sweep time: {(((task.scan.end - task.scan.start) / speed) * sweepCount).toFixed(1)} s, plus return
-                      travel and Y positioning
+                      Total sweep time: {(
+                        ((task.scan.end - task.scan.start) / speed) *
+                        sweepCount *
+                        planeCount
+                      ).toFixed(1)} s, plus return travel and Y/Z positioning
                     </li>
                   {/if}
                   <li>
