@@ -37,7 +37,7 @@ from rigup import DeviceHandle, DeviceInterface, DeviceProps, PropResults, Resul
 from vxl.devices.axes import ContinuousAxisHandle, StepMode, TTLStepperConfig
 from vxl.devices.camera import CameraHandle, CaptureState, SensorROI
 from vxl.devices.camera.base import SnapshotFrameInfo, TriggerMode
-from vxl.devices.daq.clocked import Signals
+from vxl.devices.daq.clocked import GenerationCountDiscrepancy, Signals
 from vxl.devices.daq.recording import RecordedPass, RecorderArm
 from vxl.hal import HAL, ContinuousScan, HardwareTopology
 from vxl.preview import PreviewLayer, PreviewSourceEmission, PreviewViewport, preview_source_header
@@ -95,6 +95,28 @@ def _warn_frame_shortfalls(recorded: RecordedPass, counts: dict[str, int], expec
             "use scan.json exposure positions to locate missing planes"
         )
     return recorded.model_copy(update={"warnings": warnings, "violations": violations})
+
+
+def _reconcile_generation_count(
+    recorded: RecordedPass, count: GenerationCountDiscrepancy, cameras: set[str], waveforms: set[str], frames: int
+) -> RecordedPass:
+    """Downgrade a one-cycle AO count shortfall to a warning only when independent records verify capture."""
+    # Only camera-trigger waveforms are covered by these independent records.
+    verified = (
+        count.expected - count.generated == count.samples_per_cycle
+        and count.expected == frames * count.samples_per_cycle
+        and waveforms == cameras
+        and _complete_trigger_loopbacks(recorded, cameras, frames)
+    )
+    message = count.message
+    if verified:
+        message += "; complete camera capture and electrical TTL/FIRE records verified; retained as a warning"
+        return recorded.model_copy(
+            update={"warnings": [*recorded.warnings, message], "violations": [*recorded.violations, message]}
+        )
+    return recorded.model_copy(
+        update={"violations": [*recorded.violations, message + "; independent capture verification failed"]}
+    )
 
 
 def _complete_trigger_loopbacks(recorded: RecordedPass, cameras: set[str], frames: int) -> bool:
@@ -2960,25 +2982,13 @@ class Instrument:
         recorded = await recorder.finish(_RECORDER_FINISH_TIMEOUT_S)
         progress.recording = False
         if generation_count is not None:
-            camera_ids = {self._channel_config(uid).detection for uid in channels}
-            signals = self._store.value.imaging.profiles[volume.profile].sync[scan.generator]
-            # Only camera-trigger waveforms are covered by these independent records.
-            verified = (
-                generation_count.expected - generation_count.generated == generation_count.samples_per_cycle
-                and generation_count.expected == planned.division.cycles * generation_count.samples_per_cycle
-                and set(signals.waveforms) == camera_ids
-                and _complete_trigger_loopbacks(recorded, camera_ids, planned.division.cycles)
+            recorded = _reconcile_generation_count(
+                recorded,
+                generation_count,
+                {self._channel_config(uid).detection for uid in channels},
+                set(self._store.value.imaging.profiles[volume.profile].sync[scan.generator].waveforms),
+                planned.division.cycles,
             )
-            message = generation_count.message
-            if verified:
-                message += "; complete camera capture and electrical TTL/FIRE records verified; retained as a warning"
-                recorded = recorded.model_copy(
-                    update={"warnings": [*recorded.warnings, message], "violations": [*recorded.violations, message]}
-                )
-            else:
-                recorded = recorded.model_copy(
-                    update={"violations": [*recorded.violations, message + "; independent capture verification failed"]}
-                )
         if shortfalls:
             recorded = _warn_frame_shortfalls(
                 recorded,
