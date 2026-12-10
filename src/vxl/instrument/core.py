@@ -110,9 +110,9 @@ def _complete_trigger_loopbacks(recorded: RecordedPass, cameras: set[str], frame
         recorded.errors
         or readback.get("digital_events_truncated")
         or not cameras
-        or set(recorded.frames) != cameras
+        or not cameras <= set(recorded.frames)
         or any(len(recorded.frames[camera]) != frames for camera in cameras)
-        or readback.get("marker_counts") != dict.fromkeys(cameras, frames)
+        or any(readback.get("marker_counts", {}).get(camera) != frames for camera in cameras)
         or len(lines) != len(cameras)
         or len(set(lines)) != len(lines)
         or set(events) != set(lines)
@@ -2892,7 +2892,6 @@ class Instrument:
         if planned.window is not None:
             await axis.arm_scan_window(*planned.window)
         progress.recording = True
-        camera_ids = sorted({self._channel_config(uid).detection for uid in channels})
         await recorder.arm(
             RecorderArm(
                 filter_s=planned.division.filter_s,
@@ -2903,7 +2902,6 @@ class Instrument:
                 first_exposure=planned.first_exposure,
                 speed=planned.speed,
                 active_markers=sorted({ch.camera.uid for ch in channels.values()}),
-                markers=camera_ids,
             )
         )
         await _gather_hardware(*(ch.camera.begin_batch(planned.division.cycles) for ch in channels.values()))

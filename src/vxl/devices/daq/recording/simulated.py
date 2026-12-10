@@ -48,10 +48,9 @@ class SimulatedPositionRecorder(PositionRecorder):
     def arm(self, request: RecorderArm) -> None:
         if self._request is not None:
             raise RuntimeError(f"{self.uid}: a pass is already recording; finish or abort it first")
-        markers = self._markers_for(request)
         self._associator = PassAssociator(
             request,
-            list(markers),
+            list(self._markers),
             rate_hz=_RATE_HZ,
             filter_s=self.filter_s if request.filter_s is None else request.filter_s,
             filter_clock_s=0.0,
@@ -78,7 +77,7 @@ class SimulatedPositionRecorder(PositionRecorder):
             name: np.array(
                 [first + k * request.spacing for k in range(request.frames) if k not in self._missing.get(name, ())]
             )
-            for name in self._markers_for(request)
+            for name in self._markers
         }
         travel_s = (first + (request.frames - 1) * request.spacing + step - request.origin) / request.speed
         total = _LEAD_SAMPLES + _TAIL_SAMPLES + (max(math.ceil(travel_s * _RATE_HZ), 0) if moving else 0)
@@ -94,7 +93,7 @@ class SimulatedPositionRecorder(PositionRecorder):
                 "filter_s": self.filter_s if request.filter_s is None else request.filter_s,
                 "filter_clock_s": 0.0,
                 "encoder_a": self.encoder_a,
-                "markers": self._markers_for(request),
+                "markers": self.markers,
             },
             validate=False,
         )

@@ -353,12 +353,11 @@ class NiPositionRecorder(PositionRecorder):
     def arm(self, request: RecorderArm) -> None:
         if self._pass is not None:
             raise RuntimeError(f"{self.uid}: a pass is already recording; finish or abort it first")
-        markers = self._markers_for(request)
         lease = self._hub.reserve_input_task(
             self.uid,
-            counters=1 + len(markers),
+            counters=1 + len(self._markers),
             timed_di_lines=self._clock_lines,
-            input_pfis=(self.encoder_a, self._encoder_b, *markers.values()),
+            input_pfis=(self.encoder_a, self._encoder_b, *self._markers.values()),
         )
         recording = _Pass(self.uid, lease, block_samples=self._block_samples, rate_hz=self._rate_hz)
         try:
@@ -400,8 +399,6 @@ class NiPositionRecorder(PositionRecorder):
         """Create and commit every task, verify the readbacks, and build the associator."""
         requested_filter_s = self.filter_s if request.filter_s is None else request.filter_s
         lease = recording.lease
-        markers = self._markers_for(request)
-        marker_items = list(markers.items())
         encoder_a, encoder_b, *marker_terminals = lease.input_pfi_paths
         clock_source = f"/{self._hub.device_name}/di/SampleClock"
 
@@ -424,8 +421,8 @@ class NiPositionRecorder(PositionRecorder):
         encoder.ci_encoder_b_input_dig_sync_enable = synchronized
 
         edge_channels: dict[str, CIChannel] = {}
-        for index, ((name, _), counter, terminal) in enumerate(
-            zip(marker_items, lease.counter_paths[1:], marker_terminals, strict=True)
+        for index, (name, counter, terminal) in enumerate(
+            zip(self._markers, lease.counter_paths[1:], marker_terminals, strict=True)
         ):
             task = recording.add_task(f"marker{index}")
             recording.edges[name] = task
@@ -480,7 +477,7 @@ class NiPositionRecorder(PositionRecorder):
         )
 
         recording.associator = PassAssociator(
-            request, list(markers), rate_hz=rate_hz, filter_s=filter_s, filter_clock_s=filter_clock_s
+            request, list(self._markers), rate_hz=rate_hz, filter_s=filter_s, filter_clock_s=filter_clock_s
         )
         recording.readback = {
             "device": self._hub.device_name,
@@ -501,8 +498,8 @@ class NiPositionRecorder(PositionRecorder):
                         else 0.0
                     ),
                 }
-                for (name, _), counter, terminal in zip(
-                    marker_items, lease.counter_paths[1:], marker_terminals, strict=True
+                for name, counter, terminal in zip(
+                    self._markers, lease.counter_paths[1:], marker_terminals, strict=True
                 )
             },
             "filter_requested_s": requested_filter_s,
