@@ -10,6 +10,7 @@ from .acquisition import (
     LineScan,
     PlannedVolume,
     VolumeStatus,
+    ZScanPlanes,
     default_camera_sampling_yz,
 )
 from .dataset import Dataset, DatasetFormat, DatasetStatus
@@ -41,5 +42,6 @@ __all__ = [
     "RemoteTarget",
     "StorageSpec",
     "VolumeStatus",
+    "ZScanPlanes",
     "default_camera_sampling_yz",
 ]

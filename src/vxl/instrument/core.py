@@ -60,6 +60,7 @@ from .config import (
     RoutingRule,
     TaskPatch,
     WriterPatch,
+    ZRange,
 )
 from .errors import (
     InstrumentBusyError,
@@ -241,6 +242,7 @@ class _PassProgress:
     recording: bool = False
     moving: bool = False
     moving_y: bool = False
+    moving_z: bool = False
     finished: bool = False
 
 
@@ -2126,6 +2128,12 @@ class Instrument:
                 )
                 for point in positions
             ]
+            if task.scan is not None and task.scan.z_stack is not None:
+                resolved = [
+                    (point, ZRange(start=plane, end=plane), routes)
+                    for plane in task.scan.z_stack.positions
+                    for point, _hold, routes in resolved
+                ]
             if task.iteration is IterationOrder.POSITION_MAJOR:
                 ordered = ((point, z, routes, profile) for point, z, routes in resolved for profile in task.profiles)
             else:
@@ -2739,6 +2747,36 @@ class Instrument:
                 found[f"Task '{volume.task}' / profile '{volume.profile}': {violation}"] = None
         return list(found)
 
+    async def _position_stack_axes(self, volume: PlannedVolume, progress: "_PassProgress | None") -> None:
+        """Position explicitly stacked axes with emission inhibited by the capture workflow."""
+        if volume.scan is None:
+            return
+        for name, target, stack in (
+            ("z", volume.z_start, volume.scan.z_stack),
+            ("y", volume.y, volume.scan.y_stack),
+        ):
+            if stack is None:
+                continue
+            axis = getattr(self._hal.stage, name)
+            if abs(await axis.get_position() - target) <= 1e-6:
+                continue
+            if progress is not None:
+                setattr(progress, f"moving_{name}", True)
+            await axis.move_abs(target, wait=True)
+            if progress is not None:
+                setattr(progress, f"moving_{name}", False)
+
+    async def _halt_stack_axes(self, progress: "_PassProgress | None") -> list[Exception]:
+        errors: list[Exception] = []
+        if progress is not None:
+            for name in ("y", "z"):
+                if getattr(progress, f"moving_{name}"):
+                    try:
+                        await getattr(self._hal.stage, name).halt()
+                    except Exception as error:
+                        errors.append(error)
+        return errors
+
     async def _position_volume(
         self, volume: PlannedVolume, planned: ContinuousPass | None, progress: "_PassProgress | None"
     ) -> None:
@@ -2749,15 +2787,9 @@ class Instrument:
         if volume.scan is not None and planned is not None:
             if violations := await self._hold_violations(volume):
                 raise OperationRejectedError("; ".join(violations))
-            if volume.scan.y_stack is not None:
-                if abs(await self._hal.stage.y.get_position() - volume.y) > 1e-6:
-                    if progress is not None:
-                        progress.moving_y = True
-                    await self._hal.stage.y.move_abs(volume.y, wait=True)
-                    if progress is not None:
-                        progress.moving_y = False
-                if violations := await self._hold_violations(volume, positioned=True):
-                    raise OperationRejectedError("; ".join(violations))
+            await self._position_stack_axes(volume, progress)
+            if violations := await self._hold_violations(volume, positioned=True):
+                raise OperationRejectedError("; ".join(violations))
             if progress is not None:
                 progress.moving = True
             await self._volume_scan_axis(volume).move_abs(planned.start, wait=True)
@@ -2786,7 +2818,14 @@ class Instrument:
                 continue
             axis = getattr(self._hal.stage, name)
             position = await axis.get_position()
-            repositioned = name == "y" and volume.scan.y_stack is not None and not positioned
+            stacked = (name == "y" and volume.scan.y_stack is not None) or (
+                name == "z" and volume.scan.z_stack is not None
+            )
+            repositioned = stacked and not positioned
+            if stacked:
+                lower, upper = await asyncio.gather(axis.get_lower_limit(), axis.get_upper_limit())
+                if not lower <= target <= upper:
+                    violations.append(f"stacked {name.upper()} target {target:g} µm is outside [{lower:g}, {upper:g}]")
             if await axis.is_moving() or (not repositioned and abs(position - target) > 1.0):
                 violations.append(f"held {name.upper()} must already be stationary at {target:g} µm (now {position:g})")
         return violations
@@ -3163,11 +3202,7 @@ class Instrument:
                 window_errors.append(error)
         errors[:0] = window_errors
         errors[:0] = _report("disable_laser_output", laser_chans, laser_results, collect=True)
-        if progress is not None and progress.moving_y:
-            try:
-                await self._hal.stage.y.halt()
-            except Exception as error:
-                errors.append(error)
+        errors.extend(await self._halt_stack_axes(progress))
         try:
             await self._stop_signal_generators()
         except Exception as error:
