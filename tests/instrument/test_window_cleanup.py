@@ -43,7 +43,7 @@ async def test_return_to_start_resets_window_before_moving():
 @pytest.mark.parametrize("finished", [False, True])
 @pytest.mark.parametrize("disarm_fails", [False, True])
 @pytest.mark.parametrize("ttl_available", [False, True])
-async def test_teardown_closes_window_first_and_continues_after_failure(
+async def test_teardown_inhibits_lasers_before_window_disarm_and_continues_after_failure(
     monkeypatch, finished, disarm_fails, ttl_available
 ):
     events = []
@@ -79,7 +79,7 @@ async def test_teardown_closes_window_first_and_continues_after_failure(
         cast("ContinuousAxisHandle", axis),
         _PassProgress(prepared=True, finished=finished),
     )
-    assert events[:3] == ["window", "laser/halt", "daq"]
+    assert events[:3] == ["laser/halt", "window", "daq"]
     assert ("abort/retry" in events) is not finished
     assert len(errors) == int(disarm_fails)
     assert axis.reset_ttl_stepper.await_count == int(ttl_available)

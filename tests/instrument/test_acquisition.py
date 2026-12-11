@@ -1,7 +1,7 @@
 import asyncio
 import json
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Literal, cast
 
 import pytest
 from ome_zarr_writer import ScaleLevel
@@ -18,6 +18,7 @@ from vxl_records import (
 from vxlib.vector import Vec3D
 
 from vxl.devices.camera import CaptureState
+from vxl.devices.camera.base import TriggerMode
 from vxl.hal.topology import AcquisitionGeometry
 from vxl.instrument import (
     AcquisitionRequest,
@@ -43,12 +44,16 @@ class _Writer:
         self._closing = False
         self.released = False
         self.opened_kwargs: list[dict[str, object]] = []
+        self.opened_subpaths: list[PurePosixPath] = []
+        self.updated_darkfield: list[tuple[PurePosixPath, dict[str, object]]] = []
+        self.batch_triggers: list[tuple[int, TriggerMode]] = []
 
     async def check_writable(self, _storage: StorageSpec) -> None:
         return
 
     async def open_stack(self, *, storage: StorageSpec, subpath: PurePosixPath, **_kwargs: object) -> LocalLocation:
         self._closing = False
+        self.opened_subpaths.append(subpath)
         self.opened_kwargs.append(_kwargs)
         target = self._root / storage.path.as_posix() / f"{subpath.as_posix()}.ome.zarr"
         return LocalLocation(
@@ -58,8 +63,18 @@ class _Writer:
             path=str(target),
         )
 
-    async def begin_batch(self, _num_frames: int) -> None:
-        return
+    async def update_dataset_darkfield(
+        self,
+        *,
+        storage: StorageSpec,
+        subpath: PurePosixPath,
+        darkfield: dict[str, object],
+    ) -> None:
+        _ = storage
+        self.updated_darkfield.append((subpath, darkfield))
+
+    async def begin_batch(self, num_frames: int, trigger_mode: TriggerMode = TriggerMode.ON) -> None:
+        self.batch_triggers.append((num_frames, trigger_mode))
 
     async def capture_state(self) -> CaptureState:
         return CaptureState.CLOSED if self._closing else CaptureState.DONE
@@ -78,7 +93,15 @@ async def writer(opened_instrument: Instrument, tmp_path: Path, monkeypatch: pyt
     instrument = opened_instrument
     writer = _Writer(tmp_path / "data")
     camera = instrument._hal.cameras["camera_1"]
-    for name in ("check_writable", "open_stack", "begin_batch", "capture_state", "close_stack", "release_writer"):
+    for name in (
+        "check_writable",
+        "open_stack",
+        "update_dataset_darkfield",
+        "begin_batch",
+        "capture_state",
+        "close_stack",
+        "release_writer",
+    ):
         monkeypatch.setattr(camera, name, getattr(writer, name))
     await instrument.add_task(
         AcquisitionTask(
@@ -303,9 +326,9 @@ async def test_stepped_batch_capture_starts_signal_generators_with_finite_batch_
     orig_stop = daq.stop
     orig_begin_batch = writer.begin_batch
 
-    async def begin_batch(frames: int) -> None:
+    async def begin_batch(frames: int, trigger_mode: TriggerMode = TriggerMode.ON) -> None:
         events.append(("batch", frames))
-        await orig_begin_batch(frames)
+        await orig_begin_batch(frames, trigger_mode)
 
     async def start(repeat: int | None = None) -> None:
         events.append(("start", repeat))
@@ -337,3 +360,52 @@ async def test_stepped_batch_capture_starts_signal_generators_with_finite_batch_
         ("stop", None),
         ("stop", None),
     ]
+
+
+@pytest.mark.parametrize(("threshold_s", "count", "expect_after"), [(600.0, 256, False), (0.0, 200, True)])
+async def test_dark_frame_acquisition_before_and_conditional_after(
+    opened_instrument: Instrument,
+    records: SQLiteRecords,
+    writer: _Writer,
+    threshold_s: float,
+    count: int,
+    expect_after: bool,
+) -> None:
+    instrument = opened_instrument
+    instrument._dark_frame_post_scan_threshold_s = threshold_s
+    await instrument.update_task("task", TaskPatch(acquire_dark_frames=True, dark_frame_count=count))
+
+    started = await instrument.start_acquisition(
+        AcquisitionRequest(storage=StorageSpec(path=PurePosixPath("dark-run")))
+    )
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=5)
+    persisted = await records.acquisitions.get(started.id)
+    assert persisted.status is AcquisitionStatus.COMPLETED
+
+    expected_subpaths = [
+        PurePosixPath("volumes/000001/single_gfp/gfp.ome.zarr/dark/before"),
+        PurePosixPath("volumes/000001/single_gfp/gfp"),
+    ]
+    if expect_after:
+        expected_subpaths.append(PurePosixPath("volumes/000001/single_gfp/gfp.ome.zarr/dark/after"))
+    assert writer.opened_subpaths == expected_subpaths
+    assert writer.opened_kwargs[0]["num_frames"] == count
+    full, rem = divmod(count, 64)
+    expected_dark = [(64, TriggerMode.OFF)] * full + ([(rem, TriggerMode.OFF)] if rem else [])
+    assert writer.batch_triggers == [*expected_dark, (1, TriggerMode.ON), *(expected_dark if expect_after else [])]
+
+    vol_df = persisted.volumes[0].darkfield
+    assert vol_df is not None
+    assert vol_df["enabled"] is True
+    assert vol_df["frames"] == count
+    assert "before" not in vol_df
+    assert "after" not in vol_df
+    ch_df = cast("dict[str, dict[str, object]]", vol_df["channels"])["gfp"]
+    assert ch_df["before"] == "dark/before.ome.zarr"
+    assert ch_df["acquisition_before"] == "volumes/000001/single_gfp/gfp.ome.zarr/dark/before.ome.zarr"
+    assert ch_df["acquisition_after"] == (
+        "volumes/000001/single_gfp/gfp.ome.zarr/dark/after.ome.zarr" if expect_after else None
+    )
+    assert len(writer.updated_darkfield) == 1
+    assert writer.updated_darkfield[0][0] == PurePosixPath("volumes/000001/single_gfp/gfp")
+    assert writer.updated_darkfield[0][1]["after"] == ("dark/after.ome.zarr" if expect_after else None)
