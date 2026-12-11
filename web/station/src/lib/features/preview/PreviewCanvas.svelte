@@ -13,14 +13,17 @@
   import {
     AXIS_GUTTER_X,
     AXIS_GUTTER_Y,
+    channelRectInBoundingBox,
     computeImagePhysicalExtent,
     type ImagePhysicalExtent,
+    type NormalizedRect,
     resolvePhysicalStageAxis,
     zProjectionFactor
   } from './axis-ticks';
   import PreviewAxisTicks from './PreviewAxisTicks.svelte';
   import PreviewChannels from './PreviewChannels.svelte';
   import PreviewNavigationControls from './PreviewNavigationControls.svelte';
+  import { channelBoundingBox } from './render';
   import { channelCameraKey, type PreviewChannel, type PreviewSession, wheelZoomFactor } from './session.svelte';
 
   interface Props {
@@ -317,16 +320,21 @@
     const cameraId = channel ? cameraKey(channel) : cameraOptions[0]?.id;
     const camera = cameraId ? instrument?.cameras.get(cameraId) : undefined;
     const det = cameraId ? instrument?.hal.detection[cameraId] : undefined;
+    const rotationDeg = channel?.rotationDeg ?? det?.rotation_deg ?? 0;
 
-    if (camera && det && camera.pixelSizeUm) {
-      const binning = Math.max(1, camera.binning?.value ?? 1);
+    let frameSizePx: { x: number; y: number } | null = null;
+    let binning = 1;
+    let gpuBinX = 1;
+    let gpuBinY = 1;
+    if (camera) {
+      binning = Math.max(1, camera.binning?.value ?? 1);
       const gpuBinXRaw = camera.getProp('gpu_bin_x')?.value;
       const gpuBinYRaw = camera.getProp('gpu_bin_y')?.value;
-      const gpuBinX = typeof gpuBinXRaw === 'number' && gpuBinXRaw > 0 ? gpuBinXRaw : 1;
-      const gpuBinY = typeof gpuBinYRaw === 'number' && gpuBinYRaw > 0 ? gpuBinYRaw : 1;
+      gpuBinX = typeof gpuBinXRaw === 'number' && gpuBinXRaw > 0 ? gpuBinXRaw : 1;
+      gpuBinY = typeof gpuBinYRaw === 'number' && gpuBinYRaw > 0 ? gpuBinYRaw : 1;
 
       const roi = camera.roi.value;
-      const frameSizePx = roi
+      frameSizePx = roi
         ? {
             x: Math.floor(Math.floor(roi.w / binning) / gpuBinX),
             y: Math.floor(Math.floor(roi.h / binning) / gpuBinY)
@@ -341,39 +349,39 @@
                   y: Math.floor(Math.floor(camera.sensorSizePx.y / binning) / gpuBinY)
                 }
               : null;
+    }
+    if (!frameSizePx && channel && channel.sensorWidth > 0 && channel.sensorHeight > 0) {
+      frameSizePx = { x: channel.sensorWidth, y: channel.sensorHeight };
+    }
+    if (!frameSizePx) return null;
 
-      if (frameSizePx) {
-        const extent = computeImagePhysicalExtent({
-          frameSizePx,
-          pixelSizeUm: camera.pixelSizeUm,
-          magnification: det.magnification,
-          binning,
-          gpuBinning: { x: gpuBinX, y: gpuBinY },
-          rotationDeg: channel?.rotationDeg ?? det.rotation_deg ?? 0,
-          zProjection: zProjectionFactor(det.acquisition_geometry)
-        });
-        if (extent) return extent;
-      }
+    if (camera?.pixelSizeUm && det) {
+      const extent = computeImagePhysicalExtent({
+        frameSizePx,
+        pixelSizeUm: camera.pixelSizeUm,
+        magnification: det.magnification,
+        binning,
+        gpuBinning: { x: gpuBinX, y: gpuBinY },
+        rotationDeg,
+        zProjection: zProjectionFactor(det.acquisition_geometry)
+      });
+      if (extent) return extent;
     }
 
-    const [fovW, fovH] = fov ?? [0, 0];
-    if (Number.isFinite(fovW) && Number.isFinite(fovH) && fovW > 0 && fovH > 0) {
-      return { widthUm: fovW, heightZUm: fovH, heightSheetUm: fovH };
-    }
-    return null;
+    // No pixel size (or magnification): label the image in pixels rather than guessing a physical scale.
+    const pxExtent = computeImagePhysicalExtent({
+      frameSizePx,
+      pixelSizeUm: { x: 1, y: 1 },
+      magnification: 1,
+      rotationDeg
+    });
+    return pxExtent ? { ...pxExtent, unit: 'px' } : null;
   }
 
-  function channelImageAspect(channel: PreviewChannel | undefined, extent: ImagePhysicalExtent | null): number {
-    if (extent && extent.widthUm > 0 && extent.heightSheetUm > 0) {
-      return extent.widthUm / extent.heightSheetUm;
-    }
-    if (channel && channel.sensorWidth > 0 && channel.sensorHeight > 0) {
-      const quarterTurns = ((Math.round(channel.rotationDeg / 90) % 2) + 2) % 2;
-      return quarterTurns === 1
-        ? channel.sensorHeight / channel.sensorWidth
-        : channel.sensorWidth / channel.sensorHeight;
-    }
-    return previewer.boundingBoxAspect;
+  /** Where the renderer draws this channel inside the shared bounding box of all visible channels. */
+  function channelImageRect(channel: PreviewChannel | undefined): NormalizedRect | null {
+    if (!channel) return null;
+    return channelRectInBoundingBox(channel, channelBoundingBox(previewer.channels));
   }
 
   // ── Scale bar ──
@@ -476,7 +484,8 @@
             <PreviewAxisTicks
               {extent}
               viewport={previewer.viewport}
-              imageAspect={channelImageAspect(channel, extent)}
+              boundingAspect={previewer.boundingBoxAspect}
+              imageRect={channelImageRect(channel)}
               canvasW={viewW}
               canvasH={viewH}
               {stagePos}
@@ -518,7 +527,8 @@
       <PreviewAxisTicks
         extent={primaryExtent}
         viewport={previewer.viewport}
-        imageAspect={previewer.boundingBoxAspect}
+        boundingAspect={previewer.boundingBoxAspect}
+        imageRect={channelImageRect(primaryChannel)}
         canvasW={viewW}
         canvasH={viewH}
         {stagePos}
