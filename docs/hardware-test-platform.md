@@ -117,11 +117,11 @@ Steps and findings from setting up on Ubuntu (`colfax-4`, kernel `7.0.0-48-gener
    ```
    Builds the `pcie-dma` DKMS kernel module and installs to `/opt/samadhi`. A reboot is required to load `pcie-dma`.
 
-3. **Tucsen `TUCam` Linux SDK (`libTUCam.so.1` + `TUCam.py`)**
-   - `Libra 5514 Setup.zip` includes the Windows `TUCam.dll` (`SamplePro(General) v1.0.51.0`) but **not** Linux `libTUCam.so.1` or `TUCam.py`.
-   - Older Linux SDK `ubuntu18.04_20240628` (`sdk/install.sh` + `bin/libphxapi-x86_64.so` copied to `/usr/lib/`) exports C++ mangled symbols (`_Z14TUCAM_Api_Init...`, which `TUCam.py` can wrap via `nm -D`), and only probes `OpenCyUSB` and `OpenPhxCore` (Active Silicon)—it does **not** probe Samadhi/GenTL for the Libra 5514.
-   - A current Linux `libTUCam.so.1` built with Samadhi/GenTL support is required from Tucsen (`support@tucsencameras.com`).
-   - `TUCam.py` from `Cephla-Lab/squid` (`master`: `software/control/TUCam.py`) works on `PYTHONPATH` once a compatible `libTUCam.so.1` is in `/usr/lib` or `/usr/local/lib`.
+3. **Tucsen `TUCam` Linux SDK (`libTUCam.so.1` + `TUCam.py`) — or use `TucsenGenTLCamera` instead**
+   - `Libra 5514 Setup.zip` includes the Windows `SamplePro.exe` + `TUCam.dll` (`SamplePro(General) v1.0.51.0`) but **not** Linux `libTUCam.so.1` or `TUCam.py`.
+   - Older Linux SDK `ubuntu18.04_20240628` (`sdk/install.sh` + `bin/libphxapi-x86_64.so` copied to `/usr/lib/`) exports C++ mangled symbols (`_Z14TUCAM_Api_Init...`), and only probes `OpenCyUSB` and `OpenPhxCore` (Active Silicon)—it does **not** probe Samadhi/GenTL for the Libra 5514.
+   - To use `vxl_drivers.cameras.tucsen.TucsenCamera`, a current Linux `libTUCam.so.1` built with Samadhi/GenTL support is required from Tucsen (`support@tucsencameras.com`), plus `TUCam.py` on `PYTHONPATH`.
+   - **Recommended Linux alternative (`vxl_drivers.cameras.tucsen_gentl.TucsenGenTLCamera`):** bypasses `libTUCam.so.1` and `TUCam.py` completely by talking directly to `/usr/lib/samadhi_cxp.cti` over GenTL via `ctypes` (see [Tucsen GenTL driver](#tucsen-gentl-driver-colfax-4) below).
 
 4. **NI-DAQmx (`ni-daqmx`)**
    Install the NI Linux Device Drivers `.deb` for your Ubuntu release from NI, then:
@@ -134,8 +134,27 @@ Steps and findings from setting up on Ubuntu (`colfax-4`, kernel `7.0.0-48-gener
    uv run python -c "import nidaqmx.system; print([d.name for d in nidaqmx.system.System.local().devices])"
    ```
 
-5. **Voxel station init & serve**
+5. **Web UI build, station init & serve**
    ```bash
+   uv sync --all-packages --extra web
+   vp -C web install --frozen-lockfile
+   vp -C web/station build
    uv run vxl station init --name colfax-4
-   PYTHONPATH=/path/to/dir/containing/TUCam.py uv run vxl serve
+   uv run vxl serve
    ```
+
+## Tucsen GenTL driver (`colfax-4`)
+
+Verified on `colfax-4` against `Tucsen L5514 Pro-100G` (serial `RBSI21626006`, firmware `1B01260529010000`) on `Samadhi CXP-QSFP28(A185260803057)`:
+
+- **Driver:** `vxl_drivers.cameras.tucsen_gentl.TucsenGenTLCamera` (`drivers/src/vxl_drivers/cameras/tucsen_gentl.py`).
+- **Tests:** `uv run pytest drivers/tests/test_tucsen_gentl.py -v` (hardware-free fake GenTL producer).
+- **Exclusive device access:** Only one process can hold `/dev/pcie_dma0`. Close `samadhi_viewer_cxp` before starting Voxel, otherwise `TLUpdateInterfaceList` fails with `set as master failed!: Device or resource busy`. (Note: `/opt/samadhi/start_app.sh` must be launched via its `/usr/bin/samadhi_viewer_cxp` symlink, not directly.)
+- **`libstdc++.so.6` preload:** `samadhi_cxp.cti` links `/opt/samadhi/usr/lib/libstdc++.so.6` (`gcc48`), which collides with `numpy` if `numpy` is imported first (causing a segfault in `TLUpdateInterfaceList` and in `harvesters`/`genicam._gentl`). The driver loads `ctypes.CDLL("libstdc++.so.6", mode=ctypes.RTLD_GLOBAL)` before `samadhi_cxp.cti`.
+- **Pixel formats & operation modes:** From the camera's `Leo5514_CXP.xml` (GenICam URL `Local:TDI.zip;200000;6738`), `PixelFormat` (`0xA018`) is gated by `SensorOperationMode` (`0xA148`):
+  - `MONO8` (`0x0101`) / `MONO10` (`0x0102`) → `SensorOperationMode = 3` (`Speed`)
+  - `MONO12` (`0x0103`) → `SensorOperationMode = 1` (`Standard`)
+  - `MONO16` (`0x0105`) → `SensorOperationMode = 0` (`Dynamic`)
+- **Binning:** `BinningSelector` (`0xA184`) maps `1 → 0` (`4608×3072`), `2 → 1` (`2304×1536`), `4 → 3` (`1152×768`).
+- **Stream lifecycle:** `DevOpenDataStream` caches the active format and dimensions, so `_start()` closes any leftover stream and opens a fresh `DataStream` after writing format, binning, and trigger registers, listening on `EVENT_NEW_BUFFER` (`1`).
+- **Preview without NI-DAQmx:** Voxel's `start_preview()` defaults to `TriggerMode.ON`. When running with a simulated DAQ (`ao_main` simulated), set `free_run: true` in the camera's `init` config (e.g. `~/.voxel/instruments/libra-5514.voxel/config.yaml`) so preview runs free-running (`TriggerMode = 0`) instead of timing out (`EventGetData` `-1011`).

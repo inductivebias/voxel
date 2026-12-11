@@ -70,6 +70,7 @@ firmware, operating-system drivers, and vendor runtimes.
 | PCO sCMOS cameras | `vxl_drivers.cameras.pco.PCOCamera` | `pco` package installed separately |
 | Ximea cameras | `vxl_drivers.cameras.ximea.XimeaCamera` | `ximea-camera` extra |
 | Tucsen TUCam cameras (Libra 5514) | `vxl_drivers.cameras.tucsen.TucsenCamera` | `TUCam.py` from the Tucsen SDK on `PYTHONPATH`; native TUCam runtime required |
+| Tucsen Libra 5514 Pro-100G (Samadhi GenTL) | `vxl_drivers.cameras.tucsen_gentl.TucsenGenTLCamera` | No extra Python deps; requires Samadhi `/usr/lib/samadhi_cxp.cti` |
 
 ### Lasers and AOTFs
 
