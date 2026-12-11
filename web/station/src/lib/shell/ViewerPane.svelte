@@ -140,7 +140,7 @@
                   </div>
                 {:else if preview}
                   <div class="absolute inset-0" transition:fade={{ duration: 120 }}>
-                    <PreviewCanvas previewer={preview} fov={instrument.fov} />
+                    <PreviewCanvas previewer={preview} fov={instrument.fov} {instrument} />
                   </div>
                 {/if}
               </div>

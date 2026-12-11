@@ -57,6 +57,7 @@ export { default as RefreshCw } from '~icons/lucide/refresh-cw';
 export { default as RotateCcw } from '~icons/lucide/rotate-ccw';
 export { default as RotateCw } from '~icons/lucide/rotate-cw';
 export { default as Route } from '~icons/lucide/route';
+export { default as Ruler } from '~icons/lucide/ruler';
 export { default as Settings } from '~icons/lucide/settings-2';
 export { default as Split } from '~icons/lucide/split';
 export { default as Square } from '~icons/lucide/square';

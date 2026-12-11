@@ -31,11 +31,20 @@ export interface OpticalAssemblyConfig {
   routing: string[];
 }
 
+/** Calibrated stage-to-image mapping from HAL detection topology. */
+export interface AcquisitionGeometryConfig {
+  stage_axes: [StageAxis, StageAxis, StageAxis];
+  offset: { z: number; y: number; x: number };
+  shear_xz: number;
+  shear_yz: number;
+}
+
 /** A detection assembly: filter wheels + optics on top of a camera device. */
 export interface DetectionAssemblyConfig extends OpticalAssemblyConfig {
   filter_wheels: string[];
   magnification: number;
   rotation_deg: number;
+  acquisition_geometry?: AcquisitionGeometryConfig | null;
 }
 
 export type IlluminationAssemblyConfig = OpticalAssemblyConfig;

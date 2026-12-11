@@ -3,27 +3,44 @@
   import { onMount } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
 
+  import type { Instrument } from '$lib/core/model';
   import { prefs } from '$lib/core/prefs';
   import { clampTopLeft, fittedDrawBounds } from '$lib/core/utils/vec';
   import { RadioBar } from '@voxel/kit';
   import { displayName } from '@voxel/kit/format';
   import { pref } from '@voxel/kit/pref';
 
+  import {
+    AXIS_GUTTER_X,
+    AXIS_GUTTER_Y,
+    channelRectInBoundingBox,
+    computeImagePhysicalExtent,
+    type ImagePhysicalExtent,
+    type NormalizedRect,
+    resolvePhysicalStageAxis,
+    zProjectionFactor
+  } from './axis-ticks';
+  import PreviewAxisTicks from './PreviewAxisTicks.svelte';
   import PreviewChannels from './PreviewChannels.svelte';
   import PreviewNavigationControls from './PreviewNavigationControls.svelte';
+  import { channelBoundingBox } from './render';
   import { channelCameraKey, type PreviewChannel, type PreviewSession, wheelZoomFactor } from './session.svelte';
 
   interface Props {
     previewer: PreviewSession;
     /** Field of view as a `[width, height]` µm tuple (`instrument.fov`), or null when unavailable. */
     fov: [number, number] | null;
+    /** Active instrument for live stage positions, camera pixel sizes, binning, ROI, and magnification. */
+    instrument?: Instrument;
   }
 
-  let { previewer, fov }: Props = $props();
+  let { previewer, fov, instrument }: Props = $props();
 
   const cameraLayout = pref<'separate' | 'overlay'>('preview:camera-layout', 'separate');
   const crosshairVisible = prefs.viewer.crosshairVisible;
   const crosshairIndependent = prefs.viewer.crosshairIndependent;
+  const axisTicksVisible = prefs.viewer.axisTicksVisible;
+  const axisGridVisible = prefs.viewer.axisGridVisible;
   const DEFAULT_CROSSHAIR_POS = { normX: 0.5, normY: 0.5 } as const;
   let sharedCrosshairPos = $state.raw<{ normX: number; normY: number }>(DEFAULT_CROSSHAIR_POS);
   const crosshairPositions = new SvelteMap<string, { normX: number; normY: number }>();
@@ -290,6 +307,83 @@
     return samples;
   }
 
+  // ── Physical axis ticks ──
+  const stagePos = $derived.by(() => {
+    const stage = instrument?.stage;
+    if (!stage) return null;
+    const yAxis = resolvePhysicalStageAxis(stage.labels, 'y');
+    const zAxis = resolvePhysicalStageAxis(stage.labels, 'z');
+    return { yUm: stage.position(yAxis), zUm: stage.position(zAxis) };
+  });
+
+  function cameraExtent(channel?: PreviewChannel): ImagePhysicalExtent | null {
+    const cameraId = channel ? cameraKey(channel) : cameraOptions[0]?.id;
+    const camera = cameraId ? instrument?.cameras.get(cameraId) : undefined;
+    const det = cameraId ? instrument?.hal.detection[cameraId] : undefined;
+    const rotationDeg = channel?.rotationDeg ?? det?.rotation_deg ?? 0;
+
+    let frameSizePx: { x: number; y: number } | null = null;
+    let binning = 1;
+    let gpuBinX = 1;
+    let gpuBinY = 1;
+    if (camera) {
+      binning = Math.max(1, camera.binning?.value ?? 1);
+      const gpuBinXRaw = camera.getProp('gpu_bin_x')?.value;
+      const gpuBinYRaw = camera.getProp('gpu_bin_y')?.value;
+      gpuBinX = typeof gpuBinXRaw === 'number' && gpuBinXRaw > 0 ? gpuBinXRaw : 1;
+      gpuBinY = typeof gpuBinYRaw === 'number' && gpuBinYRaw > 0 ? gpuBinYRaw : 1;
+
+      const roi = camera.roi.value;
+      frameSizePx = roi
+        ? {
+            x: Math.floor(Math.floor(roi.w / binning) / gpuBinX),
+            y: Math.floor(Math.floor(roi.h / binning) / gpuBinY)
+          }
+        : camera.frameSizePx
+          ? { x: Math.floor(camera.frameSizePx.x / gpuBinX), y: Math.floor(camera.frameSizePx.y / gpuBinY) }
+          : channel?.overviewFrame
+            ? { x: channel.overviewFrame.width, y: channel.overviewFrame.height }
+            : camera.sensorSizePx
+              ? {
+                  x: Math.floor(Math.floor(camera.sensorSizePx.x / binning) / gpuBinX),
+                  y: Math.floor(Math.floor(camera.sensorSizePx.y / binning) / gpuBinY)
+                }
+              : null;
+    }
+    if (!frameSizePx && channel && channel.sensorWidth > 0 && channel.sensorHeight > 0) {
+      frameSizePx = { x: channel.sensorWidth, y: channel.sensorHeight };
+    }
+    if (!frameSizePx) return null;
+
+    if (camera?.pixelSizeUm && det) {
+      const extent = computeImagePhysicalExtent({
+        frameSizePx,
+        pixelSizeUm: camera.pixelSizeUm,
+        magnification: det.magnification,
+        binning,
+        gpuBinning: { x: gpuBinX, y: gpuBinY },
+        rotationDeg,
+        zProjection: zProjectionFactor(det.acquisition_geometry)
+      });
+      if (extent) return extent;
+    }
+
+    // No pixel size (or magnification): label the image in pixels rather than guessing a physical scale.
+    const pxExtent = computeImagePhysicalExtent({
+      frameSizePx,
+      pixelSizeUm: { x: 1, y: 1 },
+      magnification: 1,
+      rotationDeg
+    });
+    return pxExtent ? { ...pxExtent, unit: 'px' } : null;
+  }
+
+  /** Where the renderer draws this channel inside the shared bounding box of all visible channels. */
+  function channelImageRect(channel: PreviewChannel | undefined): NormalizedRect | null {
+    if (!channel) return null;
+    return channelRectInBoundingBox(channel, channelBoundingBox(previewer.channels));
+  }
+
   // ── Scale bar ──
   // Pick a "nice" round bar length that fits ~15-25% of the canvas width.
   const NICE_STEPS = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000];
@@ -365,16 +459,39 @@
   {/if}
 {/snippet}
 
-<div class="relative size-full">
+<div class="relative size-full {axisTicksVisible.get() && !showSeparate ? 'bg-black' : ''}">
   {#if showSeparate}
+    {@const gutterX = axisTicksVisible.get() ? AXIS_GUTTER_X : 0}
+    {@const gutterY = axisTicksVisible.get() ? AXIS_GUTTER_Y : 0}
     <div class="grid size-full grid-cols-2 gap-2 p-2">
       {#each visibleChannels as channel (channel.idx)}
+        {@const extent = cameraExtent(channel)}
         <div class="relative min-h-0 min-w-0 overflow-hidden rounded-md bg-black">
-          <canvas
-            use:registerChannelCanvas={channel}
-            class="size-full {crosshairVisible.get() ? 'cursor-crosshair' : ''}"
-          ></canvas>
-          {@render crosshairOverlay({ channelName: channel.name, cameraId: cameraKey(channel) })}
+          <div
+            class="absolute"
+            style:top="{gutterY}px"
+            style:bottom="{gutterY}px"
+            style:left="{gutterX}px"
+            style:right="{gutterX}px"
+          >
+            <canvas
+              use:registerChannelCanvas={channel}
+              class="size-full {crosshairVisible.get() ? 'cursor-crosshair' : ''}"
+            ></canvas>
+            {@render crosshairOverlay({ channelName: channel.name, cameraId: cameraKey(channel) })}
+          </div>
+          {#if axisTicksVisible.get()}
+            <PreviewAxisTicks
+              {extent}
+              viewport={previewer.viewport}
+              boundingAspect={previewer.boundingBoxAspect}
+              imageRect={channelImageRect(channel)}
+              canvasW={viewW}
+              canvasH={viewH}
+              {stagePos}
+              showGrid={axisGridVisible.get()}
+            />
+          {/if}
           <div class="pointer-events-none absolute top-2 left-2 rounded bg-canvas/80 px-2 py-1 text-sm text-fg">
             {displayName(channel.config?.detection ?? channel.name ?? '')} · {channel.label}
           </div>
@@ -382,14 +499,41 @@
       {/each}
     </div>
   {:else}
-    <canvas bind:this={canvasEl} use:panZoomAction class="size-full {crosshairVisible.get() ? 'cursor-crosshair' : ''}"
-    ></canvas>
-    {#if hasMultipleCameras && crosshairIndependent.get()}
-      {#each cameraOptions as cam (cam.id)}
-        {@render crosshairOverlay({ cameraId: cam.id, cameraLabel: cam.label })}
-      {/each}
-    {:else}
-      {@render crosshairOverlay({ cameraId: cameraOptions[0]?.id })}
+    {@const primaryChannel = visibleChannels[0]}
+    {@const primaryExtent = cameraExtent(primaryChannel)}
+    {@const gutterX = axisTicksVisible.get() ? AXIS_GUTTER_X : 0}
+    {@const gutterY = axisTicksVisible.get() ? AXIS_GUTTER_Y : 0}
+    <div
+      class="absolute"
+      style:top="{gutterY}px"
+      style:bottom="{gutterY}px"
+      style:left="{gutterX}px"
+      style:right="{gutterX}px"
+    >
+      <canvas
+        bind:this={canvasEl}
+        use:panZoomAction
+        class="size-full {crosshairVisible.get() ? 'cursor-crosshair' : ''}"
+      ></canvas>
+      {#if hasMultipleCameras && crosshairIndependent.get()}
+        {#each cameraOptions as cam (cam.id)}
+          {@render crosshairOverlay({ cameraId: cam.id, cameraLabel: cam.label })}
+        {/each}
+      {:else}
+        {@render crosshairOverlay({ cameraId: cameraOptions[0]?.id })}
+      {/if}
+    </div>
+    {#if axisTicksVisible.get()}
+      <PreviewAxisTicks
+        extent={primaryExtent}
+        viewport={previewer.viewport}
+        boundingAspect={previewer.boundingBoxAspect}
+        imageRect={channelImageRect(primaryChannel)}
+        canvasW={viewW}
+        canvasH={viewH}
+        {stagePos}
+        showGrid={axisGridVisible.get()}
+      />
     {/if}
   {/if}
 
@@ -416,7 +560,7 @@
 
   <!-- Center the ui-sm toolbar, including its p-1 padding and panel border; the minimap expands below it. -->
   <!-- top-[calc((var(--pane-header-height)-var(--ui-sm))/2-var(--spacing)-1px)] -->
-  <div class="pointer-events-none absolute top-2 left-3 z-10 w-68">
+  <div class="pointer-events-none absolute top-2 left-3 z-10 w-74">
     <PreviewNavigationControls
       {previewer}
       cameras={cameraOptions}
