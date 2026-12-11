@@ -96,3 +96,46 @@ Status key:
 - NI PCIe-6738 specifications: https://www.ni.com/docs/en-US/bundle/pcie-6738-specs/page/specs.html (REPORTED)
 - NI pinout terminology:
   https://www.ni.com/en/support/documentation/supplemental/18/pinout-terminology-and-definitions-for-ni-daq-devices.html
+
+## Linux bench setup
+
+Steps and findings from setting up on Ubuntu (`colfax-4`, kernel `7.0.0-48-generic`):
+
+1. **Python workspace & tests**
+   ```bash
+   uv sync --all-packages
+   uv run pytest drivers/tests/test_tucsen.py -v
+   ```
+   `--all-packages` is required so `vxl-drivers` is installed into `.venv`. Hardware-free tests pass (`9/9`).
+
+2. **Samadhi QSFP+ frame-grabber driver** (from `Libra 5514 Setup.zip` → `Driver/samadhi-x86_64-0.11.14.tar`)
+   ```bash
+   mkdir -p ~/tucsen-sdk/samadhi
+   tar -xf samadhi-x86_64-0.11.14.tar -C ~/tucsen-sdk/samadhi
+   sudo ~/tucsen-sdk/samadhi/install.sh
+   sudo reboot
+   ```
+   Builds the `pcie-dma` DKMS kernel module and installs to `/opt/samadhi`. A reboot is required to load `pcie-dma`.
+
+3. **Tucsen `TUCam` Linux SDK (`libTUCam.so.1` + `TUCam.py`)**
+   - `Libra 5514 Setup.zip` includes the Windows `TUCam.dll` (`SamplePro(General) v1.0.51.0`) but **not** Linux `libTUCam.so.1` or `TUCam.py`.
+   - Older Linux SDK `ubuntu18.04_20240628` (`sdk/install.sh` + `bin/libphxapi-x86_64.so` copied to `/usr/lib/`) exports C++ mangled symbols (`_Z14TUCAM_Api_Init...`, which `TUCam.py` can wrap via `nm -D`), and only probes `OpenCyUSB` and `OpenPhxCore` (Active Silicon)—it does **not** probe Samadhi/GenTL for the Libra 5514.
+   - A current Linux `libTUCam.so.1` built with Samadhi/GenTL support is required from Tucsen (`support@tucsencameras.com`).
+   - `TUCam.py` from `Cephla-Lab/squid` (`master`: `software/control/TUCam.py`) works on `PYTHONPATH` once a compatible `libTUCam.so.1` is in `/usr/lib` or `/usr/local/lib`.
+
+4. **NI-DAQmx (`ni-daqmx`)**
+   Install the NI Linux Device Drivers `.deb` for your Ubuntu release from NI, then:
+   ```bash
+   sudo apt update
+   sudo apt install -y dkms expat libopenal1 ~/Downloads/ni-ubuntu*-drivers-*.deb
+   sudo apt update && sudo apt install -y ni-daqmx
+   sudo dkms autoinstall
+   sudo reboot
+   uv run python -c "import nidaqmx.system; print([d.name for d in nidaqmx.system.System.local().devices])"
+   ```
+
+5. **Voxel station init & serve**
+   ```bash
+   uv run vxl station init --name colfax-4
+   PYTHONPATH=/path/to/dir/containing/TUCam.py uv run vxl serve
+   ```
