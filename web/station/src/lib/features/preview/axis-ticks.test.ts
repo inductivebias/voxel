@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
+  channelRectInBoundingBox,
   computeAxisTicks,
   computeEdgeRanges,
   computeImagePhysicalExtent,
   resolvePhysicalStageAxis,
+  visibleImageWindow,
   zProjectionFactor
 } from './axis-ticks.ts';
 
@@ -100,4 +102,44 @@ test('always labels both corners, uses 3 decimals in mm, and generates 100/50/10
   assert.equal(rel.ticks.find((t) => t.valueUm === 100)?.label, '+100');
   assert.equal(rel.ticks.find((t) => t.valueUm === 50)?.tier, 'medium');
   assert.equal(rel.ticks.find((t) => t.valueUm === 10)?.tier, 'minor');
+});
+
+test('labels pixel extents in px and never switches to mm', () => {
+  const ticks = computeAxisTicks(0, 2048, 720, { anchorUm: 0, pixels: true });
+  assert.equal(ticks.unit, 'px');
+  assert.equal(ticks.ticks.at(-1)?.label, '2048');
+  assert.equal(computeAxisTicks(0, 0, 720, { pixels: true }).unit, 'px');
+});
+
+test('places a channel inside the bounding box the way the renderer does', () => {
+  // A 1024x512 camera next to a 2048x2048 camera: centred, half width, quarter height.
+  const box = { maxW: 2048, maxH: 2048 };
+  assert.deepEqual(channelRectInBoundingBox({ rotationDeg: 0, sensorWidth: 1024, sensorHeight: 512 }, box), {
+    x: 0.25,
+    y: 0.375,
+    w: 0.5,
+    h: 0.25
+  });
+  // A quarter turn swaps the sensor axes.
+  assert.deepEqual(channelRectInBoundingBox({ rotationDeg: 90, sensorWidth: 1024, sensorHeight: 512 }, box), {
+    x: 0.375,
+    y: 0.25,
+    w: 0.25,
+    h: 0.5
+  });
+  assert.equal(channelRectInBoundingBox({ rotationDeg: 0, sensorWidth: 0, sensorHeight: 512 }, box), null);
+});
+
+test('clips the visible image window to the viewport', () => {
+  const rect = { x: 0.25, y: 0.375, w: 0.5, h: 0.25 };
+  const full = visibleImageWindow(rect, { x: 0, y: 0, w: 1, h: 1 });
+  assert.deepEqual(full?.local, { x: 0, y: 0, w: 1, h: 1 });
+  assert.deepEqual(full?.screen, rect);
+
+  // Zoomed into the left half of the box: only the image's left half is visible, filling the right half.
+  const zoomed = visibleImageWindow(rect, { x: 0, y: 0, w: 0.5, h: 1 });
+  assert.deepEqual(zoomed?.local, { x: 0, y: 0, w: 0.5, h: 1 });
+  assert.deepEqual(zoomed?.screen, { x: 0.5, y: 0.375, w: 0.5, h: 0.25 });
+
+  assert.equal(visibleImageWindow(rect, { x: 0, y: 0, w: 0.2, h: 1 }), null);
 });

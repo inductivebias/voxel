@@ -57,7 +57,7 @@ export const prefs = {
     navigatorVisible: pref('ui:viewer:navigator-visible', false),
     crosshairVisible: pref('ui:viewer:crosshair-visible', false),
     crosshairIndependent: pref('ui:viewer:crosshair-independent', true),
-    axisTicksVisible: pref('ui:viewer:axis-ticks-visible', true),
+    axisTicksVisible: pref('ui:viewer:axis-ticks-visible', false),
     axisGridVisible: pref('ui:viewer:axis-grid-visible', false)
   },
 

@@ -8,7 +8,9 @@
     computeAxisTicks,
     computeEdgeRanges,
     type ImagePhysicalExtent,
-    type TickTier
+    type NormalizedRect,
+    type TickTier,
+    visibleImageWindow
   } from './axis-ticks';
 
   interface Props {
@@ -16,8 +18,10 @@
     extent: ImagePhysicalExtent | null;
     /** Current pan/zoom viewport in normalized [0, 1] image coordinates. */
     viewport: PreviewViewport;
-    /** Aspect ratio of the rendered image (width / height). */
-    imageAspect: number;
+    /** Aspect ratio (width / height) of the renderer's shared bounding box (`previewer.boundingBoxAspect`). */
+    boundingAspect: number;
+    /** Where the renderer draws this image inside the bounding box (normalized; default: the whole box). */
+    imageRect?: NormalizedRect | null;
     /** Inner camera canvas CSS width in pixels (excluding gutters). */
     canvasW: number;
     /** Inner camera canvas CSS height in pixels (excluding gutters). */
@@ -28,7 +32,18 @@
     showGrid?: boolean;
   }
 
-  let { extent, viewport, imageAspect, canvasW, canvasH, stagePos, showGrid = false }: Props = $props();
+  let {
+    extent,
+    viewport,
+    boundingAspect,
+    imageRect = null,
+    canvasW,
+    canvasH,
+    stagePos,
+    showGrid = false
+  }: Props = $props();
+
+  const FULL_RECT: NormalizedRect = { x: 0, y: 0, w: 1, h: 1 };
 
   const TICK_LEN: Record<TickTier, number> = { major: 8, medium: 5.5, minor: 3 };
   const TICK_OPACITY: Record<TickTier, number> = { major: 0.9, medium: 0.65, minor: 0.4 };
@@ -36,27 +51,34 @@
   const REL_Z_OPTS = { anchorUm: 0, minLabelSpacingPx: 22, signed: true } as const;
 
   const layout = $derived.by(() => {
-    if (!extent || canvasW <= 0 || canvasH <= 0 || imageAspect <= 0) return null;
+    if (!extent || canvasW <= 0 || canvasH <= 0 || boundingAspect <= 0) return null;
+
+    // Same fit as the renderer: the bounding box is fitted to the canvas, and this image sits inside it.
+    const bounds = fittedDrawBounds(canvasW / canvasH, viewport, boundingAspect);
+    const win = visibleImageWindow(imageRect ?? FULL_RECT, viewport);
+    if (!win) return null;
 
     const outerW = canvasW + AXIS_GUTTER_X * 2;
     const outerH = canvasH + AXIS_GUTTER_Y * 2;
-    const bounds = fittedDrawBounds(canvasW / canvasH, viewport, imageAspect);
-    const left = AXIS_GUTTER_X + bounds.x * canvasW;
-    const top = AXIS_GUTTER_Y + bounds.y * canvasH;
-    const drawW = bounds.w * canvasW;
-    const drawH = bounds.h * canvasH;
+    const left = AXIS_GUTTER_X + (bounds.x + win.screen.x * bounds.w) * canvasW;
+    const top = AXIS_GUTTER_Y + (bounds.y + win.screen.y * bounds.h) * canvasH;
+    const drawW = win.screen.w * bounds.w * canvasW;
+    const drawH = win.screen.h * bounds.h * canvasH;
     if (drawW < 40 || drawH < 40) return null;
 
-    const ranges = computeEdgeRanges(extent, viewport, stagePos);
-    const absYOpts = stagePos ? { anchorUm: stagePos.yUm, minLabelSpacingPx: 54 } : undefined;
-    const absZOpts = stagePos ? { anchorUm: stagePos.zUm, minLabelSpacingPx: 22 } : undefined;
+    // Without a pixel size the extent is in image pixels: absolute edges count from the image corner.
+    const pixels = extent.unit === 'px';
+    const origin = pixels ? { yUm: 0, zUm: 0 } : stagePos;
+    const ranges = computeEdgeRanges(extent, win.local, origin);
+    const absYOpts = origin ? { anchorUm: origin.yUm, minLabelSpacingPx: 54, pixels } : undefined;
+    const absZOpts = origin ? { anchorUm: origin.zUm, minLabelSpacingPx: 22, pixels } : undefined;
     const topTicks = ranges.absY ? computeAxisTicks(ranges.absY[0], ranges.absY[1], drawW, absYOpts) : null;
     const leftTicks = ranges.absZ ? computeAxisTicks(ranges.absZ[0], ranges.absZ[1], drawH, absZOpts) : null;
-    const bottomTicks = computeAxisTicks(ranges.relY[0], ranges.relY[1], drawW, REL_Y_OPTS);
-    const rightTicks = computeAxisTicks(ranges.relZ[0], ranges.relZ[1], drawH, REL_Z_OPTS);
+    const bottomTicks = computeAxisTicks(ranges.relY[0], ranges.relY[1], drawW, { ...REL_Y_OPTS, pixels });
+    const rightTicks = computeAxisTicks(ranges.relZ[0], ranges.relZ[1], drawH, { ...REL_Z_OPTS, pixels });
 
-    const centerFracX = (0.5 - viewport.x) / viewport.w;
-    const centerFracY = (0.5 - viewport.y) / viewport.h;
+    const centerFracX = (0.5 - win.local.x) / win.local.w;
+    const centerFracY = (0.5 - win.local.y) / win.local.h;
 
     return {
       outerW,

@@ -13,6 +13,9 @@
  * - Medium ticks every 50 µm
  * - Minor ticks every 10 µm
  * - Millimetre values always display 3 decimal digits
+ *
+ * When a camera reports no pixel size, the extent is in image pixels instead (`unit: 'px'`): the top/left
+ * edges count pixels from the image's top-left corner and the bottom/right edges count from its centre.
  */
 import type { AcquisitionGeometryConfig, PreviewViewport, StageAxis, StageAxisLabels } from '$lib/core/model/types';
 
@@ -33,7 +36,15 @@ export interface AxisTick {
 
 export interface AxisTickSet {
   ticks: AxisTick[];
-  unit: 'µm' | 'mm';
+  unit: 'µm' | 'mm' | 'px';
+}
+
+/** Rectangle in normalized [0, 1] coordinates. */
+export interface NormalizedRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
 }
 
 export interface ImagePhysicalExtent {
@@ -43,6 +54,8 @@ export interface ImagePhysicalExtent {
   heightZUm: number;
   /** Vertical physical extent along the tilted sheet Z' (µm). */
   heightSheetUm: number;
+  /** `'px'` when the extent counts image pixels because the camera has no pixel size (default `'µm'`). */
+  unit?: 'µm' | 'px';
 }
 
 export interface ImageExtentParams {
@@ -134,6 +147,49 @@ export function computeImagePhysicalExtent(params: ImageExtentParams): ImagePhys
   return { widthUm, heightSheetUm, heightZUm: heightSheetUm * zProj };
 }
 
+/**
+ * Where the renderer draws one channel inside the shared bounding box of all visible channels.
+ * Mirrors `render.ts`: each channel is centred and scaled by its rotated sensor size relative to the box.
+ */
+export function channelRectInBoundingBox(
+  channel: { rotationDeg: number; sensorWidth: number; sensorHeight: number; scale?: number },
+  box: { maxW: number; maxH: number }
+): NormalizedRect | null {
+  if (box.maxW <= 0 || box.maxH <= 0 || channel.sensorWidth <= 0 || channel.sensorHeight <= 0) return null;
+  const swapped = ((Math.round(channel.rotationDeg / 90) % 2) + 2) % 2 === 1;
+  const scale =
+    typeof channel.scale === 'number' && Number.isFinite(channel.scale) && channel.scale > 0 ? channel.scale : 1;
+  const w = ((swapped ? channel.sensorHeight : channel.sensorWidth) / box.maxW) * scale;
+  const h = ((swapped ? channel.sensorWidth : channel.sensorHeight) / box.maxH) * scale;
+  return { x: (1 - w) / 2, y: (1 - h) / 2, w, h };
+}
+
+/**
+ * Visible part of an image drawn at `rect` (bounding-box coordinates) under the pan/zoom `viewport`.
+ * `local` is the visible window in the image's own [0, 1] coordinates; `screen` is where that window sits
+ * inside the fitted draw box, as fractions of the box. Null when the image is panned out of view.
+ */
+export function visibleImageWindow(
+  rect: NormalizedRect,
+  viewport: PreviewViewport
+): { local: PreviewViewport; screen: NormalizedRect } | null {
+  if (rect.w <= 0 || rect.h <= 0 || viewport.w <= 0 || viewport.h <= 0) return null;
+  const x0 = Math.max(viewport.x, rect.x);
+  const x1 = Math.min(viewport.x + viewport.w, rect.x + rect.w);
+  const y0 = Math.max(viewport.y, rect.y);
+  const y1 = Math.min(viewport.y + viewport.h, rect.y + rect.h);
+  if (x1 <= x0 || y1 <= y0) return null;
+  return {
+    local: { x: (x0 - rect.x) / rect.w, y: (y0 - rect.y) / rect.h, w: (x1 - x0) / rect.w, h: (y1 - y0) / rect.h },
+    screen: {
+      x: (x0 - viewport.x) / viewport.w,
+      y: (y0 - viewport.y) / viewport.h,
+      w: (x1 - x0) / viewport.w,
+      h: (y1 - y0) / viewport.h
+    }
+  };
+}
+
 function formatTickValue(valueUm: number, useMm: boolean, signed: boolean): string {
   const displayVal = Math.abs(valueUm) < 1e-9 ? 0 : useMm ? valueUm / 1000 : valueUm;
   const formatted = useMm ? displayVal.toFixed(3) : Math.round(displayVal).toString();
@@ -156,11 +212,14 @@ export function computeAxisTicks(
     minLabelSpacingPx?: number;
     /** Prefix positive values with `+` (for relative axes). */
     signed?: boolean;
+    /** Values are image pixels rather than µm: label in px and never switch to mm. */
+    pixels?: boolean;
   }
 ): AxisTickSet {
   const span = endUm - startUm;
+  const baseUnit = options?.pixels ? 'px' : 'µm';
   if (!Number.isFinite(startUm) || !Number.isFinite(endUm) || span <= 0 || pixelLength <= 0) {
-    return { ticks: [], unit: 'µm' };
+    return { ticks: [], unit: baseUnit };
   }
 
   const anchorUm = options?.anchorUm ?? startUm;
@@ -170,7 +229,7 @@ export function computeAxisTicks(
 
   // Pick display unit: mm when values reach 1000 µm (1 mm), otherwise µm.
   const maxAbs = Math.max(Math.abs(startUm), Math.abs(endUm));
-  const useMm = maxAbs >= 1000;
+  const useMm = !options?.pixels && maxAbs >= 1000;
 
   // Decide which tick tiers are legible at current zoom/FOV.
   const showMinor = MINOR_TICK_UM * pxPerUm >= 2.5;
@@ -228,7 +287,7 @@ export function computeAxisTicks(
   const endLabel = formatTickValue(endUm, useMm, signed);
   ticks.push({ valueUm: endUm, frac: 1, tier: 'major', label: endLabel, isCorner: true });
 
-  return { ticks, unit: useMm ? 'mm' : 'µm' };
+  return { ticks, unit: useMm ? 'mm' : baseUnit };
 }
 
 /** Visible physical ranges for all four edges given full-image extent, stage position, and zoom/pan viewport. */
