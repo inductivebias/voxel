@@ -37,8 +37,8 @@ from rigup import DeviceHandle, DeviceInterface, DeviceProps, PropResults, Resul
 from vxl.devices.axes import ContinuousAxisHandle, StepMode, TTLStepperConfig
 from vxl.devices.camera import CameraHandle, CaptureState, SensorROI
 from vxl.devices.camera.base import SnapshotFrameInfo, TriggerMode
-from vxl.devices.daq.clocked import Signals
-from vxl.devices.daq.recording import RecorderArm
+from vxl.devices.daq.clocked import GenerationCountDiscrepancy, Signals
+from vxl.devices.daq.recording import RecordedPass, RecorderArm
 from vxl.hal import HAL, ContinuousScan, HardwareTopology
 from vxl.preview import PreviewLayer, PreviewSourceEmission, PreviewViewport, preview_source_header
 from vxl.preview.protocol import StagePosition
@@ -78,6 +78,88 @@ from .snr import CameraSnrAnalysis, SnrReportResult, read_snr_report_html, rende
 from .store import PROMOTABLE_FIELDS, InstrumentStore
 
 logger = logging.getLogger(__name__)
+
+
+def _warn_frame_shortfalls(recorded: RecordedPass, counts: dict[str, int], expected: int) -> RecordedPass:
+    """Require independent exposure evidence before accepting a camera timeout."""
+    warnings = list(recorded.warnings)
+    violations = list(recorded.violations)
+    for camera_id, count in counts.items():
+        if len(recorded.frames.get(camera_id, [])) != count:
+            # A violation, not a raise, so scan.json still keeps the recorder evidence.
+            violations.append(f"{camera_id}: captured {count} frames but exposure records disagree")
+            continue
+        warnings.append(f"{camera_id}: expected {expected} exposures, recorded {count}")
+        warnings.append(
+            f"{camera_id}: retained {count}/{expected} frames after frame timeout; "
+            "use scan.json exposure positions to locate missing planes"
+        )
+    return recorded.model_copy(update={"warnings": warnings, "violations": violations})
+
+
+def _reconcile_generation_count(
+    recorded: RecordedPass, count: GenerationCountDiscrepancy, cameras: set[str], waveforms: set[str], frames: int
+) -> RecordedPass:
+    """Downgrade a one-cycle AO count shortfall to a warning only when independent records verify capture."""
+    # Only camera-trigger waveforms are covered by these independent records.
+    verified = (
+        count.expected - count.generated == count.samples_per_cycle
+        and count.expected == frames * count.samples_per_cycle
+        and waveforms == cameras
+        and _complete_trigger_loopbacks(recorded, cameras, frames)
+    )
+    message = count.message
+    if verified:
+        message += "; complete camera capture and electrical TTL/FIRE records verified; retained as a warning"
+        return recorded.model_copy(
+            update={"warnings": [*recorded.warnings, message], "violations": [*recorded.violations, message]}
+        )
+    return recorded.model_copy(
+        update={"violations": [*recorded.violations, message + "; independent capture verification failed"]}
+    )
+
+
+def _complete_trigger_loopbacks(recorded: RecordedPass, cameras: set[str], frames: int) -> bool:
+    """Require full FIRE records and complete LOW/HIGH/LOW electrical loopbacks.
+
+    The recorder's configured clock lines are the camera-trigger loopbacks. Truncated,
+    missing, initially HIGH, or unfinished pulse records cannot reconcile an AO count.
+    """
+    readback = recorded.readback
+    lines = readback.get("clock_lines", [])
+    events = readback.get("digital_events", {})
+    if (
+        recorded.errors
+        or readback.get("digital_events_truncated")
+        or not cameras
+        or not cameras <= set(recorded.frames)
+        or any(len(recorded.frames[camera]) != frames for camera in cameras)
+        or any(readback.get("marker_counts", {}).get(camera) != frames for camera in cameras)
+        or len(lines) != len(cameras)
+        or len(set(lines)) != len(lines)
+        or set(events) != set(lines)
+    ):
+        return False
+    matching_lines = 0
+    for line in lines:
+        pulses = events[line]
+        if len(pulses) != 2 * frames + 1 or not pulses[0].get("initial") or pulses[0].get("level") != 0:
+            continue
+        previous_sample = pulses[0].get("sample", -1)
+        complete = True
+        for index, event in enumerate(pulses[1:], 1):
+            sample = event.get("sample", -1)
+            if (
+                event.get("initial")
+                or "level" not in event
+                or bool(event["level"]) != bool(index % 2)
+                or not previous_sample < sample < recorded.samples
+            ):
+                complete = False
+                break
+            previous_sample = sample
+        matching_lines += int(complete)
+    return matching_lines >= len(cameras)
 
 
 async def _gather_hardware[T](*calls: Awaitable[T]) -> list[T]:
@@ -2449,7 +2531,7 @@ class Instrument:
                     volume_index=volume_index,
                 )
                 frames_done = num_frames
-                await self._update_acquisition(manifest, frames_captured=num_frames)
+                # _await_pass reports actual saved frames, including tolerated shortfalls.
             else:
                 frames_done = await self._capture_batches(manifest, volume, channels, batch_z)
         except BaseException as error:
@@ -2834,6 +2916,7 @@ class Instrument:
         progress.recording = True
         await recorder.arm(
             RecorderArm(
+                filter_s=planned.division.filter_s,
                 origin=prepared["origin"],
                 edge_spacing=info.edge_spacing,
                 frames=planned.division.cycles,
@@ -2855,8 +2938,8 @@ class Instrument:
         progress.moving = True
         await axis.start_continuous_scan(planned.end)
         try:
-            await self._await_pass(channels, axis, planned, manifest)
-            await generator.wait_until_done(planned.timeout_s)
+            shortfalls = await self._await_pass(channels, axis, planned, manifest)
+            generation_count = await generator.wait_until_done(planned.timeout_s, reconcile_count=True)
         except Exception as capture_error:
             # Preserve the recorder's count/spacing evidence before teardown discards it.
             # Inhibit emission and halt motion first; normal teardown retries any failures.
@@ -2898,6 +2981,20 @@ class Instrument:
         await axis.disarm_scan_window()
         recorded = await recorder.finish(_RECORDER_FINISH_TIMEOUT_S)
         progress.recording = False
+        if generation_count is not None:
+            recorded = _reconcile_generation_count(
+                recorded,
+                generation_count,
+                {self._channel_config(uid).detection for uid in channels},
+                set(self._store.value.imaging.profiles[volume.profile].sync[scan.generator].waveforms),
+                planned.division.cycles,
+            )
+        if shortfalls:
+            recorded = _warn_frame_shortfalls(
+                recorded,
+                {self._channel_config(uid).detection: count for uid, count in shortfalls.items()},
+                planned.division.cycles,
+            )
         final_error = None
         try:
             final = await axis.finish_continuous_scan(planned.end)
@@ -2933,7 +3030,9 @@ class Instrument:
             "pacing": pacing,
             "prepared": prepared,
             "final": final,
+            "captured_frame_shortfalls": shortfalls or {},
             "recorded": recorded.model_dump(mode="json"),
+            "generation_count": generation_count.model_dump() if generation_count is not None else None,
         }
         target = self._system.resolve_storage(manifest.storage, subpath).target / "scan.json"
         await asyncio.to_thread(_write_json, target, record)
@@ -2942,7 +3041,7 @@ class Instrument:
         if recorded.errors:
             raise RuntimeError("Recorded pass is invalid: " + "; ".join(recorded.errors))
         if recorded.warnings:
-            logger.warning("Continuous scan completed with spatial warnings: %s", "; ".join(recorded.warnings))
+            logger.warning("Continuous scan completed with warnings: %s", "; ".join(recorded.warnings))
         return recorded.warnings
 
     async def _await_pass(
@@ -2951,8 +3050,8 @@ class Instrument:
         axis: ContinuousAxisHandle,
         planned: ContinuousPass,
         manifest: AcquisitionManifest,
-    ) -> None:
-        """Wait until the axis has stopped and every camera has all its frames, within the pass timeout."""
+    ) -> dict[str, int] | None:
+        """Wait for the pass; tolerate at most 1% (capped at 10) missing frames after motion ends."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + planned.timeout_s
         stopped_at: float | None = None
@@ -2966,14 +3065,40 @@ class Instrument:
                     await self._update_acquisition(manifest, frames_captured=count)
                     last_count = count
                 next_progress = loop.time() + 0.2
-            states = await asyncio.gather(*(ch.camera.capture_state() for ch in channels.values()))
+            states = await asyncio.gather(
+                *(ch.camera.capture_state() for ch in channels.values()), return_exceptions=True
+            )
             moving = await axis.continuous_scan_moving()
+            shortfalls: dict[str, int] = {}
+            for (uid, ch), state in zip(channels.items(), states, strict=True):
+                if isinstance(state, BaseException):
+                    # Remote device exceptions arrive wrapped as RuntimeError. Only a no-frame
+                    # timeout is recoverable; writer failures and ring overruns remain fatal.
+                    if moving or "delivered no frame within" not in str(state) or "Frame timeout" not in str(state):
+                        raise state
+                    count = await ch.camera.captured_frames()
+                    if not 0 < planned.division.cycles - count <= min(10, planned.division.cycles // 100):
+                        raise state
+                    shortfalls[uid] = count
+            if (
+                not moving
+                and all(
+                    state is CaptureState.DONE or uid in shortfalls for uid, state in zip(channels, states, strict=True)
+                )
+                and shortfalls
+            ):
+                await self._update_acquisition(manifest, frames_captured=min(shortfalls.values()))
+                return shortfalls
             if not moving and all(state is CaptureState.DONE for state in states):
-                return
+                await self._update_acquisition(manifest, frames_captured=planned.division.cycles)
+                return None
             now = loop.time()
             if not moving:
                 stopped_at = now if stopped_at is None else stopped_at
-                if now - stopped_at > _PASS_STOP_GRACE_S:
+                # Let the camera's 10 s no-frame poll settle before assessing a small
+                # shortfall. Small test/diagnostic passes retain the existing fast failure.
+                grace = max(_PASS_STOP_GRACE_S, 15.0) if planned.division.cycles >= 100 else _PASS_STOP_GRACE_S
+                if now - stopped_at > grace:
                     raise RuntimeError(
                         f"the scan axis stopped before every camera had its {planned.division.cycles} frames"
                     )

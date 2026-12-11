@@ -25,7 +25,7 @@ from vxlib.quantity import VoltageRange
 from vxl.devices.daq.hub_ni import NiDaqmx
 from vxl.devices.daq.hub_ni.resources import NiTaskLease  # noqa: TC001 - annotations are evaluated at runtime
 
-from .base import EdgeDivision, EdgePacing, SignalGenerator, Signals
+from .base import EdgeDivision, EdgePacing, GenerationCountDiscrepancy, SignalGenerator, Signals
 
 
 class CounterTrigger(BaseModel):
@@ -369,7 +369,7 @@ class NiSignalGenerator(SignalGenerator):
             self._co_task.start()
         self._finite_repeat = repeat
 
-    def wait_until_done(self, timeout_s: float) -> None:
+    def wait_until_done(self, timeout_s: float, *, reconcile_count: bool = False) -> GenerationCountDiscrepancy | None:
         """Wait up to ``timeout_s`` for the counter's finite run, then for its last AO cycle.
 
         Raises:
@@ -393,10 +393,15 @@ class NiSignalGenerator(SignalGenerator):
         expected = self._finite_repeat * self._cycle_samples
         generated = self._wait_for_generated(self._ao_task, lambda count: count >= expected)
         if generated != expected:
+            if reconcile_count and self._edge_paced and expected - generated == self._cycle_samples:
+                return GenerationCountDiscrepancy(
+                    generated=generated, expected=expected, samples_per_cycle=self._cycle_samples
+                )
             raise RuntimeError(
                 f"{self.uid}: AO generated {generated} samples per channel, expected {expected} "
                 f"({self._finite_repeat} cycles of {self._cycle_samples})"
             )
+        return None
 
     def stop(self) -> None:
         """Stop the counter, let the AO cycle in progress finish, then stop the AO task.
@@ -495,6 +500,8 @@ class NiSignalGenerator(SignalGenerator):
                 "; still waiting for a rising edge" if not self._trigger.bypass_window_start_for_diagnostics else "",
             )
         self._close_counter_task()
+        if division.filter_s is not None:
+            pacing = pacing.model_copy(update={"filter_s": division.filter_s})
         try:
             divider, channel = self._create_edge_divider(source_path, pacing.filter_s, division)
             readback = self._read_edge_divider(channel, source_path, pacing.filter_s, division)

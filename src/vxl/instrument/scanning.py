@@ -6,6 +6,7 @@ generator starts a cycle every ``z_step / edge_spacing`` edges, so the planes ar
 edges apart and nothing about the spacing is rounded.
 """
 
+import logging
 import math
 from dataclasses import dataclass
 
@@ -14,6 +15,8 @@ from pydantic import ValidationError
 from vxl.devices.axes.continuous import ContinuousScanInfo
 from vxl.devices.daq.clocked import EdgeDivision, EdgePacing, Signals
 from vxl.hal.topology import ContinuousScan
+
+logger = logging.getLogger(__name__)
 
 # Travel after the last cycle ends before the axis may start decelerating.
 _LEAD_OUT_S = 0.01
@@ -37,6 +40,21 @@ class ContinuousPass:
     """Bounds of the first exposure's position: after ``initial_delay`` edges from an unknown phase."""
     timeout_s: float
     window: tuple[float, float] | None = None
+
+
+def _shortened_filter_s(configured: float, limit: float) -> float:
+    """Keep the configured width as a ceiling; ``limit`` reserves 75% of the fastest
+    quadrature phase for filter-clock quantization and transition margin."""
+    if configured <= limit:
+        return configured
+    filter_s = max(
+        v for v in (0.0, 0.1e-6, 0.5e-6, 1e-6, 2.56e-6, 5.12e-6, 10.24e-6, 20.48e-6, 100e-6, 200e-6) if v <= limit
+    )
+    if filter_s:
+        logger.warning(
+            "Shortened the %g us encoder filter to %g us for this scan speed", configured * 1e6, filter_s * 1e6
+        )
+    return filter_s
 
 
 def plan_continuous_pass(
@@ -89,10 +107,11 @@ def plan_continuous_pass(
             f"the {cycle:g} s cycle and {scan.rearm_margin_s:g} s re-arm margin do not fit between planes "
             f"{z_step / fastest:g} s apart at {scan.speed_tolerance:.0%} above the planned speed"
         )
-    if pacing.filter_s >= edge / (4 * fastest):
+    filter_s = _shortened_filter_s(pacing.filter_s, edge / (16 * fastest))
+    if pacing.filter_s and not filter_s:
         violations.append(
-            f"the {pacing.filter_s * 1e6:g} us encoder filter rejects the {edge / (4 * fastest) * 1e6:g} us "
-            "encoder transitions at this speed"
+            f"the {pacing.filter_s * 1e6:g} us encoder filter cannot be shortened enough for the "
+            f"{edge / (4 * fastest) * 1e6:g} us encoder transitions at this speed"
         )
 
     window, window_errors = _window_plan(pacing, info, z_start, frames * z_step)
@@ -132,7 +151,12 @@ def plan_continuous_pass(
             f"leaves the scan axis range [{lower:g}, {upper:g}]"
         )
     try:
-        division = EdgeDivision(cycles=frames, divider=max(divider, _MIN_DIVIDER), initial_delay=initial_delay)
+        division = EdgeDivision(
+            cycles=frames,
+            divider=max(divider, _MIN_DIVIDER),
+            initial_delay=initial_delay,
+            filter_s=filter_s if filter_s != pacing.filter_s else None,
+        )
     except ValidationError:
         violations.append(f"{frames} planes of {divider} edges exceed the generator's 32-bit counters")
         division = None

@@ -49,7 +49,11 @@ class SimulatedPositionRecorder(PositionRecorder):
         if self._request is not None:
             raise RuntimeError(f"{self.uid}: a pass is already recording; finish or abort it first")
         self._associator = PassAssociator(
-            request, list(self._markers), rate_hz=_RATE_HZ, filter_s=self.filter_s, filter_clock_s=0.0
+            request,
+            list(self._markers),
+            rate_hz=_RATE_HZ,
+            filter_s=self.filter_s if request.filter_s is None else request.filter_s,
+            filter_clock_s=0.0,
         )
         self._request = request
         self._moving = False
@@ -86,7 +90,7 @@ class SimulatedPositionRecorder(PositionRecorder):
         recorded = associator.result(
             {
                 "sample_rate_hz": _RATE_HZ,
-                "filter_s": self.filter_s,
+                "filter_s": self.filter_s if request.filter_s is None else request.filter_s,
                 "filter_clock_s": 0.0,
                 "encoder_a": self.encoder_a,
                 "markers": self.markers,

@@ -120,3 +120,12 @@ export function createLineTask(
     scan: { axis, start: position[axis], end: position[axis] + 100, spacing: 0.5, runway_s: 1 }
   };
 }
+
+/** Snap the exclusive endpoint upward, relative to start, without float-noise extra steps. */
+export function roundScanEnd(start: number, end: number, spacing: number): number {
+  if (![start, end, spacing].every(Number.isFinite) || spacing <= 0 || end <= start) return end;
+  const count = (end - start) / spacing;
+  const nearest = Math.round(count);
+  const steps = Math.max(1, Math.abs(count - nearest) <= 1e-9 * Math.max(1, count) ? nearest : Math.ceil(count));
+  return Number((start + steps * spacing).toPrecision(15));
+}

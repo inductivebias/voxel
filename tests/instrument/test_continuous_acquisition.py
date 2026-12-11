@@ -23,7 +23,8 @@ from vxl_records import (
 from vxl_records.models.acquisition import YScanRows
 
 from vxl.devices.camera import CaptureState
-from vxl.devices.daq.clocked import EdgeDivision
+from vxl.devices.daq.clocked import EdgeDivision, GenerationCountDiscrepancy
+from vxl.devices.daq.recording.base import RecordedPass
 from vxl.instrument import (
     AcquisitionPhase,
     AcquisitionRequest,
@@ -39,6 +40,7 @@ from vxl.instrument import (
     ZRange,
 )
 from vxl.instrument.config import TaskPatch
+from vxl.instrument.core import _warn_frame_shortfalls
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -79,6 +81,8 @@ def instrument_config(instrument_config: InstrumentConfig, scan_options: dict[st
         profile["sync"]["daq"].update(duration="65 ms", rest_time="15 ms")
         if axis != "z":
             profile["sync"]["daq"]["waveforms"].pop("z_axis", None)
+        if options.get("camera_only"):
+            profile["sync"]["daq"]["waveforms"].pop("laser_488", None)
     return InstrumentConfig.model_validate(config)
 
 
@@ -279,6 +283,82 @@ async def add_line(instrument: Instrument, *, axis: str = "x", y: float = 0) -> 
     )
 
 
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "camera_only": True}], indirect=True)
+@pytest.mark.parametrize(
+    "evidence",
+    ["complete", "missing_ttl", "extra_ttl", "unfinished", "truncated", "absent", "missing_fire", "write_failure"],
+)
+async def test_ao_one_cycle_shortfall_requires_complete_independent_capture(
+    opened_instrument: Instrument,
+    records: SQLiteRecords,
+    writer: _Writer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    evidence: str,
+) -> None:
+    instrument = opened_instrument
+    await add_line(instrument)
+    generator = instrument._hal.signal_generators["daq"]
+    recorder = instrument._hal.recorders["scan_recorder"]
+    original_finish = recorder.finish
+
+    async def count_mismatch(timeout_s, *, reconcile_count=False):
+        assert timeout_s > 0
+        assert reconcile_count
+        return GenerationCountDiscrepancy(generated=10, expected=20, samples_per_cycle=10)
+
+    async def finish(timeout_s):
+        recorded = await original_finish(timeout_s)
+        events = [{"sample": 0, "level": 0, "initial": True}]
+        for frame in recorded.frames["camera_1"]:
+            events.extend([{"sample": frame.sample - 1, "level": 1}, {"sample": frame.sample + 1, "level": 0}])
+        if evidence == "missing_ttl":
+            events = events[:-2]
+        elif evidence == "extra_ttl":
+            events.extend(
+                [{"sample": events[-1]["sample"] + 1, "level": 1}, {"sample": events[-1]["sample"] + 2, "level": 0}]
+            )
+        elif evidence == "unfinished":
+            events = events[:-1]
+        readback = {
+            **recorded.readback,
+            "clock_lines": ["/Dev1/port0/line0"],
+            "digital_events": {"/Dev1/port0/line0": events},
+        }
+        if evidence == "truncated":
+            readback["digital_events_truncated"] = True
+        elif evidence == "absent":
+            readback.pop("digital_events")
+        updates = {"readback": readback}
+        if evidence == "missing_fire":
+            updates["frames"] = {"camera_1": recorded.frames["camera_1"][:-1]}
+        return recorded.model_copy(update=updates)
+
+    if evidence == "write_failure":
+
+        async def close_failure():
+            raise RuntimeError("writer failed to flush")
+
+        monkeypatch.setattr(instrument._hal.cameras["camera_1"], "close_stack", close_failure)
+    monkeypatch.setattr(generator, "wait_until_done", count_mismatch)
+    monkeypatch.setattr(recorder, "finish", finish)
+    started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=10)
+    manifest = await records.acquisitions.get(started.id)
+    scan = json.loads((tmp_path / "data/run/volumes/000001/single_gfp/scan.json").read_text())
+    assert scan["generation_count"] == {"generated": 10, "expected": 20, "samples_per_cycle": 10}
+    assert writer.batches == [2]
+    if evidence == "complete":
+        assert manifest.status is AcquisitionStatus.COMPLETED, manifest.failure
+        assert manifest.volumes[0].status is VolumeStatus.COMPLETED
+        assert len(manifest.volumes[0].warnings) == 1
+        assert "electrical TTL/FIRE records verified" in manifest.volumes[0].warnings[0]
+        assert scan["recorded"]["warnings"] == manifest.volumes[0].warnings
+    else:
+        assert manifest.status is AcquisitionStatus.FAILED
+        assert manifest.volumes[0].status is VolumeStatus.FAILED
+
+
 @pytest.mark.parametrize("scan_options", [{"axis": "x"}], indirect=True)
 async def test_x_line_moves_only_x_and_persists_physical_scan(
     opened_instrument: Instrument,
@@ -455,9 +535,9 @@ async def test_window_is_armed_before_cameras_and_motion(
         events.append(("paced", division))
         return await original_paced(division)
 
-    async def wait_until_done(timeout_s: float):
+    async def wait_until_done(timeout_s: float, **kwargs):
         events.append(("wait_done", timeout_s > 0))
-        await original_wait(timeout_s)
+        return await original_wait(timeout_s, **kwargs)
 
     monkeypatch.setattr(axis, "get_continuous_scan_info", window_info)
     monkeypatch.setattr(generator, "get_edge_pacing", window_pacing)
@@ -527,7 +607,8 @@ async def test_continuous_progress_uses_first_camera_before_completion(fail: boo
             await run
     else:
         await run
-    assert [call.kwargs["frames_captured"] for call in update.call_args_list] == [5, 10, 15]
+    # A complete pass publishes its final count; a failed one does not.
+    assert [call.kwargs["frames_captured"] for call in update.call_args_list] == [5, 10, 15, *([] if fail else [20])]
     assert all(call.args == (manifest,) for call in update.call_args_list)
     count_b.assert_not_awaited()
 
@@ -842,6 +923,62 @@ async def _wait_paused(instrument: Instrument) -> None:
         await asyncio.wait_for(paused.wait(), timeout=5)
     finally:
         unsub()
+
+
+@pytest.mark.parametrize(
+    ("count", "moving", "message", "accepted"),
+    [
+        (4998, False, "delivered no frame within 10000 ms: Frame timeout", True),
+        (4989, False, "delivered no frame within 10000 ms: Frame timeout", False),
+        (0, False, "delivered no frame within 10000 ms: Frame timeout", False),
+        (4998, True, "delivered no frame within 10000 ms: Frame timeout", False),
+        (4998, False, "writer failed", False),
+    ],
+)
+async def test_pass_tolerates_only_small_terminal_frame_timeouts(count, moving, message, accepted):
+    instrument = SimpleNamespace(_update_acquisition=AsyncMock())
+    channels = {
+        "a": SimpleNamespace(
+            camera=SimpleNamespace(
+                captured_frames=AsyncMock(return_value=count),
+                capture_state=AsyncMock(side_effect=RuntimeError(message)),
+            )
+        )
+    }
+    run = Instrument._await_pass(
+        cast("Any", instrument),
+        cast("Any", channels),
+        cast("Any", SimpleNamespace(continuous_scan_moving=AsyncMock(return_value=moving))),
+        cast("Any", SimpleNamespace(timeout_s=2, division=SimpleNamespace(cycles=5000))),
+        cast("Any", object()),
+    )
+    if accepted:
+        assert await run == {"a": count}
+        assert instrument._update_acquisition.await_args.kwargs == {"frames_captured": count}
+    else:
+        with pytest.raises(RuntimeError, match=message):
+            await run
+
+
+@pytest.mark.parametrize("recorded_count", [4998, 4997])
+def test_shortfall_requires_matching_exposure_evidence(recorded_count):
+
+    shortage = "camera_1: expected 5000 exposures, recorded 4998"
+    other_error = "exposure preceded recording"
+    recorded = RecordedPass.model_construct(
+        frames={"camera_1": [None] * recorded_count},
+        violations=[shortage, other_error],
+        warnings=[],
+    )
+    if recorded_count != 4998:
+        # A violation (not a raise) so scan.json is still written before the pass fails.
+        result = _warn_frame_shortfalls(recorded, {"camera_1": 4998}, 5000)
+        assert any("exposure records disagree" in error for error in result.errors)
+    else:
+        result = _warn_frame_shortfalls(recorded, {"camera_1": 4998}, 5000)
+        assert result.errors == [other_error]
+        assert shortage in result.warnings
+        assert recorded.warnings == []
 
 
 @pytest.mark.parametrize("scan_options", [{"axis": "x"}], indirect=True)

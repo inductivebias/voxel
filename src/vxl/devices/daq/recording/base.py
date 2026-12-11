@@ -37,6 +37,7 @@ class RecorderArm(BaseModel, frozen=True, allow_inf_nan=False):
         speed: Expected scan speed in axis units per second, for the tolerance.
     """
 
+    filter_s: float | None = Field(default=None, ge=0)
     origin: float
     edge_spacing: float = Field(gt=0)
     frames: int = Field(ge=1)

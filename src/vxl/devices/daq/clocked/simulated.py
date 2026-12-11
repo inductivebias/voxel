@@ -119,8 +119,8 @@ class SimulatedSignalGenerator(SignalGenerator):
         self._sim_state = "running"
         return {"source": self._edge_source}
 
-    def wait_until_done(self, timeout_s: float) -> None:
-        del timeout_s  # simulated tasks complete instantly
+    def wait_until_done(self, timeout_s: float, *, reconcile_count: bool = False) -> None:
+        del timeout_s, reconcile_count  # simulated tasks complete instantly, without count discrepancies
         if self._finite_repeat is None:
             raise RuntimeError(
                 f"{self.uid}: wait_until_done requires a finite acquisition "

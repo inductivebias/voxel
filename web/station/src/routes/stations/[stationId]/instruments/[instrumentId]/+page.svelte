@@ -197,6 +197,7 @@
   const blockers = $derived(checks.filter((check) => check.tone === 'block').length);
 
   let starting = $state(false);
+  let ignoreErrors = $state(false);
   let togglingPause = $state(false);
   const stripLabel = $derived(manifest?.volumes.some((item) => item.scan?.axis === 'x') ? 'X-strip' : 'volume');
   const pauseAction = $derived.by(() => {
@@ -405,7 +406,9 @@
     try {
       const record = await source.startAcquisition({
         storage: store === LOCAL_STORE ? { path } : { path, remote: { store, root, stage } },
-        task_ids: taskIds
+        task_ids: taskIds,
+        // Unchecked defers to an option armed via POST /acquisition/options.
+        continue_on_error: ignoreErrors || undefined
       });
       lastRunId = record.id;
     } catch (error) {
@@ -841,6 +844,18 @@
         {:else}
           <p class="text-sm text-fg-muted">Starts once the instrument opens.</p>
         {/if}
+        <label class="flex items-center gap-2 text-sm">
+          <input
+            type="checkbox"
+            bind:checked={ignoreErrors}
+            disabled={starting}
+            aria-describedby="ignore-errors-help"
+          />
+          Ignore errors
+        </label>
+        <p id="ignore-errors-help" class="text-xs text-fg-muted">
+          Continue with the next strip if one fails. Errors are still recorded; cleanup failures stop the run.
+        </p>
         <Button
           class="w-full"
           disabled={!instrument || blockers > 0 || starting}
