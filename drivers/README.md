@@ -69,6 +69,7 @@ firmware, operating-system drivers, and vendor runtimes.
 | Hamamatsu DCAM cameras | `vxl_drivers.cameras.dcam.hamamatsu.HamamatsuCamera` | Bundled Python wrapper; native DCAM runtime required |
 | PCO sCMOS cameras | `vxl_drivers.cameras.pco.PCOCamera` | `pco` package installed separately |
 | Ximea cameras | `vxl_drivers.cameras.ximea.XimeaCamera` | `ximea-camera` extra |
+| Tucsen TUCam cameras (Libra 5514) | `vxl_drivers.cameras.tucsen.TucsenCamera` | `TUCam.py` from the Tucsen SDK on `PYTHONPATH`; native TUCam runtime required |
 
 ### Lasers and AOTFs
 
