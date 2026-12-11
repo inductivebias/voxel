@@ -56,7 +56,9 @@ export const prefs = {
     channelsVisible: pref('ui:viewer:channels-visible', true),
     navigatorVisible: pref('ui:viewer:navigator-visible', false),
     crosshairVisible: pref('ui:viewer:crosshair-visible', false),
-    crosshairIndependent: pref('ui:viewer:crosshair-independent', true)
+    crosshairIndependent: pref('ui:viewer:crosshair-independent', true),
+    axisTicksVisible: pref('ui:viewer:axis-ticks-visible', true),
+    axisGridVisible: pref('ui:viewer:axis-grid-visible', false)
   },
 
   stage: {
