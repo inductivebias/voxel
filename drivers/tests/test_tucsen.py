@@ -1,18 +1,24 @@
-"""Hardware-free tests for the Tucsen driver."""
+"""Hardware-free tests for the Tucsen driver and the hardware-test-platform template."""
 
 import ctypes
 import sys
 import types
 from enum import Enum
+from pathlib import Path
 
 import numpy as np
 import pytest
 from vxl_drivers.cameras.tucsen import TucsenCamera
 
+from rigup import DeviceConfig
+from vxl._utils.files import load_and_validate_yaml
 from vxl.devices.camera.base import TriggerMode, TriggerPolarity
+from vxl.hal.core import HAL
+from vxl.instrument import InstrumentConfig
 
 W, H, HEADER = 8, 4, 16
 I32 = ctypes.c_int32
+TEMPLATE = Path(__file__).parents[2] / "src/vxl/station/templates/builtins/hardware-test-platform.voxel.yaml"
 
 
 def _struct(name: str, fields: list[tuple[str, type]]) -> type[ctypes.Structure]:
@@ -178,3 +184,53 @@ def test_frame_size_mismatch_and_sdk_errors_raise(sdk: FakeTUCam) -> None:
     sdk.failing.add("Prop_SetValue")
     with pytest.raises(RuntimeError, match="TUCAM_Prop_SetValue failed"):
         camera.exposure_time_ms = 5.0
+
+
+def _template() -> InstrumentConfig:
+    config = load_and_validate_yaml(TEMPLATE, InstrumentConfig)
+    assert not config.semantic_violations()
+    return config
+
+
+def test_template_wires_real_daq_to_tucsen_trigger() -> None:
+    devices = _template().hal.devices
+    assert devices["nidaq_1"].target == "vxl.devices.daq.hub_ni.NiDaqmx"
+    assert devices["ao_main"].target == "vxl.devices.daq.clocked.ni.NiSignalGenerator"
+    assert devices["ao_main"].init["ports"] == {"camera": "ao21"}
+    assert devices["camera"].target == "vxl_drivers.cameras.tucsen.TucsenCamera"
+    simulated = {uid for uid, cfg in devices.items() if ".simulated." in cfg.target}
+    assert simulated == set(devices) - {"nidaq_1", "ao_main", "camera"}
+
+
+def test_template_trigger_timing() -> None:
+    profile = _template().default.imaging.profiles["trigger_test"]
+    signals = profile.sync["ao_main"]
+    ttl = signals.arrays()["camera"]
+    rate = float(signals.sample_rate)
+    high = ttl > 2.5
+    rising = np.flatnonzero(np.diff(np.r_[False, high].astype(int)) == 1)
+
+    period_ms = 1000 / signals.frame_frequency
+    width_ms = high.sum() / rate * 1000
+    exposure_ms = profile.props["camera"]["exposure_time_ms"]
+    assert rising.tolist() == [0]  # one rising edge per cycle, at the counter's cycle start
+    assert ttl.max() == 5.0
+    assert ttl[-1] == 0.0  # low again before the next cycle's edge
+    assert (period_ms, width_ms, exposure_ms) == (100.0, 10.0, 10)
+    assert period_ms - exposure_ms >= 50  # leaves well over the Libra's full-frame readout before the next edge
+
+
+async def test_template_builds_with_simulated_daq(sdk: FakeTUCam) -> None:
+    config = _template().hal
+    devices = dict(config.devices)
+    devices["nidaq_1"] = DeviceConfig(target="vxl.devices.daq.SimulatedDaqmx", init={"device_name": "Dev3"})
+    devices["ao_main"] = devices["ao_main"].model_copy(update={"target": "vxl.devices.daq.SimulatedSignalGenerator"})
+    hal = HAL(config.model_copy(update={"devices": devices}))
+    await hal.open()
+    try:
+        assert set(hal.cameras) == {"camera"}
+        assert await hal.signal_generators["ao_main"].get_ports() == {"camera": "ao21"}
+        assert "Dev_GetInfo" in sdk.calls
+    finally:
+        await hal.close()
+    assert sdk.calls[-2:] == ["Dev_Close", "Api_Uninit"]
