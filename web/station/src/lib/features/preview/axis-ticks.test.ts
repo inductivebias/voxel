@@ -1,0 +1,103 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import {
+  computeAxisTicks,
+  computeEdgeRanges,
+  computeImagePhysicalExtent,
+  resolvePhysicalStageAxis,
+  zProjectionFactor
+} from './axis-ticks.ts';
+
+function assertClose(actual: number, expected: number, eps = 1e-6): void {
+  assert.ok(Math.abs(actual - expected) <= eps, `expected ${actual} to be within ${eps} of ${expected}`);
+}
+
+test('resolves physical stage axes when labels permute logical axes', () => {
+  const labels = { x: 'Z', y: 'Y', z: 'X' };
+  assert.equal(resolvePhysicalStageAxis(labels, 'x'), 'z');
+  assert.equal(resolvePhysicalStageAxis(labels, 'y'), 'y');
+  assert.equal(resolvePhysicalStageAxis(labels, 'z'), 'x');
+  assert.equal(resolvePhysicalStageAxis(undefined, 'y'), 'y');
+});
+
+test('computes z projection factor from oblique shear', () => {
+  assert.equal(zProjectionFactor(null), 1);
+  assert.equal(
+    zProjectionFactor({ stage_axes: ['x', 'y', 'z'], offset: { x: 0, y: 0, z: 0 }, shear_xz: 0, shear_yz: 0 }),
+    1
+  );
+  assertClose(
+    zProjectionFactor({
+      stage_axes: ['x', 'y', 'z'],
+      offset: { x: 0, y: 0, z: 0 },
+      shear_xz: Math.SQRT1_2,
+      shear_yz: 0
+    }),
+    Math.SQRT1_2
+  );
+});
+
+test('computes physical image extent respecting magnification, hardware binning, rectangular GPU binning, rotation, and z projection', () => {
+  const extent = computeImagePhysicalExtent({
+    frameSizePx: { x: 1600, y: 400 },
+    pixelSizeUm: { x: 6.5, y: 6.5 },
+    magnification: 20,
+    binning: 2,
+    gpuBinning: { x: 2, y: 4 },
+    rotationDeg: 0,
+    zProjection: Math.SQRT1_2
+  });
+  // Effective pixel size: X = 6.5 * 2 * 2 / 20 = 1.3 µm, Y = 6.5 * 2 * 4 / 20 = 2.6 µm
+  assert.ok(extent);
+  assertClose(extent.widthUm, 1600 * 1.3);
+  assertClose(extent.heightSheetUm, 400 * 2.6);
+  assertClose(extent.heightZUm, 400 * 2.6 * Math.SQRT1_2);
+
+  const rotated = computeImagePhysicalExtent({
+    frameSizePx: { x: 1600, y: 800 },
+    pixelSizeUm: { x: 6.5, y: 6.5 },
+    magnification: 20,
+    binning: 2,
+    gpuBinning: 2,
+    rotationDeg: 90,
+    zProjection: 1
+  });
+  assert.ok(rotated);
+  assertClose(rotated.widthUm, 800 * 1.3);
+  assertClose(rotated.heightZUm, 1600 * 1.3);
+});
+
+test('computes absolute top/left and centered relative bottom/right ranges across zoom/pan', () => {
+  const extent = { widthUm: 1000, heightZUm: 500, heightSheetUm: 500 };
+  const full = computeEdgeRanges(extent, { x: 0, y: 0, w: 1, h: 1 }, { yUm: 2000, zUm: 300 });
+  assert.deepEqual(full.absY, [2000, 3000]);
+  assert.deepEqual(full.absZ, [300, 800]);
+  assert.deepEqual(full.relY, [-500, 500]);
+  assert.deepEqual(full.relZ, [-250, 250]);
+
+  const zoomed = computeEdgeRanges(extent, { x: 0.25, y: 0.5, w: 0.5, h: 0.5 }, { yUm: 2000, zUm: 300 });
+  assert.deepEqual(zoomed.absY, [2250, 2750]);
+  assert.deepEqual(zoomed.absZ, [550, 800]);
+  assert.deepEqual(zoomed.relY, [-250, 250]);
+  assert.deepEqual(zoomed.relZ, [0, 250]);
+});
+
+test('always labels both corners, uses 3 decimals in mm, and generates 100/50/10 µm tiers', () => {
+  const abs = computeAxisTicks(12500, 12740, 720, { anchorUm: 12500 });
+  assert.equal(abs.unit, 'mm');
+  assert.deepEqual(abs.ticks[0], { valueUm: 12500, frac: 0, tier: 'major', label: '12.500', isCorner: true });
+  assert.deepEqual(abs.ticks.at(-1), { valueUm: 12740, frac: 1, tier: 'major', label: '12.740', isCorner: true });
+  assert.equal(abs.ticks.find((t) => t.valueUm === 12510)?.tier, 'minor');
+  assert.equal(abs.ticks.find((t) => t.valueUm === 12550)?.tier, 'medium');
+  assert.equal(abs.ticks.find((t) => t.valueUm === 12600)?.label, '12.600');
+
+  const rel = computeAxisTicks(-520, 520, 720, { anchorUm: 0, signed: true });
+  assert.equal(rel.unit, 'µm');
+  assert.deepEqual(rel.ticks[0], { valueUm: -520, frac: 0, tier: 'major', label: '-520', isCorner: true });
+  assert.deepEqual(rel.ticks.at(-1), { valueUm: 520, frac: 1, tier: 'major', label: '+520', isCorner: true });
+  assert.equal(rel.ticks.find((t) => t.valueUm === 0)?.label, '0');
+  assert.equal(rel.ticks.find((t) => t.valueUm === 100)?.label, '+100');
+  assert.equal(rel.ticks.find((t) => t.valueUm === 50)?.tier, 'medium');
+  assert.equal(rel.ticks.find((t) => t.valueUm === 10)?.tier, 'minor');
+});
