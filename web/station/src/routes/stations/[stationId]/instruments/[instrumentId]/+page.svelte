@@ -9,6 +9,7 @@
     type AcquisitionStatus,
     type AcquisitionTask,
     type Compression,
+    type CompressionShuffle,
     createAreaTask,
     createLineTask,
     createPositionTask,
@@ -46,6 +47,8 @@
   const TASK_ROUTE = '/stations/[stationId]/instruments/[instrumentId]/(open)/run/[taskId]';
   const LOCAL_STORE = '__local__';
   const COMPRESSIONS: Compression[] = ['blosc.lz4', 'blosc.zstd', 'zstd', 'lz4', 'gzip', 'none'];
+  const COMPRESSION_LEVELS: ('auto' | number)[] = ['auto', 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+  const COMPRESSION_SHUFFLES: ('auto' | CompressionShuffle)[] = ['auto', 'noshuffle', 'shuffle', 'bitshuffle'];
   const DOWNSCALE_TYPES: DownscaleType[] = ['gaussian', 'mean', 'min', 'max'];
   const PYRAMID_LEVELS: ScaleLevel[] = [0, 1, 2, 3, 4, 5, 6, 7];
   const TASK_TYPES: Record<XYDefinition['mode'], string> = {
@@ -162,6 +165,38 @@
     if (!manifest?.volumes.length || !active) return 0;
     const current = framesTotal ? Math.min(1, active.frames_captured / framesTotal) : 0;
     return Math.round(((active.volume_index + current) / manifest.volumes.length) * 100);
+  });
+
+  let nowMs = $state(Date.now());
+  $effect(() => {
+    if (!capture) return;
+    nowMs = Date.now();
+    const timer = setInterval(() => {
+      nowMs = Date.now();
+    }, 1000);
+    return () => clearInterval(timer);
+  });
+
+  const elapsedSeconds = $derived.by(() => {
+    if (!manifest) return 0;
+    const started = Date.parse(manifest.started_at ?? manifest.created_at);
+    if (!Number.isFinite(started)) return 0;
+    return Math.max(0, (nowMs - started) / 1000);
+  });
+
+  const remainingSeconds = $derived.by(() => {
+    if (!manifest || !active) return null;
+    const totalFrames = manifest.volumes.reduce((sum, item) => sum + framesOf(item), 0);
+    if (totalFrames <= 0) return null;
+    let doneFrames = 0;
+    for (let i = 0; i < manifest.volumes.length; i++) {
+      if (i < active.volume_index) doneFrames += framesOf(manifest.volumes[i]);
+      else if (i === active.volume_index) doneFrames += Math.min(framesOf(manifest.volumes[i]), active.frames_captured);
+    }
+    if (doneFrames > 0 && elapsedSeconds >= 2) {
+      return Math.max(0, elapsedSeconds * ((totalFrames - doneFrames) / doneFrames));
+    }
+    return instrument ? Math.max(0, estimateSeconds(instrument) - elapsedSeconds) : null;
   });
 
   let lastRunId = $state<string | null>(null);
@@ -324,10 +359,63 @@
     return megabytes / 1000;
   }
 
+  function compressionRatio(output: Instrument['state']['output']): number {
+    const level = output.compression_level ?? 3;
+    if (output.compression === 'none' || level === 0) return 1;
+    const t = (level - 1) / 8;
+    let base: number;
+    switch (output.compression) {
+      case 'blosc.zstd':
+        base = 0.38 - 0.13 * t;
+        break;
+      case 'zstd':
+        base = 0.42 - 0.14 * t;
+        break;
+      case 'gzip':
+        base = 0.44 - 0.12 * t;
+        break;
+      case 'blosc.lz4':
+        base = 0.52 - 0.12 * t;
+        break;
+      case 'lz4':
+        base = 0.58 - 0.08 * t;
+        break;
+    }
+    const usesShuffle = output.compression.startsWith('blosc') || output.compression === 'lz4';
+    if (usesShuffle && output.compression_shuffle === 'noshuffle') {
+      base = Math.min(1, base * 1.2);
+    }
+    return base;
+  }
+
+  function pyramidOverhead(maxLevel: ScaleLevel): number {
+    let factor = 1;
+    for (let level = 1; level <= maxLevel; level++) {
+      factor += 1 / 8 ** level;
+    }
+    return factor;
+  }
+
+  function estimateCompressedGb(source: Instrument): number | null {
+    const raw = estimateGb(source);
+    if (raw === null) return null;
+    const { output } = source.state;
+    return raw * compressionRatio(output) * pyramidOverhead(output.max_level);
+  }
+
   function formatDuration(seconds: number): string {
     const minutes = Math.round(seconds / 60);
     if (minutes < 1) return `${Math.max(1, Math.round(seconds))} s`;
     return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+  }
+
+  function formatClock(seconds: number): string {
+    const total = Math.max(0, Math.round(seconds));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
   }
 
   function formatGb(gb: number | null): string {
@@ -616,7 +704,9 @@
 
         <CollapsibleSection heading="Format" bind:open={formatOpen}>
           {#snippet trailing()}
-            <span class="truncate text-sm text-fg-muted">{output.compression}, pyramid L{output.max_level}</span>
+            <span class="truncate text-sm text-fg-muted">
+              {output.compression}{output.compression !== 'none' ? ` L${output.compression_level ?? 3}` : ''}, pyramid L{output.max_level}
+            </span>
           {/snippet}
           <fieldset class="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-3" disabled={Boolean(capture)}>
             <Field label="Compression">
@@ -624,6 +714,27 @@
                 value={output.compression}
                 options={COMPRESSIONS}
                 onChange={(compression) => reportFailure(instrument.updateOutput({ compression }))}
+              />
+            </Field>
+            <Field label="Compression level">
+              <Select
+                value={output.compression_level ?? 'auto'}
+                options={COMPRESSION_LEVELS}
+                disabled={output.compression === 'none'}
+                formatLabel={(level) => (level === 'auto' ? 'Auto (3)' : String(level))}
+                onChange={(level) =>
+                  reportFailure(instrument.updateOutput({ compression_level: level === 'auto' ? null : level }))}
+              />
+            </Field>
+            <Field label="Shuffle">
+              <Select
+                value={output.compression_shuffle ?? 'auto'}
+                options={COMPRESSION_SHUFFLES}
+                disabled={!output.compression.startsWith('blosc') && output.compression !== 'lz4'}
+                formatLabel={(mode) =>
+                  mode === 'auto' ? 'Auto' : mode === 'noshuffle' ? 'No shuffle' : displayName(mode)}
+                onChange={(mode) =>
+                  reportFailure(instrument.updateOutput({ compression_shuffle: mode === 'auto' ? null : mode }))}
               />
             </Field>
             <Field label="Downscale">
@@ -717,6 +828,12 @@
             <dd>{taskAndProfile(manifest, volume)}</dd>
             <dt>Frames</dt>
             <dd class="font-mono tabular-nums">{active.frames_captured} / {framesTotal}</dd>
+            <dt>Elapsed</dt>
+            <dd class="font-mono tabular-nums">{formatClock(elapsedSeconds)}</dd>
+            <dt>Remaining</dt>
+            <dd class="font-mono tabular-nums">
+              {remainingSeconds === null ? '—' : `~${formatClock(remainingSeconds)}`}
+            </dd>
             <dt>Position</dt>
             <dd class="font-mono tabular-nums">
               {stage.qualifiedLabel('x')}
@@ -837,7 +954,15 @@
             <dt>Time</dt>
             <dd>{formatDuration(estimateSeconds(instrument))}</dd>
             <dt>Data</dt>
-            <dd>{formatGb(estimateGb(instrument))}</dd>
+            <dd>
+              {#if estimateGb(instrument) === null}
+                —
+              {:else if instrument.state.output.compression === 'none' || instrument.state.output.compression_level === 0}
+                {formatGb(estimateCompressedGb(instrument))} ({formatGb(estimateGb(instrument))} raw)
+              {:else}
+                ~{formatGb(estimateCompressedGb(instrument))} est. ({formatGb(estimateGb(instrument))} raw)
+              {/if}
+            </dd>
             <dt>Writes to</dt>
             <dd class="font-mono wrap-anywhere">{destination}</dd>
           </dl>
