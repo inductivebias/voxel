@@ -252,6 +252,18 @@ def _write_json(target: Path, payload: Mapping[str, Any]) -> None:
     target.write_text(f"{json.dumps(payload, indent=2, default=str)}\n", encoding="utf-8")
 
 
+def _pad_cycle_for_rate(cycle: Cycle, rate_hz: float | None) -> Cycle:
+    """Zero-pad ``cycle`` to match ``rate_hz`` when running on ``OwnClock`` (darkfield / preview)."""
+    if rate_hz is None or rate_hz <= 0:
+        return cycle
+    target_samples = round(float(cycle.sample_rate) / rate_hz)
+    if target_samples <= cycle.samples:
+        return cycle
+    pad = target_samples - cycle.samples
+    padded = {pin: [*samples, *([0.0] * pad)] for pin, samples in cycle.volts.items()}
+    return cycle.model_copy(update={"volts": padded})
+
+
 @dataclass(frozen=True)
 class _Acquisition:
     """A running acquisition: its activity, and the task that runs it."""
@@ -1052,7 +1064,11 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
             if self._config.scan.pacer != "software":
                 await gather_all(
                     *(
-                        hal.signal_generator(g).load(c.model_copy(update={"start": OwnClock(count=dark_frames)}))
+                        hal.signal_generator(g).load(
+                            _pad_cycle_for_rate(c, profile.target_frame_rate_hz).model_copy(
+                                update={"start": OwnClock(count=dark_frames)}
+                            )
+                        )
                         for g, c in cycles.items()
                     ),
                     message="darkfield timelines",

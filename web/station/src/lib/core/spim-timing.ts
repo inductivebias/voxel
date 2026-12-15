@@ -75,9 +75,15 @@ export function profilePeriodSeconds(profile: SpimProfile, config: SpimConfig): 
     }
   }
   if (maxDurationS <= 0) return null;
-  if (config.scan.motion !== 'sweep') return maxDurationS;
+  if (config.scan.motion !== 'sweep') {
+    return profile.target_frame_rate_hz ? Math.max(1 / profile.target_frame_rate_hz, maxDurationS) : maxDurationS;
+  }
   const margin = parseMarginFraction(config.scan.margin, 0.05);
-  return maxDurationS / Math.max(0.01, 1 - margin);
+  const minPeriod = maxDurationS / Math.max(0.01, 1 - margin);
+  if (profile.target_frame_rate_hz && profile.target_frame_rate_hz > 0) {
+    return Math.max(1 / profile.target_frame_rate_hz, minPeriod);
+  }
+  return minPeriod;
 }
 
 export function compressionRatio(output: Pick<WriterSettings, 'compression' | 'compression_level'>): number {

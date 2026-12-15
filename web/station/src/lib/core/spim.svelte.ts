@@ -42,6 +42,7 @@ export interface SpimConfig extends InstrumentConfig {
 export interface SpimProfile extends Profile {
   spacing: number;
   fov: Record<string, AreaROI>;
+  target_frame_rate_hz?: number | null;
 }
 
 /** A point of an outline, in µm, on the 2 tiled axes. */
@@ -164,6 +165,7 @@ export interface PlannedVolume {
 
 export interface SpimProfileFields extends ProfileFields {
   spacing?: number;
+  target_frame_rate_hz?: number | null;
 }
 
 /** Adds nothing; exists so code can test whether an instrument is a SPIM. */
