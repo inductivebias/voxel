@@ -1419,7 +1419,13 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
             if recorder is not None:
                 await recorder.mark_motion()
             await axis.wait_until_still(planned.timeout_s)
-            await self._wait_for_batches(cameras, batches)
+            try:
+                await self._wait_for_batches(cameras, batches)
+            except BaseException:
+                with suppress(Exception):
+                    disc = await gen.wait_until_done(0.2, reconcile_count=True)
+                    logger.warning("Generator state after batch failure on %s: discrepancy=%s", gen_id, disc)
+                raise
             discrepancy = await gen.wait_until_done(planned.timeout_s, reconcile_count=True)
             if recorder is not None:
                 recorded = await recorder.finish(planned.timeout_s)
