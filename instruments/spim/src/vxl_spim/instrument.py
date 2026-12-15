@@ -1026,6 +1026,7 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
     ) -> None:
         """Capture stationary dark frames (lasers off) for each camera of ``volume``."""
         hal = self._hal
+        await self._apply_profile(volume.profile)
         await hal.lights_off()
         profile = self._store.value.profiles[volume.profile]
         channel_of = {camera: channel for channel, of in profile.channels.items() for camera in of}
