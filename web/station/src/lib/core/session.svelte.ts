@@ -356,6 +356,11 @@ export class InstrumentSession<I extends Instrument = Instrument> {
     return this.call('move_stage', position);
   }
 
+  /** Jog stage axes at normalized velocities in [-1, 1]; 0 halts. */
+  jogStage(velocity: Partial<Record<SpecimenAxis, number>>): Promise<void> {
+    return this.call('jog_stage', velocity);
+  }
+
   /** Zooms the live image of `cameras`, which lie in 1 plane, to `box`: left, top, width and height in µm from the
    * stage position. `null` shows each whole picture. */
   updateViewport(cameras: string[], box: [number, number, number, number] | null): Promise<void> {

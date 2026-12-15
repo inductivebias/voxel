@@ -119,6 +119,16 @@ class ContinuousAxisController[D: "ContinuousAxis"](DeviceController[D], ABC):
     def halt(self) -> None:
         self.device.halt()
 
+    @action(desc="Jog at a signed velocity until stopped; 0 halts")
+    def jog(self, velocity: float) -> None:
+        if not math.isfinite(velocity):
+            raise ValueError(f"velocity must be finite, got {velocity}")
+        if velocity == 0:
+            self.device.halt()
+            return
+        self._check_ready("jog")
+        self.device.jog(velocity)
+
     @action(desc="Take count steps of spacing, 1 on each pulse at a pin; give the real spacing")
     def arm_steps(self, spacing: float, count: int, pin: str) -> float:
         self._check_ready("arm steps")
@@ -258,6 +268,11 @@ class ContinuousAxis(Device):
     @abstractmethod
     def resolution(self) -> AxisResolution: ...
 
+    @property
+    @fact(desc="Whether this axis supports continuous velocity jogging")
+    def jog_available(self) -> bool:
+        return type(self).jog is not ContinuousAxis.jog
+
     @abstractmethod
     def _get_position(self) -> float: ...
 
@@ -287,6 +302,10 @@ class ContinuousAxis(Device):
     @abstractmethod
     def halt(self) -> None:
         """Stop this axis at once, and end its scan: disarm steps, and stop a sweep."""
+
+    def jog(self, velocity: float) -> None:
+        """Jog at a signed velocity (in :attr:`unit`/s) until halted; 0 halts."""
+        raise NotImplementedError(f"{self.id} does not support velocity jogging")
 
     @abstractmethod
     def arm_steps(self, spacing: float, count: int, pin: str) -> float:
@@ -335,6 +354,12 @@ class ContinuousAxisHandle[D: ContinuousAxis](DeviceHandle[D]):
 
     async def halt(self) -> None:
         await self.call("halt")
+
+    async def jog(self, velocity: float) -> None:
+        await self.call("jog", velocity)
+
+    async def get_jog_available(self) -> bool:
+        return bool(await self.props.get_value("jog_available"))
 
     async def arm_steps(self, spacing: float, count: int, pin: str) -> float:
         """Take ``count`` steps of ``spacing``, 1 on each pulse at ``pin``. Give back the real spacing."""

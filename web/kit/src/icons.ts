@@ -37,6 +37,7 @@ export { default as Flashlight } from '~icons/lucide/flashlight';
 export { default as Folder } from '~icons/lucide/folder';
 export { default as Focus } from '~icons/lucide/focus';
 export { default as Fullscreen } from '~icons/lucide/fullscreen';
+export { default as Gamepad } from '~icons/lucide/gamepad-2';
 export { default as Github } from '~icons/lucide/github';
 export { default as GripVertical } from '~icons/lucide/grip-vertical';
 export { default as History } from '~icons/lucide/history';

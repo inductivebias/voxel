@@ -252,6 +252,19 @@ class SimulatedLinearAxis(SimulatedContinuousAxis, LinearAxis):
     def limits(self) -> Span:
         return self._limits
 
+    def jog(self, velocity: float) -> None:
+        if velocity == 0:
+            self.halt()
+            return
+        self._end_pulses()
+        self._sweep = None
+        target = self._limits.high if velocity > 0 else self._limits.low
+        here = self.position
+        if (velocity > 0 and here >= target) or (velocity < 0 and here <= target):
+            self._go([])
+            return
+        self._go([_Leg(here, target, abs(velocity))])
+
 
 class SimulatedRotationAxis(SimulatedContinuousAxis, RotationAxis):
     """A simulated rotation axis, holding speeds of 0.1 to 3600 °/s. It turns without end, or between ``lower`` and

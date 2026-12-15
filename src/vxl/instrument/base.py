@@ -38,6 +38,7 @@ from vxl.instrument.config import InstrumentConfig
 from vxl.instrument.geometry import camera_frame
 from vxl.instrument.hal import HAL, DeviceView
 from vxl.instrument.interface import InstrumentInterface, check_operations
+from vxl.instrument.jog import StageJog
 from vxl.instrument.live import Box, LiveRelay, LiveView, Plane, planes_of
 from vxl.instrument.samples import render, tune, tuning
 from vxl.instrument.signals import Timeline, TuningField
@@ -251,6 +252,10 @@ class Instrument[C: InstrumentConfig, S: InstrumentState, V: InstrumentView = In
         self._write_failures = AsyncComputed[WriteFailures](
             self._storage_target, initial=(None, {}), fn=self._check_writes
         )
+        self._jog = StageJog(axes=lambda: self._hal.stage, is_busy=self._is_jog_blocked)
+
+    def _is_jog_blocked(self) -> bool:
+        return False
 
     @property
     def name(self) -> str:
@@ -322,6 +327,7 @@ class Instrument[C: InstrumentConfig, S: InstrumentState, V: InstrumentView = In
     async def close(self) -> None:
         """End every activity, then turn off every laser and close the devices."""
         async with self._scheduler.run("closing instrument", requires=()):
+            await self._jog.stop()
             try:
                 await self._scheduler.stop_all()
             finally:
@@ -339,6 +345,7 @@ class Instrument[C: InstrumentConfig, S: InstrumentState, V: InstrumentView = In
     @failsafe(verb="stop")
     async def stop(self) -> None:
         """End every activity, then run every failsafe of every device. It never waits for the running command."""
+        await self._jog.stop()
         await self._scheduler.stop_all()
         await self._hal.stop()
 
@@ -408,6 +415,11 @@ class Instrument[C: InstrumentConfig, S: InstrumentState, V: InstrumentView = In
                     reach = f"{limits.low:g}..{limits.high:g} µm"
                     raise RejectedError(f"The stage cannot go to {value:g} µm on {axis} (it can go to {reach}).")
             await asyncio.gather(*(self._hal.stage[axis].move_to(value, wait=wait) for axis, value in moves.items()))
+
+    @action(on="stage", verb="jog")
+    async def jog_stage(self, *, x: float = 0.0, y: float = 0.0, z: float = 0.0) -> None:
+        """Jog the stage axes with normalized velocities in ``[-1, 1]``; ``0`` halts."""
+        await self._jog.command((x, y, z))
 
     @query(on="stage", verb="position")
     async def stage_position(self) -> dict[SpecimenAxis, float]:

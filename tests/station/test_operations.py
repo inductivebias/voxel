@@ -40,6 +40,7 @@ _EXAMPLES: dict[str, Mapping[str, Any] | Callable[[BasicInstrument], Mapping[str
     "save_as_default_state": {"paths": [["positions"]]},
     "restore_default_state": {"paths": [["positions"]]},
     "move_stage": {"x": 10.0, "wait": True},
+    "jog_stage": {"x": 0.0, "y": 0.0, "z": 0.0},
     "update_viewport": {"cameras": ["camera"], "box": [0.0, 0.0, 50.0, 50.0]},
     "lights_off": {},
     "lasers_off": {},

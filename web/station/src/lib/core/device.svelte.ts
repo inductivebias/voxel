@@ -183,6 +183,10 @@ export class LinearAxis extends Device {
     return this.value<boolean>('is_moving') ?? false;
   }
 
+  get jogAvailable(): boolean {
+    return this.value<boolean>('jog_available') ?? false;
+  }
+
   moveTo(position: number): Promise<void> {
     return this.run('move_to', { position });
   }

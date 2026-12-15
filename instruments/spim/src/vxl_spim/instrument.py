@@ -313,6 +313,9 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
         self._sizings = AsyncComputed[Sizings](self._space_target, initial=(None, {}), fn=self._work_out_sizings)
         self._device_unsubs: list[Teardown] = []
 
+    def _is_jog_blocked(self) -> bool:
+        return self._acquisition is not None
+
     async def open(self) -> None:
         """Open the instrument, then work out the plan again each time a camera reports its sensor or a stage axis its
         resolution, and the new task's tile also each time a device with named positions moves."""
@@ -370,6 +373,7 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
         async with self._scheduler.run("starting acquisition", requires=()):
             if self._acquisition is not None:
                 raise RejectedError("An acquisition is already running")
+            await self._jog.stop()
             state, plan = self._store.value, self._plan.value
             if not state.plan:
                 raise RejectedError("The plan has no tasks")

@@ -15,6 +15,7 @@
   import { page } from '$app/state';
   import { getInstrumentSelection, getVoxelStation } from '$lib/context.svelte';
   import { LinearAxis } from '$lib/core/device.svelte';
+  import { JOG_SPEEDS, type JogSpeed, startGamepadJog } from '$lib/core/gamepad';
   import {
     OUTLINE_LABELS,
     type OutlineKind,
@@ -68,6 +69,43 @@
     >
   );
   const moving = $derived(StagePlan.AXES.some((axis) => devices[axis]?.isMoving));
+  const jogAvailable = $derived(StagePlan.AXES.some((axis) => devices[axis]?.jogAvailable));
+  let jogArmed = $state(false);
+  let jogSpeed = $state<JogSpeed>('med');
+  let padName = $state<string | null>(null);
+  let jogDriving = $state(false);
+  const speedPreset = $derived(JOG_SPEEDS.find((s) => s.id === jogSpeed) ?? JOG_SPEEDS[1]);
+
+  $effect(() => {
+    if (running) jogArmed = false;
+  });
+
+  $effect(() => {
+    if (!jogAvailable || running || !session) return;
+    return startGamepadJog({
+      isArmed: () => jogArmed && !running,
+      axes: () => axes,
+      speedScale: () => speedPreset.scale,
+      send: (v) => void session.jogStage(v).catch((err) => reportFailure(err)),
+      onToggle: () => {
+        jogArmed = !jogArmed;
+      },
+      onCycleSpeed: () => {
+        const idx = JOG_SPEEDS.findIndex((s) => s.id === jogSpeed);
+        jogSpeed = JOG_SPEEDS[(idx + 1) % JOG_SPEEDS.length].id;
+      },
+      onHalt: () => {
+        jogArmed = false;
+        for (const axis of StagePlan.AXES) {
+          void devices[axis]?.halt().catch((err) => reportFailure(err));
+        }
+      },
+      onState: (name, driving) => {
+        padName = name;
+        jogDriving = driving;
+      }
+    });
+  });
   const limits = $derived(
     Object.fromEntries(StagePlan.AXES.map((axis) => [axis, devices[axis]?.limits])) as Partial<
       Record<SpecimenAxis, [number, number]>
@@ -404,6 +442,16 @@
               {unit}
               right={Math.max(bar.px, 48) + 32}
               disabled={running || !session}
+              jog={{
+                available: jogAvailable,
+                armed: jogArmed,
+                driving: jogDriving,
+                padName,
+                speedLabel: speedPreset.label,
+                onToggle: () => {
+                  jogArmed = !jogArmed;
+                }
+              }}
               onmove={(axis, value) => move({ [axis]: value })}
             />
           {/snippet}

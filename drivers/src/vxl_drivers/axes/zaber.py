@@ -1420,6 +1420,9 @@ class ZaberLinearAxis(LinearAxis):
             raise ValueError(f"home {position} {self.units} is outside limits [{lower}, {upper}]")
         self._set_setting(SettingConstants.LIMIT_HOME_PRESET, position, self._position_unit)
 
+    def jog(self, velocity: float) -> None:
+        self.move_vel(velocity)
+
     def move_vel(self, velocity: float) -> None:
         """Jog at a signed velocity (axis units/s) until stopped; 0 decelerates to a stop.
 
