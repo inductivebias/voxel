@@ -359,6 +359,87 @@ async def test_ao_one_cycle_shortfall_requires_complete_independent_capture(
         assert manifest.volumes[0].status is VolumeStatus.FAILED
 
 
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "camera_only": True}], indirect=True)
+async def test_ao_count_reconciliation_accepts_unused_wired_clock_lines(
+    opened_instrument: Instrument,
+    records: SQLiteRecords,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A single-camera pass on a dual-camera rig must reconcile when the second loopback stays LOW."""
+    instrument = opened_instrument
+    await add_line(instrument)
+    generator = instrument._hal.signal_generators["daq"]
+    recorder = instrument._hal.recorders["scan_recorder"]
+    original_finish = recorder.finish
+
+    async def count_mismatch(_timeout_s, *, reconcile_count=False):
+        assert reconcile_count
+        return GenerationCountDiscrepancy(generated=10, expected=20, samples_per_cycle=10)
+
+    async def finish(timeout_s):
+        recorded = await original_finish(timeout_s)
+        events = [{"sample": 0, "level": 0, "initial": True}]
+        for frame in recorded.frames["camera_1"]:
+            events.extend([{"sample": frame.sample - 1, "level": 1}, {"sample": frame.sample + 1, "level": 0}])
+        readback = {
+            **recorded.readback,
+            "clock_lines": ["/Dev1/port0/line0", "/Dev1/port0/line1"],
+            "digital_events": {
+                "/Dev1/port0/line0": events,
+                "/Dev1/port0/line1": [{"sample": 0, "level": 0, "initial": True}],
+            },
+        }
+        return recorded.model_copy(update={"readback": readback})
+
+    monkeypatch.setattr(generator, "wait_until_done", count_mismatch)
+    monkeypatch.setattr(recorder, "finish", finish)
+    started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=10)
+    manifest = await records.acquisitions.get(started.id)
+    assert manifest.status is AcquisitionStatus.COMPLETED, manifest.failure
+    assert manifest.volumes[0].status is VolumeStatus.COMPLETED
+    assert len(manifest.volumes[0].warnings) == 1
+    assert "electrical TTL/FIRE records verified" in manifest.volumes[0].warnings[0]
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "camera_only": True}], indirect=True)
+async def test_explicit_target_frame_rate_rejects_slower_camera_readout_limit(
+    opened_instrument: Instrument, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instrument = opened_instrument
+    await instrument.add_task(
+        AcquisitionTask(
+            id="fast-scan",
+            xy=XYDefinition(mode=XYMode.EXPLICIT_POINTS, points=[Point2D(x=0.0, y=0.0)]),
+            profiles=["single_gfp"],
+            z=ZRange(start=0.0, end=0.0),
+            scan=LineScan.model_validate(
+                {
+                    "axis": "x",
+                    "start": 1000.0,
+                    "end": 1160.0,
+                    "spacing": 80.0,
+                    "runway_s": 0.1,
+                    "target_frame_rate_hz": 150.0,
+                    "camera_rate_fraction": None,
+                }
+            ),
+        )
+    )
+
+    async def get_value(name: str):
+        if name == "acquisition_rate_limit_hz":
+            return 10.0
+        if name == "exposure_time_ms":
+            return 3.5
+        raise AssertionError(f"unexpected property query: {name}")
+
+    await instrument.set_active_profile("single_gfp")
+    monkeypatch.setattr(instrument._hal.cameras["camera_1"].props, "get_value", get_value)
+    with pytest.raises(OperationRejectedError, match="max acquisition rate"):
+        await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+
+
 @pytest.mark.parametrize("scan_options", [{"axis": "x"}], indirect=True)
 async def test_x_line_moves_only_x_and_persists_physical_scan(
     opened_instrument: Instrument,

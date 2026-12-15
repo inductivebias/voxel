@@ -249,6 +249,24 @@ def test_fast_scan_automatically_shortens_filter(caplog: pytest.LogCaptureFixtur
     assert "Shortened the 200 us encoder filter to 5.12 us" in caplog.text
 
 
+def test_filter_shortens_past_ni_daqmx_gap():
+    """Limits between 5.12 us and 20 us must step down to 5.12 us, skipping unsupported 10.24 us."""
+    planned, errors = plan_continuous_pass(
+        z_start=6000,
+        z_step=1.1,
+        frames=100,
+        signals=make_signals("0.1 ms", "2 ms"),
+        scan=SCAN,
+        info=INFO.model_copy(update={"edge_spacing": 0.1}),
+        pacing=PACING.model_copy(update={"filter_s": 100e-6}),
+        limits=(0, 200000),
+        camera_rate_hz=300,
+    )
+    assert not errors
+    assert planned is not None
+    assert planned.division.filter_s == pytest.approx(5.12e-6)
+
+
 def test_filter_that_cannot_be_shortened_enough_is_a_violation():
     _, errors = plan_continuous_pass(
         z_start=6000,

@@ -182,6 +182,26 @@ class TestControllerStartPaced:
             await ctrl.start_paced(EdgeDivision(cycles=1, divider=4, initial_delay=2))
         assert ctrl.state == "ready"
 
+    async def test_start_paced_driver_error_resets_to_fresh_and_rebuilds(self, monkeypatch: pytest.MonkeyPatch):
+        _, generator = _make_generator(edge_source="pfi1")
+        ctrl = SignalGeneratorController(generator)
+        sig = _signals()
+        await ctrl.load(sig)
+
+        def fail_start_paced(_division):
+            raise OSError("simulated DAQmx -88709 aborted task")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(generator, "start_paced", fail_start_paced)
+            with pytest.raises(OSError, match="-88709"):
+                await ctrl.start_paced(EdgeDivision(cycles=3, divider=5, initial_delay=10))
+        assert ctrl.state == "fresh"
+        assert ctrl.loaded is None
+        # Subsequent load() with the same signals must rebuild rather than returning early.
+        await ctrl.load(sig)
+        assert ctrl.state == "ready"
+        assert ctrl.loaded == sig
+
 
 class TestControllerValidation:
     async def test_rejects_unknown_port(self):
