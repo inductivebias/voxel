@@ -367,6 +367,13 @@
     );
   }
 
+  function setCameraProp(cameraId: string, prop: string, value: unknown): void {
+    if (!session) return;
+    const device = session.device(cameraId, AreaCamera);
+    if (!device) return;
+    reportFailure(device.set({ [prop]: value }).then(() => session.saveToProfile(cameraId, [prop])));
+  }
+
   async function start(): Promise<void> {
     if (!session) return;
     starting = true;
@@ -645,6 +652,79 @@
         </Field.Row>
       {/if}
     </Field.Rows>
+    {#each activeCameras as camId (camId)}
+      {@const cam = session?.device(camId, AreaCamera)}
+      {@const binY = cam?.prop<number>('gpu_bin_y')}
+      {@const binX = cam?.prop<number>('gpu_bin_x')}
+      {@const binMode = cam?.prop<string>('gpu_bin_mode')}
+      {@const preFilter = cam?.prop<string>('gpu_pre_filter')}
+      {@const filterSize = cam?.prop<number>('gpu_filter_size')}
+      {#if binY || binX || binMode || preFilter || filterSize}
+        <div class="mt-4 border-t border-line-faint pt-3">
+          <p class="mb-2 text-xs font-medium text-fg-muted">
+            {activeCameras.length > 1 ? `GPU binning (${camId})` : 'GPU binning'}
+          </p>
+          <Field.Rows>
+            {#if binY}
+              <Field.Row label="GPU bin Y">
+                <Select
+                  aria-label="GPU bin Y for {camId}"
+                  value={binY.value ?? 1}
+                  options={(binY.options as number[] | null) ?? [1, 2, 3, 4, 6, 8]}
+                  formatLabel={(n) => `${n}×`}
+                  onChange={(v) => setCameraProp(camId, 'gpu_bin_y', v)}
+                />
+              </Field.Row>
+            {/if}
+            {#if binX}
+              <Field.Row label="GPU bin X">
+                <Select
+                  aria-label="GPU bin X for {camId}"
+                  value={binX.value ?? 1}
+                  options={(binX.options as number[] | null) ?? [1, 2, 3, 4, 6, 8]}
+                  formatLabel={(n) => `${n}×`}
+                  onChange={(v) => setCameraProp(camId, 'gpu_bin_x', v)}
+                />
+              </Field.Row>
+            {/if}
+            {#if binMode}
+              <Field.Row label="GPU bin mode">
+                <Select
+                  aria-label="GPU bin mode for {camId}"
+                  value={binMode.value ?? 'mean'}
+                  options={(binMode.options as string[] | null) ?? ['mean', 'median', 'max', 'nearest']}
+                  formatLabel={displayName}
+                  onChange={(v) => setCameraProp(camId, 'gpu_bin_mode', v)}
+                />
+              </Field.Row>
+            {/if}
+            {#if preFilter}
+              <Field.Row label="GPU pre-filter">
+                <Select
+                  aria-label="GPU pre-filter for {camId}"
+                  value={preFilter.value ?? 'none'}
+                  options={(preFilter.options as string[] | null) ?? ['none', 'mean', 'gaussian', 'median', 'highpass']}
+                  formatLabel={displayName}
+                  onChange={(v) => setCameraProp(camId, 'gpu_pre_filter', v)}
+                />
+              </Field.Row>
+            {/if}
+            {#if filterSize}
+              <Field.Row label="GPU filter size">
+                <Select
+                  aria-label="GPU filter size for {camId}"
+                  value={filterSize.value ?? 3}
+                  options={(filterSize.options as number[] | null) ?? [3, 5]}
+                  formatLabel={(n) => `${n}×${n}`}
+                  disabled={preFilter?.value === 'none'}
+                  onChange={(v) => setCameraProp(camId, 'gpu_filter_size', v)}
+                />
+              </Field.Row>
+            {/if}
+          </Field.Rows>
+        </div>
+      {/if}
+    {/each}
   {/if}
 {/snippet}
 
