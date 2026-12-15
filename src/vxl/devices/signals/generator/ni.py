@@ -362,7 +362,8 @@ class NiGenerator(Generator):
             generated = self._wait_for_generated(self._task, lambda count: count >= expected)
             discrepancy: GenerationCountDiscrepancy | None = None
             if generated != expected:
-                if reconcile_count and expected - generated == cycle_samples:
+                shortfall = expected - generated
+                if reconcile_count and 0 < shortfall <= 4 * cycle_samples and shortfall % cycle_samples == 0:
                     discrepancy = GenerationCountDiscrepancy(
                         generated=generated, expected=expected, samples_per_cycle=cycle_samples
                     )
