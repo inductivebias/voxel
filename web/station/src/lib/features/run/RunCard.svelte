@@ -19,6 +19,7 @@
     type WriterSettings
   } from '$lib/core/spim.svelte';
   import type { Alert, KeyPath, MetadataField, MetadataSchema, SpecimenAxis, StorageSpec } from '$lib/core/types';
+  import { Quantity } from '$lib/core/utils/quantity';
   import { StopConfirm } from '$lib/features/live/ActivityButton.svelte';
   import { SPATIAL_UNITS } from '$lib/features/run/StageNumericField.svelte';
   import { LEVEL_ICONS } from '$lib/ui/levels';
@@ -352,8 +353,12 @@
 
   function setFrameRateHz(hz: number): void {
     if (!session || !activeProfile || !Number.isFinite(hz) || hz <= 0) return;
-    const duration = `${Number((1000 / hz).toFixed(4))} ms`;
     for (const [generator, timeline] of Object.entries(activeProfile.timelines)) {
+      const sampleRateHz = Quantity.parse(timeline.sample_rate)?.in('Hz');
+      const duration =
+        sampleRateHz && sampleRateHz > 0
+          ? `${Number(((Math.max(1, Math.round(sampleRateHz / hz)) / sampleRateHz) * 1000).toFixed(6))} ms`
+          : `${Number((1000 / hz).toFixed(4))} ms`;
       reportFailure(session.setGeneratorTimeline(generator, { ...timeline, duration }));
     }
   }
