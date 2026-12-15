@@ -1405,8 +1405,14 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
             batches = await gather_all(*(c.begin_batch(run.count) for c in cameras.values()), message="arm the cameras")
             await self._lights_on(profile)
             await gen.start_paced(planned.division)
-            last = planned.start + (planned.end - planned.start)
-            await axis.sweep(Sweep(first=planned.start, last=last, speed=planned.speed))
+            if planned.window is not None:
+                win_start, win_end = planned.window
+                pulses: Pulses | None = Pulses(count=run.count, pin="ttl_out")
+            else:
+                win_start = run.first
+                win_end = run.first + run.spacing * (run.count - 1)
+                pulses = None
+            await axis.sweep(Sweep(first=win_start, last=win_end, speed=planned.speed, pulses=pulses))
             if recorder is not None:
                 await recorder.mark_motion()
             await axis.wait_until_still(planned.timeout_s)
