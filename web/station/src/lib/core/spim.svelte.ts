@@ -18,6 +18,9 @@ export interface AcquisitionInfo extends ActivityInfo {
   visit: number;
   visits: number;
   stopping: boolean;
+  started_at?: string | null;
+  paused?: boolean;
+  pause_requested?: boolean;
 }
 
 /**
@@ -122,6 +125,7 @@ export interface Unplanned {
 }
 
 export type Compression = 'none' | 'gzip' | 'zstd' | 'lz4' | 'blosc.lz4' | 'blosc.zstd';
+export type CompressionShuffle = 'noshuffle' | 'shuffle' | 'bitshuffle';
 
 export type DownscaleType = 'gaussian' | 'mean' | 'min' | 'max';
 
@@ -131,6 +135,10 @@ export interface WriterSettings {
   shard_frame_chunks: number;
   batch_frames: number;
   compression: Compression;
+  compression_level?: number | null;
+  compression_shuffle?: CompressionShuffle | null;
+  skip_empty_chunks?: boolean;
+  use_gpu?: boolean;
   downscale_type: DownscaleType;
   target_shard_gb: number;
 }
@@ -141,6 +149,9 @@ export interface SpimState extends InstrumentState {
   plan: SpimTask[];
   task: TaskDefaults;
   writer: WriterSettings;
+  darkfield_frames: number;
+  darkfield_post_scan_threshold_s: number;
+  continue_on_error_next?: boolean;
 }
 
 /** 1 visit of the plan, in run order: its task, its profile, and the stage position of its stop on the tiled axes. */
@@ -238,6 +249,11 @@ export class SpimSession extends InstrumentSession<SpimInstrument> {
     return this.edits.run(() => this.call('update_writer_settings', fields));
   }
 
+  /** Applied as 1 edit, to the darkfield settings every later run uses. */
+  updateDarkfield(fields: { darkfield_frames?: number; darkfield_post_scan_threshold_s?: number }): Promise<void> {
+    return this.edits.run(() => this.call('update_darkfield', fields));
+  }
+
   /**
    * A new task of `kind` at the stage position `at`, with the defaults' settings, the active profile and a free
    * `task_<n>` id. A bounding box starts as 1 capture of the active profile around `at` when that fits in the specimen
@@ -319,8 +335,37 @@ export class SpimSession extends InstrumentSession<SpimInstrument> {
    * Runs into the instrument's storage, with this browser's name as its operator. Refused when the plan is no longer the one `fingerprint` names. `name` is the
    * run's own, which its folder can carry. Returns the new acquisition's id.
    */
-  startAcquisition(name: string | null, fingerprint: string | null): Promise<string> {
-    return this.call<string>('start_acquisition', { name, plan_fingerprint: fingerprint });
+  startAcquisition(
+    name: string | null,
+    fingerprint: string | null,
+    options?: { continue_on_error?: boolean }
+  ): Promise<string> {
+    const args: Record<string, unknown> = { name, plan_fingerprint: fingerprint };
+    if (options?.continue_on_error) args.continue_on_error = true;
+    return this.call<string>('start_acquisition', args);
+  }
+
+  /** Request pausing after the current volume / X-strip completes. */
+  pauseAcquisition(): Promise<void> {
+    return this.call('pause_acquisition');
+  }
+
+  /** Resume a paused acquisition (or cancel a pending pause). */
+  resumeAcquisition(): Promise<void> {
+    return this.call('resume_acquisition');
+  }
+
+  /** Capture a single laser-gated snapshot frame per active channel. */
+  takeSnapshot(): Promise<unknown> {
+    return this.call('take_snapshot');
+  }
+
+  /** Acquire stationary frames + dark frames and compute an HTML SNR & photobleaching report. */
+  runSnrDiagnostics(
+    numFrames = 32,
+    darkFrames = 8
+  ): Promise<{ report_id?: string; report_url?: string; report_path?: string; metrics_path?: string } | void> {
+    return this.call('run_snr_diagnostics', { num_frames: numFrames, dark_frames: darkFrames });
   }
 
   /** A running preview restarts. */

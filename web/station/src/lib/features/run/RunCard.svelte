@@ -1,9 +1,18 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { getInstrumentSelection, getNextRun, getVoxelStation } from '$lib/context.svelte';
+  import { AreaCamera } from '$lib/core/device.svelte';
   import { Operator } from '$lib/core/operator.svelte';
   import {
+    estimateCompressedBytes,
+    formatClock,
+    parseMarginFraction,
+    profilePeriodSeconds,
+    scanTimingWarnings
+  } from '$lib/core/spim-timing';
+  import {
     type Compression,
+    type CompressionShuffle,
     type DownscaleType,
     SpimInstrument,
     SpimSession,
@@ -23,6 +32,8 @@
   const AXES: SpecimenAxis[] = ['x', 'y', 'z'];
   const LOCAL = 'local';
   const COMPRESSIONS: Compression[] = ['blosc.lz4', 'blosc.zstd', 'zstd', 'lz4', 'gzip', 'none'];
+  const COMPRESSION_LEVELS: ('auto' | number)[] = ['auto', 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+  const COMPRESSION_SHUFFLES: ('auto' | CompressionShuffle)[] = ['auto', 'noshuffle', 'shuffle', 'bitshuffle'];
   const DOWNSCALES: DownscaleType[] = ['gaussian', 'mean', 'min', 'max'];
   const LEVELS = [0, 1, 2, 3, 4, 5, 6, 7];
   // The label column is as wide as its longest label; the last column holds the chevrons of rows that open a dialog.
@@ -39,6 +50,9 @@
   const session = $derived(selection.session instanceof SpimSession ? selection.session : undefined);
   const tasks = $derived(spim?.state.get('plan') ?? []);
   const writer = $derived(spim?.state.get('writer'));
+  const darkfieldFrames = $derived(spim?.state.get('darkfield_frames') ?? 0);
+  const darkfieldThresholdS = $derived(spim?.state.get('darkfield_post_scan_threshold_s') ?? 600);
+  const canUpdateDarkfield = $derived(session?.interface?.operations?.['update_darkfield'] !== undefined);
   const acquisition = $derived(session?.acquisition);
   const unit = $derived(SPATIAL_UNITS[Prefs.spatialUnit.get()]);
   const stores = $derived(station.stores);
@@ -46,6 +60,102 @@
   const next = getNextRun();
   let open = $state<'destination' | 'format' | 'metadata' | null>(null);
   let starting = $state(false);
+  let togglingPause = $state(false);
+  let continueOnError = $state(false);
+  let nowMs = $state(Date.now());
+  let startedFallbackMs = $state<number | null>(null);
+
+  $effect(() => {
+    if (!acquisition) {
+      startedFallbackMs = null;
+      return;
+    }
+    nowMs = Date.now();
+    if (startedFallbackMs === null) startedFallbackMs = nowMs;
+    const timer = setInterval(() => {
+      nowMs = Date.now();
+    }, 1000);
+    return () => clearInterval(timer);
+  });
+
+  const elapsedSeconds = $derived.by(() => {
+    if (!acquisition) return 0;
+    const started = acquisition.started_at ? Date.parse(acquisition.started_at) : (startedFallbackMs ?? nowMs);
+    if (!Number.isFinite(started)) return 0;
+    return Math.max(0, (nowMs - started) / 1000);
+  });
+
+  const remainingSeconds = $derived.by(() => {
+    if (!acquisition || elapsedSeconds < 2) return null;
+    const visits = station.lastRun?.visits ?? [];
+    if (visits.length > 0) {
+      let totalFrames = 0;
+      let doneFrames = 0;
+      for (let i = 0; i < visits.length; i++) {
+        const progress = visits[i]?.progress;
+        const planned = progress?.[1] ?? 0;
+        if (planned <= 0) continue;
+        totalFrames += planned;
+        if (i < acquisition.visit) doneFrames += planned;
+        else if (i === acquisition.visit) doneFrames += Math.min(planned, progress?.[0] ?? 0);
+      }
+      if (totalFrames > 0 && doneFrames > 0) {
+        return Math.max(0, elapsedSeconds * ((totalFrames - doneFrames) / doneFrames));
+      }
+    }
+    if (acquisition.visit > 0 && acquisition.visits > acquisition.visit) {
+      return Math.max(0, elapsedSeconds * ((acquisition.visits - acquisition.visit) / acquisition.visit));
+    }
+    return null;
+  });
+
+  const canPause = $derived(
+    Boolean(
+      acquisition &&
+      acquisition.visits > 1 &&
+      !acquisition.stopping &&
+      (acquisition.paused !== undefined || session?.interface?.operations?.['pause_acquisition'] !== undefined)
+    )
+  );
+  const pauseAction = $derived.by(() => {
+    if (!acquisition || !canPause) return null;
+    const isPaused = Boolean(acquisition.paused);
+    const pending = Boolean(acquisition.pause_requested);
+    const resume = isPaused || pending;
+    const onFinal = !resume && acquisition.visit >= acquisition.visits - 1;
+    const stripLabel = spim?.config?.scan.axis === 'x' ? 'X-strip' : 'volume';
+    let label = `Pause after ${stripLabel}`;
+    let title = onFinal
+      ? `Already on the final ${stripLabel}`
+      : `Finish the current ${stripLabel} and pause before starting the next one`;
+    if (isPaused) [label, title] = ['Continue scan', 'Continue to the next volume'];
+    else if (pending) {
+      [label, title] = [
+        `Pausing after ${stripLabel} — Continue scan`,
+        'Cancel the pending pause and keep scanning continuously'
+      ];
+    }
+    if (togglingPause) label = resume ? 'Continuing…' : 'Pausing…';
+    return {
+      variant: isPaused ? ('default' as const) : ('secondary' as const),
+      disabled: togglingPause || onFinal,
+      resume,
+      label,
+      title
+    };
+  });
+
+  async function togglePause(resume: boolean): Promise<void> {
+    if (!session) return;
+    togglingPause = true;
+    try {
+      await (resume ? session.resumeAcquisition() : session.pauseAcquisition());
+    } catch (error) {
+      reportFailure(error);
+    } finally {
+      togglingPause = false;
+    }
+  }
   // The station's metadata forms by name, and the form as the Metadata dialog holds it until Save.
   let forms = $state<Record<string, { path: string; schema: MetadataSchema }>>({});
   let formPick = $state('');
@@ -120,6 +230,7 @@
   const sizeText = (bytes: number): string =>
     bytes >= 1e12 ? `${(bytes / 1e12).toFixed(2)} TB` : `${(bytes / 1e9).toFixed(1)} GB`;
   const dataBytes = $derived(spaces.reduce((total, space) => total + space.raw_bytes, 0));
+  const compressedBytes = $derived(writer && dataBytes > 0 ? estimateCompressedBytes(dataBytes, writer) : dataBytes);
   const tooBig = $derived(storageAlerts.some((alert) => alert.code === 'storage.space'));
 
   function checkStorage(): void {
@@ -155,6 +266,46 @@
   const ready = $derived(session !== undefined && problems.length === 0 && session.planFingerprint != null);
   // A task's problems show on its card, and the operator's at its row; the card lists the rest.
   const otherProblems = $derived(problems.filter((problem) => !problem.task && problem.loc[0] !== 'operator'));
+  const timingWarnings = $derived.by((): { taskId: string; text: string }[] => {
+    const config = spim?.config;
+    const profiles = spim?.state.get('profiles');
+    if (!config || !profiles || !session) return [];
+    const margin = parseMarginFraction(config.scan.margin, 0.05);
+    const seen = new Set<string>();
+    const out: { taskId: string; text: string }[] = [];
+    for (const task of tasks) {
+      for (const profileId of task.profiles) {
+        const profile = profiles[profileId];
+        if (!profile) continue;
+        const period = profilePeriodSeconds(profile, config);
+        if (period === null) continue;
+        const cameraIds = [...new Set(Object.values(profile.channels).flatMap((byCamera) => Object.keys(byCamera)))];
+        const warnings = scanTimingWarnings(
+          period,
+          margin,
+          cameraIds.map((id) => {
+            const device = session.device(id, AreaCamera);
+            const propExposure = profile.props[id]?.exposure_time_ms;
+            const propMode = profile.props[id]?.sensor_mode;
+            return {
+              cameraId: id,
+              exposureMs:
+                typeof propExposure === 'number' ? propExposure : (device?.value<number>('exposure_time_ms') ?? null),
+              sensorMode: typeof propMode === 'string' ? propMode : (device?.value<string>('sensor_mode') ?? null),
+              rateLimitHz: profileId === session.activeProfile ? (device?.acquisitionRateLimitHz ?? null) : null
+            };
+          })
+        );
+        for (const text of warnings) {
+          const key = `${task.id}\0${text}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push({ taskId: task.id, text });
+        }
+      }
+    }
+    return out;
+  });
   const RESULTS = { completed: 'Completed', cancelled: 'Stopped', interrupted: 'Interrupted', failed: 'Failed' };
 
   // A check shows on the copy button for a moment after a copy.
@@ -190,7 +341,9 @@
     if (!session) return;
     starting = true;
     try {
-      await session.startAcquisition(next.name.trim() || null, session.planFingerprint);
+      await session.startAcquisition(next.name.trim() || null, session.planFingerprint, {
+        continue_on_error: continueOnError
+      });
       next.name = '';
     } catch (error) {
       reportFailure(error);
@@ -351,6 +504,26 @@
           onChange={(compression) => setWriter({ compression })}
         />
       </Field.Row>
+      <Field.Row label="Compression level">
+        <Select
+          aria-label="Compression level"
+          value={writer.compression_level ?? 'auto'}
+          options={COMPRESSION_LEVELS}
+          disabled={writer.compression === 'none'}
+          formatLabel={(level) => (level === 'auto' ? 'Auto (3)' : String(level))}
+          onChange={(level) => setWriter({ compression_level: level === 'auto' ? null : level })}
+        />
+      </Field.Row>
+      <Field.Row label="Shuffle">
+        <Select
+          aria-label="Shuffle"
+          value={writer.compression_shuffle ?? 'auto'}
+          options={COMPRESSION_SHUFFLES}
+          disabled={!writer.compression.startsWith('blosc') && writer.compression !== 'lz4'}
+          formatLabel={(mode) => (mode === 'auto' ? 'Auto' : mode === 'noshuffle' ? 'No shuffle' : displayName(mode))}
+          onChange={(mode) => setWriter({ compression_shuffle: mode === 'auto' ? null : mode })}
+        />
+      </Field.Row>
       <Field.Row label="Downscale">
         <Select
           aria-label="Downscale"
@@ -398,6 +571,49 @@
           onChange={(target_shard_gb) => setWriter({ target_shard_gb })}
         />
       </Field.Row>
+      <Field.Row label="GPU writer" controlsClass="min-h-ui-sm items-center *:grow-0 *:basis-auto">
+        <Checkbox
+          value={writer.use_gpu ?? true}
+          onChange={(use_gpu) => setWriter({ use_gpu })}
+          aria-label="Use GPU compression and pyramid"
+        />
+      </Field.Row>
+      <Field.Row label="Skip empty chunks" controlsClass="min-h-ui-sm items-center *:grow-0 *:basis-auto">
+        <Checkbox
+          value={writer.skip_empty_chunks ?? false}
+          onChange={(skip_empty_chunks) => setWriter({ skip_empty_chunks })}
+          aria-label="Skip empty chunks"
+        />
+      </Field.Row>
+      <Field.Row label="Dark frames">
+        <NumberBox
+          aria-label="Dark frames"
+          value={darkfieldFrames}
+          min={0}
+          step={1}
+          decimals={0}
+          disabled={!canUpdateDarkfield}
+          onChange={(value) => {
+            const frames = value === 1 ? 2 : Math.max(0, Math.round(value));
+            reportFailure(session?.updateDarkfield({ darkfield_frames: frames }));
+          }}
+        />
+      </Field.Row>
+      {#if darkfieldFrames > 0}
+        <Field.Row label="After-scan threshold">
+          <NumberBox
+            aria-label="After-scan darkfield threshold"
+            value={darkfieldThresholdS}
+            min={1}
+            step={30}
+            decimals={0}
+            suffix="s"
+            disabled={!canUpdateDarkfield}
+            onChange={(value) =>
+              reportFailure(session?.updateDarkfield({ darkfield_post_scan_threshold_s: Math.max(1, value) }))}
+          />
+        </Field.Row>
+      {/if}
     </Field.Rows>
   {/if}
 {/snippet}
@@ -464,8 +680,14 @@
                 <span class="truncate tabular-nums">{position}</span>
               </div>
               <div class={FACTS}>
+                <span class="text-fg-muted">Elapsed</span>
+                <span class="font-mono tabular-nums">{formatClock(elapsedSeconds)}</span>
+              </div>
+              <div class={FACTS}>
                 <span class="text-fg-muted">Time left</span>
-                <span>–</span>
+                <span class="font-mono tabular-nums">
+                  {remainingSeconds === null ? '–' : `~${formatClock(remainingSeconds)}`}
+                </span>
               </div>
               <div class={FACTS}>
                 <span class="text-fg-muted">Writes to</span>
@@ -493,14 +715,27 @@
               </div>
             </div>
           </div>
-          <Button
-            variant="danger"
-            class="w-full self-end"
-            disabled={acquisition.stopping}
-            onclick={() => (StopConfirm.open = true)}
-          >
-            {acquisition.stopping ? 'Stopping…' : 'Stop acquisition'}
-          </Button>
+          <div class="flex flex-col gap-2 self-end">
+            {#if pauseAction}
+              <Button
+                variant={pauseAction.variant}
+                class="w-full"
+                disabled={pauseAction.disabled}
+                title={pauseAction.title}
+                onclick={() => togglePause(pauseAction.resume)}
+              >
+                {pauseAction.label}
+              </Button>
+            {/if}
+            <Button
+              variant="danger"
+              class="w-full"
+              disabled={acquisition.stopping}
+              onclick={() => (StopConfirm.open = true)}
+            >
+              {acquisition.stopping ? 'Stopping…' : 'Stop acquisition'}
+            </Button>
+          </div>
         </div>
       {:else}
         <div class={BODY}>
@@ -512,9 +747,15 @@
               </div>
               <div class={FACTS}>
                 <span class="text-fg-muted">Data</span>
-                <span class={['tabular-nums', tooBig && 'text-danger-fg']}
-                  >{spaces.length > 0 ? `≤ ${sizeText(dataBytes)}` : '–'}</span
-                >
+                <span class={['tabular-nums', tooBig && 'text-danger-fg']}>
+                  {#if spaces.length === 0}
+                    –
+                  {:else if !writer || writer.compression === 'none' || writer.compression_level === 0}
+                    {sizeText(compressedBytes)} (≤ {sizeText(dataBytes)} raw)
+                  {:else}
+                    ~{sizeText(compressedBytes)} est. (≤ {sizeText(dataBytes)} raw)
+                  {/if}
+                </span>
               </div>
               {@render row(
                 'Writes to',
@@ -528,7 +769,9 @@
               )}
               {@render row(
                 'Format',
-                writer ? `OME-Zarr, ${writer.compression}` : '–',
+                writer
+                  ? `OME-Zarr, ${writer.compression}${writer.compression !== 'none' ? ` L${writer.compression_level ?? 3}` : ''}`
+                  : '–',
                 () => (open = 'format'),
                 !session || !writer
               )}
@@ -541,7 +784,7 @@
               )}
               {@render row('Metadata', formName, openMetadata, !session)}
             </div>
-            {#if otherProblems.length > 0}
+            {#if otherProblems.length > 0 || timingWarnings.length > 0}
               <ul class="flex flex-col gap-0.5 border-t border-line-faint pt-2 text-sm">
                 {#each otherProblems as problem, index (index)}
                   {@const Icon = LEVEL_ICONS[problem.level]}
@@ -550,16 +793,36 @@
                     <span class="min-w-0 flex-1">{problem.text}</span>
                   </li>
                 {/each}
+                {#each timingWarnings as warning, index (index)}
+                  {@const Icon = LEVEL_ICONS.warning}
+                  <li class="flex items-center gap-2 text-warning-fg">
+                    <Icon class="size-3.5 shrink-0" aria-hidden="true" />
+                    <a
+                      href={selection.href(name, `run/${encodeURIComponent(warning.taskId)}`)}
+                      class="min-w-0 flex-1 hover:underline">{warning.text}</a
+                    >
+                  </li>
+                {/each}
               </ul>
             {/if}
           </div>
-          <Button class="w-full self-end" disabled={!ready || !session || starting} onclick={start}>
-            {#if !session || problems.length === 0}
-              Start acquisition
-            {:else}
-              Fix {problems.length} {problems.length === 1 ? 'problem' : 'problems'} to start
-            {/if}
-          </Button>
+          <div class="flex flex-col gap-2 self-end">
+            <label class="flex cursor-pointer items-center gap-2 text-xs text-fg-muted">
+              <Checkbox
+                value={continueOnError}
+                onChange={(checked) => (continueOnError = checked)}
+                aria-label="Ignore errors and continue acquisition"
+              />
+              <span>Ignore errors (continue on error)</span>
+            </label>
+            <Button class="w-full" disabled={!ready || !session || starting} onclick={start}>
+              {#if !session || problems.length === 0}
+                Start acquisition
+              {:else}
+                Fix {problems.length} {problems.length === 1 ? 'problem' : 'problems'} to start
+              {/if}
+            </Button>
+          </div>
         </div>
       {/if}
     </div>

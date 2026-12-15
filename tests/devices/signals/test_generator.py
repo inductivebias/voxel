@@ -2,6 +2,7 @@ import math
 
 import numpy as np
 import pytest
+from nidaqmx.errors import DaqError
 from pydantic import ValidationError
 from rigup.config import DeviceConfig
 from rigup.node import LocalNode
@@ -9,7 +10,15 @@ from vxlib.units import Frequency
 from vxlib.vector import Span
 
 from vxl.devices.signals.cards.simulated import SimulatedDaqmx
-from vxl.devices.signals.generator.base import Cycle, GeneratorController, InputEdges, OwnClock, SampleEnvelope
+from vxl.devices.signals.generator.base import (
+    Cycle,
+    EdgeDivision,
+    GenerationCountDiscrepancy,
+    GeneratorController,
+    InputEdges,
+    OwnClock,
+    SampleEnvelope,
+)
 from vxl.devices.signals.generator.handle import GeneratorHandle
 from vxl.devices.signals.generator.simulated import SimulatedGenerator
 
@@ -123,3 +132,36 @@ def test_an_envelope_keeps_the_samples_when_they_fit_and_the_extremes_of_each_gr
 
     assert (exact.start, exact.step, exact.low, exact.high) == (1, 1, [5.0, 1.0, 4.0], [5.0, 1.0, 4.0])
     assert (grouped.step, grouped.low, grouped.high) == (3, [0.0, 2.0], [5.0, 4.0])
+
+
+async def test_controller_resets_after_daq_error_88709() -> None:
+    hub = SimulatedDaqmx(num_ao=4, num_pfi=2, num_counters=1)
+    generator = SimulatedGenerator("gen", hub=hub, edge_source="pfi0")
+    controller = GeneratorController(generator)
+    await controller.load(_cycle())
+    assert set(hub.assigned_pins) == {"ao0", "ao1"}
+
+    def _fail_start() -> None:
+        raise DaqError("Internal NI-DAQmx failure", -88709)
+
+    generator.start = _fail_start  # type: ignore[method-assign]
+    with pytest.raises(DaqError):
+        await controller.start()
+
+    assert controller.state == "empty"
+    assert controller.loaded is None
+    assert hub.assigned_pins == {}
+
+
+async def test_simulated_generator_start_paced_and_discrepancy_model() -> None:
+    hub = SimulatedDaqmx(num_ao=4, num_pfi=2, num_counters=1)
+    generator = SimulatedGenerator("gen", hub=hub, edge_source="pfi0", edge_filter_us=1.0)
+    controller = GeneratorController(generator)
+    await controller.load(_cycle())
+    readback = await controller.start_paced(EdgeDivision(cycles=3, divider=4, initial_delay=2))
+    assert readback["source"] == "pfi0"
+    assert await controller.wait_until_done(timeout_s=1.0, reconcile_count=True) is None
+    assert controller.state == "loaded"
+
+    disc = GenerationCountDiscrepancy(generated=8, expected=12, samples_per_cycle=4)
+    assert "8 samples" in disc.message

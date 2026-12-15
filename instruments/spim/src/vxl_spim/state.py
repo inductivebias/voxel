@@ -1,10 +1,10 @@
 """The state of a SPIM instrument: what the operator edits, saved in ``state.json``."""
 
 from collections.abc import Mapping, Sequence
-from typing import Annotated, TypedDict
+from typing import Annotated, Literal, Self, TypedDict
 
 from ome_zarr_writer import Compression, DownscaleType, ScaleLevel, WriterSettings
-from pydantic import Field, PositiveFloat
+from pydantic import Field, PositiveFloat, model_validator
 from vxlib.issues import Problems
 
 from vxl.instrument.config import (
@@ -25,14 +25,26 @@ class WriterFields(TypedDict, total=False):
     shard_frame_chunks: int
     batch_frames: int
     compression: Compression
+    compression_level: int | None
+    compression_shuffle: Literal["noshuffle", "shuffle", "bitshuffle"] | None
+    skip_empty_chunks: bool
     downscale_type: DownscaleType
     target_shard_gb: float
+    use_gpu: bool
+
+
+class DarkfieldFields(TypedDict, total=False):
+    """The fields of darkfield settings that an edit may change, each one optional."""
+
+    darkfield_frames: int
+    darkfield_post_scan_threshold_s: float
 
 
 class SPIMProfileFields(ProfileFields, total=False):
     """The fields of a SPIM profile that an update may change, each one optional."""
 
     spacing: PositiveFloat
+    target_frame_rate_hz: PositiveFloat | None
 
 
 class SPIMState(InstrumentState, frozen=True):
@@ -43,6 +55,15 @@ class SPIMState(InstrumentState, frozen=True):
     writer: WriterSettings = Field(default_factory=WriterSettings)
     profiles: Mapping[ProfileId, SPIMProfile] = Field(min_length=1)
     plan: Annotated[Sequence[SPIMTask], NotDefault] = Field(default_factory=list)
+    darkfield_frames: int = Field(default=0, ge=0)
+    darkfield_post_scan_threshold_s: float = Field(default=600.0, gt=0)
+    continue_on_error_next: bool = False
+
+    @model_validator(mode="after")
+    def _check_darkfield_frames(self) -> Self:
+        if self.darkfield_frames == 1:
+            raise ValueError("darkfield_frames must be 0 or >= 2 (a single dark frame cannot separate read noise)")
+        return self
 
     def problems(self, config: InstrumentConfig) -> Problems:
         if not isinstance(config, SPIMConfig):

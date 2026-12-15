@@ -134,6 +134,8 @@ class SPIMProfile(Profile):
 
     spacing: PositiveFloat
     fov: dict[DeviceId, AreaROI] = Field(default_factory=dict)
+    target_frame_rate_hz: PositiveFloat | None = None
+    camera_sampling_yz: dict[DeviceId, tuple[PositiveFloat, PositiveFloat]] = Field(default_factory=dict)
 
     def problems(self, config: InstrumentConfig) -> Problems:
         if not isinstance(config, SPIMConfig):

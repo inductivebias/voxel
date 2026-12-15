@@ -23,7 +23,7 @@ dependencies = [
     "msgpack>=1.1.0",
     "numpy>=2.3.4",
     "numcodecs>=0.16.5",
-    "ome-zarr-writer[ts,s3]",
+    "ome-zarr-writer[ts,s3,gpu]",
     "opencv-python-headless>=4.11.0.86",
     "psutil>=5.9",
     "pydantic>=2.11.9",
@@ -34,6 +34,7 @@ dependencies = [
     "nidaqmx>=1.3.0",
     "ruamel.yaml>=0.19.1,<0.20",
     "scipy>=1.16",
+    "tifffile>=2025.1.10",
     "typer>=0.29.3",
 ]
 
@@ -71,10 +72,14 @@ members = [
 ome-zarr-writer = { workspace = true }
 rigup = { workspace = true }
 vxlib = { workspace = true }
+vxl-drivers = { workspace = true }
 vxl-spim = { workspace = true }
 
 [dependency-groups]
 docs = ["griffelib==2.4.1"]
+mobi = [
+    "vxl-drivers[pvcam-camera,zaber]",
+]
 dev = [
     { include-group = "docs" },
     "basedpyright>=1.20.0",

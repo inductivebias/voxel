@@ -243,4 +243,12 @@ export class AreaCamera extends Device {
   get roiGrid(): ROIGrid | undefined {
     return this.value<ROIGrid>('roi_grid');
   }
+
+  get outputFrameSizePx(): { x: number; y: number } | undefined {
+    return this.value<{ x: number; y: number }>('output_frame_size_px');
+  }
+
+  get acquisitionRateLimitHz(): number | undefined {
+    return this.value<number>('acquisition_rate_limit_hz');
+  }
 }

@@ -10,7 +10,7 @@ from vxl.devices.base import Pin
 from vxl.devices.signals.cards.simulated import SimulatedDaqmx
 from vxl.devices.simulated import SimulatedWiring
 
-from .base import Cycle, Generator, InputEdges, OwnClock
+from .base import Cycle, EdgeDivision, EdgePacing, GenerationCountDiscrepancy, Generator, InputEdges, OwnClock
 
 
 class SimulatedGenerator(Generator):
@@ -22,10 +22,22 @@ class SimulatedGenerator(Generator):
     comes while a cycle plays is missed. A cycle starts at the time of its edge, and an edge is missed by that time,
     so a late thread neither shifts a cycle nor costs one. Without ``wiring``, nothing sends it edges."""
 
-    def __init__(self, device_id: str, *, hub: SimulatedDaqmx, wiring: SimulatedWiring | None = None) -> None:
+    def __init__(
+        self,
+        device_id: str,
+        *,
+        hub: SimulatedDaqmx,
+        wiring: SimulatedWiring | None = None,
+        edge_source: str | None = None,
+        edge_filter_us: float = 0.0,
+        window_source: str | None = None,
+    ) -> None:
         super().__init__(device_id=device_id)
         self._hub = hub
         self._wiring = wiring
+        self._edge_source = edge_source
+        self._edge_filter_us = edge_filter_us
+        self._window_source = window_source
         if wiring is not None:  # the wiring may run on its own thread already, so join it on that thread
             wiring.call_soon(lambda: wiring.register(self))
         self._armed: Cycle | None = None
@@ -33,6 +45,16 @@ class SimulatedGenerator(Generator):
         self._running = False
         self._edges: list[tuple[float, str, bool]] = []
         self._player: _Player | None = None
+
+    @property
+    def edge_pacing(self) -> EdgePacing | None:
+        if self._edge_source is None:
+            return None
+        return EdgePacing(
+            source=self._edge_source,
+            filter_s=self._edge_filter_us * 1e-6,
+            window_source=self._window_source,
+        )
 
     @property
     def pins(self) -> list[Pin]:
@@ -86,6 +108,32 @@ class SimulatedGenerator(Generator):
         self._ends_at = None if count is None else time.monotonic() + count * cycle.duration
         self._running = True
 
+    def start_paced(self, division: EdgeDivision) -> dict[str, float | int | str]:
+        cycle = self._armed
+        if cycle is None:
+            raise RuntimeError(f"{self.id} has no cycle armed")
+        pacing = self.edge_pacing
+        if pacing is None:
+            raise RuntimeError(f"{self.id}: start_paced requires an edge_source")
+        if self._wiring is not None:
+            self._player = _Player(
+                self, self._wiring, cycle, self._edges, cycle.duration, division.cycles, ignore_input=True
+            )
+            self._running = True
+        else:
+            self._ends_at = time.monotonic() + division.cycles * cycle.duration
+            self._running = True
+        return {
+            "filter_s": pacing.filter_s if division.filter_s is None else division.filter_s,
+            "filter_clock_s": 0.0,
+            "high_ticks": 2,
+            "low_ticks": division.divider - 2,
+            "initial_delay_ticks": division.initial_delay,
+            "source": pacing.source,
+            "ao_trigger_source": "sim",
+            "count_mode": "finite",
+        }
+
     def stop(self) -> None:
         if self._player is not None:
             self._player.stop()
@@ -99,14 +147,17 @@ class SimulatedGenerator(Generator):
         self._armed = None
         self._edges = []
 
-    def wait_until_done(self, timeout_s: float) -> None:
+    def wait_until_done(
+        self, timeout_s: float, *, reconcile_count: bool = False
+    ) -> GenerationCountDiscrepancy | None:
+        del reconcile_count
         if self._player is not None:
             if not self._player.counted:
                 raise RuntimeError(f"{self.id} is not playing a counted run")
             if not self._player.done.wait(timeout_s):
                 raise TimeoutError(f"{self.id} did not finish its cycles within {timeout_s} s")
             self.stop()
-            return
+            return None
         if self._ends_at is None:
             raise RuntimeError(f"{self.id} is not playing a counted run")
         remaining = self._ends_at - time.monotonic()
@@ -114,6 +165,7 @@ class SimulatedGenerator(Generator):
             raise TimeoutError(f"{self.id} needs {remaining:.3f} s more, longer than {timeout_s} s")
         time.sleep(max(0.0, remaining))
         self.stop()
+        return None
 
 
 class _Player:
@@ -128,6 +180,8 @@ class _Player:
         edges: list[tuple[float, str, bool]],
         length: float,
         count: int | None,
+        *,
+        ignore_input: bool = False,
     ) -> None:
         self._id = generator.id
         self._wiring = wiring
@@ -139,7 +193,7 @@ class _Player:
         self._stopped = threading.Event()
         self._triggers: queue.SimpleQueue[float | None] = queue.SimpleQueue()
         self._free_at = 0.0
-        self._input = cycle.start.pin if isinstance(cycle.start, InputEdges) else None
+        self._input = None if ignore_input else (cycle.start.pin if isinstance(cycle.start, InputEdges) else None)
         if self._input is not None:
             wiring.listen(self._id, self._input, self._on_edge)
         self._thread = threading.Thread(target=self._run, name=f"{self._id}-player", daemon=True)

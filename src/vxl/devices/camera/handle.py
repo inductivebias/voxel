@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import PurePosixPath
+from typing import Any
 
 from ome_zarr_writer import WriterSettings
 from pydantic import JsonValue, TypeAdapter
@@ -11,9 +12,9 @@ from rigup.device import DeviceHandle
 from rigup.device.handle import Adapter, PropView
 from vxlib.coalescer import Coalescer
 from vxlib.imaging.writer import FrameRange, WhenFull, WriterProgress
-from vxlib.vector import Transform, Vec2D
+from vxlib.vector import IVec2D, Transform, Vec2D
 
-from vxl.devices.camera.area import AreaCamera, AreaROI
+from vxl.devices.camera.area import AreaCamera, AreaROI, SnapshotFrameInfo
 from vxl.devices.camera.base import (
     Camera,
     CameraSensor,
@@ -59,6 +60,10 @@ class AreaCameraHandle(CameraHandle[AreaCamera]):
         self.ready_for_batch: PropView[bool] = self.props.view("ready_for_batch", bool)
         self.progress: PropView[WriterProgress] = self.props.view("progress", WriterProgress.model_validate)
         self.capture: PropView[CaptureStatus] = self.props.view("capture", CaptureStatus.model_validate)
+        self.acquisition_rate_limit_hz: PropView[float | None] = self.props.view(
+            "acquisition_rate_limit_hz", lambda v: None if v is None else float(v)
+        )
+        self.output_frame_size_px: PropView[IVec2D] = self.props.view("output_frame_size_px", IVec2D.parse)
 
     async def start_preview(
         self,
@@ -75,6 +80,37 @@ class AreaCameraHandle(CameraHandle[AreaCamera]):
 
     async def stop_preview(self) -> None:
         await self.call("stop_preview")
+
+    async def arm_capture(
+        self,
+        num_frames: int = 1,
+        trigger_mode: TriggerMode = TriggerMode.ON,
+        trigger_polarity: TriggerPolarity = TriggerPolarity.RISING_EDGE,
+    ) -> None:
+        await self.call("arm_capture", num_frames, trigger_mode, trigger_polarity)
+
+    async def capture_frames_raw(self, num_frames: int = 1, *, slot_key: str = "snapshot") -> int:
+        return int(await self.call("capture_frames_raw", num_frames, slot_key=slot_key))
+
+    async def process_snapshot(
+        self,
+        *,
+        slot_key: str = "snapshot",
+        save_path: str | None = None,
+        pixel_size_um: tuple[float, float] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> SnapshotFrameInfo:
+        result = await self.call(
+            "process_snapshot",
+            slot_key=slot_key,
+            save_path=save_path,
+            pixel_size_um=pixel_size_um,
+            metadata=metadata,
+        )
+        return SnapshotFrameInfo.model_validate(result)
+
+    async def pop_diag_buffer(self, slot_key: str = "signal") -> dict[str, Any] | None:
+        return await self.call("pop_diag_buffer", slot_key=slot_key)
 
     async def close_live_updates(self) -> None:
         """Stop and await the handle-owned preview update workers."""

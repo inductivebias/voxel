@@ -3,12 +3,12 @@ revision = 5
 requires-python = ">=3.13"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
+    "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
+    "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
     "python_full_version >= '3.14' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
-    "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
     "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
     "python_full_version >= '3.14' and platform_python_implementation == 'PyPy' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version >= '3.14' and platform_python_implementation == 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version < '3.14' and sys_platform == 'win32'",
@@ -1686,6 +1686,27 @@ wheels = [
 ]
 
 [[package]]
+name = "nvidia-libnvcomp-cu13"
+version = "6.1.0.15"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/58/70/0d82c40edf1cd7cae2d77c18244c88ab76055ad282af2eab68a1cf25c36a/nvidia_libnvcomp_cu13-6.1.0.15-py3-none-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:4c608c1feba665a84d77f4c25cecb990bb0ab7b3d698541951a2fd3f9b6e98d3", size = 40550973, upload-time = "2026-12-01T18:28:57.455Z" },
+    { url = "https://files.pythonhosted.org/packages/d5/a5/eef13e7adb6cbe4180aa171a55b29018ab67e2889999fd162a2410681e1e/nvidia_libnvcomp_cu13-6.1.0.15-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:b31fb4cce395ecb0dcf33be08735e9efc37df780112626c15bbd15522a10ecf0", size = 36430007, upload-time = "2026-12-01T18:29:20.757Z" },
+]
+
+[[package]]
+name = "nvidia-nvcomp-cu13"
+version = "6.1.0.15"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "nvidia-libnvcomp-cu13" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d5/9f/2f54994fd8e72c80d595645f445c76d5f6d0449c97de0699b169f9a626eb/nvidia_nvcomp_cu13-6.1.0.15-py3-none-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:14349747b3958d3df3a4745406deb567d59d5513092139612ef009ce2dabfddc", size = 3442756, upload-time = "2026-12-01T18:48:28.842Z" },
+    { url = "https://files.pythonhosted.org/packages/89/c5/92c2f755d14910f8c235058bcb6445b8d1e5c0432199657511bd87adfdd7/nvidia_nvcomp_cu13-6.1.0.15-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:28a7286823d91f93cf31e1ad5242c2b97d4462ed8b9797264c66a6a6119da58b", size = 3667040, upload-time = "2026-12-01T18:48:52.721Z" },
+]
+
+[[package]]
 name = "oauth2client"
 version = "4.1.3"
 source = { registry = "https://pypi.org/simple" }
@@ -1769,6 +1790,10 @@ fastapi = [
     { name = "fastapi" },
     { name = "uvicorn" },
 ]
+gpu = [
+    { name = "google-crc32c" },
+    { name = "nvidia-nvcomp-cu13", marker = "sys_platform == 'linux'" },
+]
 ng = [
     { name = "neuroglancer" },
 ]
@@ -1792,9 +1817,11 @@ requires-dist = [
     { name = "cloudpathlib", specifier = ">=0.24.0" },
     { name = "cloudpathlib", extras = ["s3"], marker = "extra == 's3'", specifier = ">=0.24.0" },
     { name = "fastapi", marker = "extra == 'fastapi'", specifier = ">=0.120.3" },
+    { name = "google-crc32c", marker = "extra == 'gpu'", specifier = ">=1.5.0" },
     { name = "neuroglancer", marker = "extra == 'ng'" },
     { name = "numba", specifier = ">=0.62.1" },
     { name = "numpy", specifier = ">=2.5.2" },
+    { name = "nvidia-nvcomp-cu13", marker = "sys_platform == 'linux' and extra == 'gpu'", specifier = ">=6.0.0" },
     { name = "obstore", marker = "extra == 'zarrs'", specifier = ">=0.11.0" },
     { name = "psutil", specifier = ">=5.9" },
     { name = "pydantic", specifier = ">=2.11.9" },
@@ -1807,7 +1834,7 @@ requires-dist = [
     { name = "zarr", marker = "extra == 'zarrs'", specifier = ">=3.1.2" },
     { name = "zarrs", marker = "extra == 'zarrs'", specifier = ">=0.2.0" },
 ]
-provides-extras = ["ts", "zarrs", "ng", "fastapi", "aqz", "s3"]
+provides-extras = ["gpu", "ts", "zarrs", "ng", "fastapi", "aqz", "s3"]
 
 [[package]]
 name = "opencv-python-headless"
@@ -2422,6 +2449,21 @@ wheels = [
 ]
 
 [[package]]
+name = "pyvcam"
+version = "2.3.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/7b/c9/777f702636241177ef89af5f8c60990533f8cd62304519b3642e442b779e/pyvcam-2.3.2.tar.gz", hash = "sha256:9be199526db5984430e4aff48e98c642df8b2d61818f921f04aac518c933f9f0", size = 39146, upload-time = "2026-03-03T09:39:53.199Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4e/a8/370d21ba8e9f0377a1c7bb2a560d520077d57f90c3c00724230744ff1222/pyvcam-2.3.2-cp313-cp313-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:e99e06ed9a529978fec8fed076098c753dc9f60f49b7f8cd150e92a934df87c7", size = 347891, upload-time = "2026-03-03T09:39:46.212Z" },
+    { url = "https://files.pythonhosted.org/packages/fb/96/052151696bc952f323a87eed27d186e4c8681727ad938d68337348b34b2e/pyvcam-2.3.2-cp313-cp313-win_amd64.whl", hash = "sha256:8bebf491af899eee713d497823927b1954a4217293e6f3f955cb983639d2b59b", size = 63419, upload-time = "2026-03-03T09:39:47.347Z" },
+    { url = "https://files.pythonhosted.org/packages/91/d5/5fe9610598e9c379a61f5824bd8c6a2719700dfc83533717aba9a59669f4/pyvcam-2.3.2-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:1c568419615406914ad5dac51b2def6644c0dcb36d5bff0d7dc8bb945b95b28e", size = 348142, upload-time = "2026-03-03T09:39:48.672Z" },
+    { url = "https://files.pythonhosted.org/packages/b6/df/759e887dd8d1a9ce232a764d630fb07ef9ebcea13d9c48e5bc90e88d6dca/pyvcam-2.3.2-cp314-cp314-win_amd64.whl", hash = "sha256:016de692d45619a52ad87d2e66e0a6dae897f9ee96929acde1b94c4aa472431d", size = 64103, upload-time = "2026-03-03T09:39:49.869Z" },
+]
+
+[[package]]
 name = "pyvisa"
 version = "1.16.2"
 source = { registry = "https://pypi.org/simple" }
@@ -2533,6 +2575,18 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/fd/25/e5b3e6a066b59840cdc0ea6de8244b1a50b5f237edc7b7adc0e085973708/pyzmq-27.3.0-cp315-cp315t-win32.whl", hash = "sha256:39b9ff1fbab854ccbc53da0e79cb6b78b61b470fb7c191b89aa034825ea9a883", size = 596443, upload-time = "2026-11-04T00:30:20.811Z" },
     { url = "https://files.pythonhosted.org/packages/3f/c8/20ecc504500aeaab0440a4c8487a3c1cd32f4ac38f3e92482f1671fcaeca/pyzmq-27.3.0-cp315-cp315t-win_amd64.whl", hash = "sha256:3b850eaa955ae7edb926fe266600e57da818255d1f6ee9c3d8049967aa4a22cc", size = 684767, upload-time = "2026-11-04T00:30:22.784Z" },
     { url = "https://files.pythonhosted.org/packages/e8/5d/33c528d9b7ee074d0807e3af1a23a3e50bfdbe28cbc178e99f0466c13648/pyzmq-27.3.0-cp315-cp315t-win_arm64.whl", hash = "sha256:f0b9d192b285a9d38e390e762011f2672432742a301859b6c8cb4fab5f10f687", size = 594143, upload-time = "2026-11-04T00:30:24.33Z" },
+]
+
+[[package]]
+name = "reactivex"
+version = "4.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/b6/af/38a4b62468e4c5bd50acf511d86fe62e65a466aa6abb55b1d59a4a9e57f3/reactivex-4.1.0.tar.gz", hash = "sha256:c7499e3c802bccaa20839b3e17355a7d939573fded3f38ba3d4796278a169a3d", size = 113482, upload-time = "2025-11-05T21:44:24.557Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ba/9e/3c2f5d3abb6c5d82f7696e1e3c69b7279049e928596ce82ed25ca97a08f3/reactivex-4.1.0-py3-none-any.whl", hash = "sha256:485750ec8d9b34bcc8ff4318971d234dc4f595058a1b4435a74aefef4b2bc9bd", size = 218588, upload-time = "2025-11-05T21:44:23.015Z" },
 ]
 
 [[package]]
@@ -2927,6 +2981,18 @@ wheels = [
 ]
 
 [[package]]
+name = "tifffile"
+version = "2026.12.12"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e1/35/16a25011299b138daee1d38c244cdd95ed1e3f3542c8e1deaab3de0144d7/tifffile-2026.12.12.tar.gz", hash = "sha256:6a1aa48dafab2a1308d81a7ae87b4a8ba5a72fea38aa49dfdc7c92a3a6e7c85d", size = 465087, upload-time = "2026-12-13T04:49:04.457Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/38/c5/fbf5566b31a24cda6c28bf8c9f6daf27f55db9d3b8dfb1877ad06df58861/tifffile-2026.12.12-py3-none-any.whl", hash = "sha256:3330e1fcafb4ac7f00f0519195fde10943bd2f35615b6ef3985a79e6ddbb5fb2", size = 283049, upload-time = "2026-12-13T04:49:03.293Z" },
+]
+
+[[package]]
 name = "tomlkit"
 version = "0.15.3"
 source = { registry = "https://pypi.org/simple" }
@@ -3143,7 +3209,7 @@ dependencies = [
     { name = "nidaqmx" },
     { name = "numcodecs" },
     { name = "numpy" },
-    { name = "ome-zarr-writer", extra = ["s3", "ts"] },
+    { name = "ome-zarr-writer", extra = ["gpu", "s3", "ts"] },
     { name = "opencv-python-headless" },
     { name = "psutil" },
     { name = "pydantic" },
@@ -3153,6 +3219,7 @@ dependencies = [
     { name = "rigup" },
     { name = "ruamel-yaml" },
     { name = "scipy" },
+    { name = "tifffile" },
     { name = "typer" },
     { name = "vxlib" },
 ]
@@ -3180,6 +3247,9 @@ dev = [
 docs = [
     { name = "griffelib" },
 ]
+mobi = [
+    { name = "vxl-drivers", extra = ["pvcam-camera", "zaber"] },
+]
 
 [package.metadata]
 requires-dist = [
@@ -3189,7 +3259,7 @@ requires-dist = [
     { name = "nidaqmx", specifier = ">=1.3.0" },
     { name = "numcodecs", specifier = ">=0.16.5" },
     { name = "numpy", specifier = ">=2.3.4" },
-    { name = "ome-zarr-writer", extras = ["ts", "s3"], editable = "omezarr" },
+    { name = "ome-zarr-writer", extras = ["ts", "s3", "gpu"], editable = "omezarr" },
     { name = "opencv-python-headless", specifier = ">=4.11.0.86" },
     { name = "psutil", specifier = ">=5.9" },
     { name = "pydantic", specifier = ">=2.11.9" },
@@ -3199,6 +3269,7 @@ requires-dist = [
     { name = "rigup", editable = "rigup" },
     { name = "ruamel-yaml", specifier = ">=0.19.1,<0.20" },
     { name = "scipy", specifier = ">=1.16" },
+    { name = "tifffile", specifier = ">=2025.1.10" },
     { name = "typer", specifier = ">=0.29.3" },
     { name = "uvicorn", marker = "extra == 'web'", specifier = ">=0.38.0" },
     { name = "uvloop", marker = "sys_platform != 'win32' and extra == 'web'" },
@@ -3220,6 +3291,7 @@ dev = [
     { name = "types-psutil", specifier = ">=7.0" },
 ]
 docs = [{ name = "griffelib", specifier = "==2.4.1" }]
+mobi = [{ name = "vxl-drivers", extras = ["pvcam-camera", "zaber"], editable = "drivers" }]
 
 [[package]]
 name = "vxl-drivers"
@@ -3254,6 +3326,9 @@ opto-kummenberg = [
 pi-piezo = [
     { name = "pipython" },
 ]
+pvcam-camera = [
+    { name = "pyvcam", marker = "sys_platform != 'darwin'" },
+]
 thorlabs = [
     { name = "pylablib-lightweight" },
 ]
@@ -3262,6 +3337,9 @@ thorlabs-power-meter = [
 ]
 ximea-camera = [
     { name = "ximea-python" },
+]
+zaber = [
+    { name = "zaber-motion" },
 ]
 
 [package.metadata]
@@ -3276,14 +3354,16 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.11.9" },
     { name = "pylablib-lightweight", marker = "extra == 'thorlabs'", specifier = ">=1.4.3" },
     { name = "pyserial", specifier = ">=3.5" },
+    { name = "pyvcam", marker = "sys_platform != 'darwin' and extra == 'pvcam-camera'", specifier = ">=2.3.2" },
     { name = "pyvisa", marker = "extra == 'thorlabs-power-meter'", specifier = ">=1.16.2" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rich", specifier = ">=15.0.0" },
     { name = "vxl", editable = "." },
     { name = "vxlib", editable = "vxlib" },
     { name = "ximea-python", marker = "extra == 'ximea-camera'", url = "https://github.com/adamkglaser/ximea-python/releases/download/v4.29.10/ximea_python-4.29.10-py3-none-any.whl" },
+    { name = "zaber-motion", marker = "extra == 'zaber'", specifier = ">=10.1.0" },
 ]
-provides-extras = ["thorlabs", "opto-icc", "opto-kummenberg", "pi-piezo", "thorlabs-power-meter", "mpds-calibration", "coherent-laser", "egrabber-camera", "ximea-camera"]
+provides-extras = ["thorlabs", "opto-icc", "opto-kummenberg", "pi-piezo", "zaber", "thorlabs-power-meter", "mpds-calibration", "coherent-laser", "pvcam-camera", "egrabber-camera", "ximea-camera"]
 
 [[package]]
 name = "vxl-spim"
@@ -3432,6 +3512,23 @@ version = "4.29.10"
 source = { url = "https://github.com/adamkglaser/ximea-python/releases/download/v4.29.10/ximea_python-4.29.10-py3-none-any.whl" }
 wheels = [
     { url = "https://github.com/adamkglaser/ximea-python/releases/download/v4.29.10/ximea_python-4.29.10-py3-none-any.whl", hash = "sha256:90433e1d60a289203bd4721f1433ec09beb7ccca317a7a75a5a3a0c4263911b4" },
+]
+
+[[package]]
+name = "zaber-motion"
+version = "10.4.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "reactivex" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/aa/00/df4379c6f2fbb47f86724b3442c69193863ec5d696aa16ab5c00a08c5b4a/zaber_motion-10.4.0.tar.gz", hash = "sha256:ace1a3a86d0a6c55982609fd1d50e8c9e6a815b6bce88e4b45e5576364e42a8a", size = 332814, upload-time = "2026-12-15T04:01:40.766Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4a/90/10860f9ca502cee575bba2bfdd75f181cc62014c9105e09495c805da130d/zaber_motion-10.4.0-py3-none-macosx_10_4_universal2.whl", hash = "sha256:40d5dde568a7f8fa14a0945c9c4043db6318fa72edc7d43d2b1d8ea322e12b57", size = 14776778, upload-time = "2026-12-15T04:01:28.886Z" },
+    { url = "https://files.pythonhosted.org/packages/d1/ad/c9d9bf6ad3d2fb3b310a4d5a7fbe18be7f2887da38bcca97ec76c5fea1d2/zaber_motion-10.4.0-py3-none-manylinux_2_35_aarch64.whl", hash = "sha256:beec25eda97bcb7bbd21799b7acbee520e60a8eca397f84ebab52a6241718ac0", size = 7468075, upload-time = "2026-12-15T04:01:31.764Z" },
+    { url = "https://files.pythonhosted.org/packages/c9/51/b0d9e1e76042df6eab6eed7617831108e7e02baf0310a4f7f75fba6ab198/zaber_motion-10.4.0-py3-none-manylinux_2_35_x86_64.whl", hash = "sha256:6b42221f54d9e869fa4a179ba10f34ab003e459ad1d0e6b5c65bdf3957497ca5", size = 8260578, upload-time = "2026-12-15T04:01:33.587Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/d3/e0a68d1120ff9ae0373ddcbf34107fabf1db1ab6dd82d4bd4cf2133bbcb5/zaber_motion-10.4.0-py3-none-win32.whl", hash = "sha256:840420fd9dcd270f6614ac9e3bcd8bfb9a19bb8bbba2af9571110638be9cfde4", size = 7828752, upload-time = "2026-12-15T04:01:35.322Z" },
+    { url = "https://files.pythonhosted.org/packages/d4/6f/b73447bd08092b45c0d9359cec39cdaabff61a0bfd0fd160c9e500f2d06b/zaber_motion-10.4.0-py3-none-win_amd64.whl", hash = "sha256:ee56736b63aa7fbc398210b7bc9171633f15122a1655029e41d709ecfb07a299", size = 7998369, upload-time = "2026-12-15T04:01:37.362Z" },
+    { url = "https://files.pythonhosted.org/packages/62/18/39371d6582c255852d7f5af73aa83c61418e753a11292fe2771988ccde5d/zaber_motion-10.4.0-py3-none-win_arm64.whl", hash = "sha256:c422f70e35a733c5eb2c90570148dd13b45205a6b45c1a7299592fcc44cf552e", size = 7215919, upload-time = "2026-12-15T04:01:39.128Z" },
 ]
 
 [[package]]

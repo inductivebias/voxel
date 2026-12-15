@@ -4,6 +4,7 @@
   import { page } from '$app/state';
   import { getChannelPrefs, getVoxelStation, provideLiveView } from '$lib/context.svelte';
   import { AreaCamera } from '$lib/core/device.svelte';
+  import { SpimSession } from '$lib/core/spim.svelte';
   import { LiveView } from '$lib/features/live-view/live-view.svelte';
   import LiveViewPanel from '$lib/features/live-view/LiveViewPanel.svelte';
   import ActivityButton from '$lib/features/live/ActivityButton.svelte';
@@ -14,9 +15,11 @@
   import StreamPane from '$lib/features/live/StreamPane.svelte';
   import ProfileSelect from '$lib/features/profiles/ProfileSelect.svelte';
   import { Prefs } from '$lib/ui/prefs';
-  import { ContextMenu } from '@voxel/kit';
+  import { Button, ContextMenu } from '@voxel/kit';
   import { cn } from '@voxel/kit/cn';
   import { wavelengthToColor } from '@voxel/kit/colors';
+  import { reportFailure } from '@voxel/kit/failures';
+  import { Activity, Camera, Loader } from '@voxel/kit/icons';
   import { AutoSplit, createPaneSize, Pane, PaneDivider, PaneGroup, SplitView } from '@voxel/kit/pane';
 
   /** The live image and controls, shown in the workspace side pane or the Live window. */
@@ -59,7 +62,70 @@
 
   const station = getVoxelStation();
   const session = $derived(station.session);
+  const spim = $derived(station.sessionOf(SpimSession));
   const prefs = getChannelPrefs();
+  let snapshotPending = $state(false);
+  let snrPending = $state(false);
+  const diagnosticsBusy = $derived(
+    snapshotPending || snrPending || Boolean(spim?.previewing) || Boolean(spim?.acquisition)
+  );
+  const hasSnapshot = $derived(spim?.interface?.operations?.['take_snapshot'] !== undefined);
+  const hasSnr = $derived(spim?.interface?.operations?.['run_snr_diagnostics'] !== undefined);
+
+  async function takeSnapshot(): Promise<void> {
+    if (!spim || diagnosticsBusy) return;
+    snapshotPending = true;
+    try {
+      await reportFailure(spim.takeSnapshot());
+    } finally {
+      snapshotPending = false;
+    }
+  }
+
+  async function runSnrDiagnostics(numFrames = 32, darkFrames = 8): Promise<void> {
+    if (!spim || diagnosticsBusy) return;
+    snrPending = true;
+    const reportWindow = typeof window !== 'undefined' ? window.open('', '_blank') : null;
+    if (reportWindow) {
+      reportWindow.document.title = 'Computing SNR Report...';
+      Object.assign(reportWindow.document.body.style, {
+        background: '#111113',
+        color: '#e4e4e7',
+        fontFamily: 'system-ui,sans-serif',
+        display: 'grid',
+        placeItems: 'center',
+        height: '100vh'
+      });
+      reportWindow.document.body.innerHTML =
+        `<div style="text-align:center">` +
+        `<h2 style="font-size:18px;margin-bottom:8px">Acquiring ${numFrames} stationary frames (+ ${darkFrames} dark) & computing SNR report...</h2>` +
+        `<p style="color:#a1a1aa;font-size:13px">Lasers turn off immediately after frame capture completes.</p></div>`;
+    }
+    try {
+      const res = await spim.runSnrDiagnostics(numFrames, darkFrames);
+      const reportUrl =
+        res && typeof res === 'object' && 'report_id' in res && typeof res.report_id === 'string' && res.report_id
+          ? `/stations/${encodeURIComponent(page.params.stationId ?? '')}/instrument/snr-reports/${encodeURIComponent(res.report_id)}`
+          : res &&
+              typeof res === 'object' &&
+              'report_url' in res &&
+              typeof res.report_url === 'string' &&
+              res.report_url.startsWith('/')
+            ? res.report_url
+            : null;
+      if (reportUrl) {
+        if (reportWindow && !reportWindow.closed) reportWindow.location.href = reportUrl;
+        else if (typeof window !== 'undefined') window.open(reportUrl, '_blank');
+      } else if (reportWindow && !reportWindow.closed) {
+        reportWindow.close();
+      }
+    } catch (error) {
+      if (reportWindow && !reportWindow.closed) reportWindow.close();
+      void reportFailure(Promise.reject(error));
+    } finally {
+      snrPending = false;
+    }
+  }
   // Each camera of the active profile, in its display color, with its stream while it streams.
   const cameras = $derived.by(() => {
     const profileId = session?.activeProfile;
@@ -105,6 +171,46 @@
     {@render start()}
     <span class="min-w-3 flex-1"></span>
     {@render controls?.()}
+    {#if spim && (hasSnapshot || hasSnr)}
+      <div class="flex items-center gap-1">
+        {#if hasSnapshot}
+          <Button
+            variant="secondary"
+            size="icon"
+            disabled={diagnosticsBusy}
+            aria-label="Take single-frame laser snapshot"
+            title={spim.previewing
+              ? 'Stop live preview before taking a single-frame snapshot'
+              : 'Take single-frame laser snapshot'}
+            onclick={() => void takeSnapshot()}
+          >
+            {#if snapshotPending}
+              <Loader class="size-4 animate-spin" aria-hidden="true" />
+            {:else}
+              <Camera class="size-4" aria-hidden="true" />
+            {/if}
+          </Button>
+        {/if}
+        {#if hasSnr}
+          <Button
+            variant="secondary"
+            size="icon"
+            disabled={diagnosticsBusy}
+            aria-label="Run stationary SNR & photobleaching diagnostics"
+            title={spim.previewing
+              ? 'Stop live preview before running SNR diagnostics'
+              : 'Run stationary SNR & photobleaching diagnostics (32 frames + 8 dark)'}
+            onclick={() => void runSnrDiagnostics(32, 8)}
+          >
+            {#if snrPending}
+              <Loader class="size-4 animate-spin" aria-hidden="true" />
+            {:else}
+              <Activity class="size-4" aria-hidden="true" />
+            {/if}
+          </Button>
+        {/if}
+      </div>
+    {/if}
     <ProfileSelect />
     <ActivityButton />
   </div>

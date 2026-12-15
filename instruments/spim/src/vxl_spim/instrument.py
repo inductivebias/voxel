@@ -1,16 +1,21 @@
 import asyncio
+import base64
 import contextvars
 import datetime as dt
+import json
 import logging
 import math
 import sys
+import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Unpack
 
+import numpy as np
 from ome_zarr_writer import WriterSettings
 from rigup.activity import Activity, ActivityInfo
 from rigup.device.handle import NotObservedError
@@ -25,9 +30,10 @@ from vxl.devices.axes.continuous.base import AxisResolution, Pulses, Sweep
 from vxl.devices.axes.discrete.handle import DiscreteAxisHandle
 from vxl.devices.base import DeviceId
 from vxl.devices.camera import AreaROI, CameraSensor
-from vxl.devices.camera.base import CameraSizing, ImageSpec
+from vxl.devices.camera.base import CameraSizing, ImageSpec, TriggerMode
 from vxl.devices.camera.handle import AreaCameraHandle
-from vxl.devices.signals.generator.base import Cycle, InputEdges, OwnClock
+from vxl.devices.signals.generator.base import Cycle, GenerationCountDiscrepancy, InputEdges, OwnClock
+from vxl.devices.signals.recording import PositionRecorderHandle, RecordedPass, RecorderArm
 from vxl.errors import RejectedError, StaleError
 from vxl.instrument.base import Instrument, InstrumentView, KeyedTopics
 from vxl.instrument.config import Stage
@@ -41,7 +47,24 @@ from vxl.system import System
 
 from .codes import SPIMIssueCode
 from .config import SPIMConfig, SPIMProfile, TriggerChain
-from .plan import Footprint, FootprintId, PlannedTask, Planner, TaskPlans, Unplanned, Volume
+from .plan import (
+    Footprint,
+    FootprintId,
+    PlannedTask,
+    Planner,
+    TaskPlans,
+    Unplanned,
+    Volume,
+    resolve_camera_sampling_yz,
+)
+from .scanning import ContinuousAxisInfo, ContinuousScanParams, plan_continuous_pass
+from .snr import (
+    CameraSnrAnalysis,
+    SnrReportResult,
+    compute_camera_snr_diagnostics,
+    read_snr_report_html,
+    render_snr_html_report,
+)
 from .state import SPIMProfileFields, SPIMState, WriterFields
 from .task import SPIMTask, SPIMTaskFields
 
@@ -93,6 +116,140 @@ class AcquisitionInfo(ActivityInfo, frozen=True):
     visit: int = 0
     visits: int
     stopping: bool = False
+    paused: bool = False
+    pause_requested: bool = False
+    paused_duration_s: float = 0.0
+    continue_on_error: bool = False
+
+
+def _complete_trigger_loopbacks(recorded: RecordedPass, cameras: set[str], frames: int) -> bool:
+    """Require full FIRE records and complete LOW/HIGH/LOW electrical loopbacks.
+
+    The recorder's configured clock lines are the camera-trigger loopbacks. Truncated,
+    missing, initially HIGH, or unfinished pulse records cannot reconcile an AO count.
+    """
+    readback = recorded.readback
+    lines = readback.get("clock_lines", [])
+    events = readback.get("digital_events", {})
+    if (
+        recorded.errors
+        or readback.get("digital_events_truncated")
+        or not cameras
+        or not cameras <= set(recorded.frames)
+        or any(len(recorded.frames[camera]) != frames for camera in cameras)
+        or any(readback.get("marker_counts", {}).get(camera) != frames for camera in cameras)
+        or len(lines) < len(cameras)
+        or len(set(lines)) != len(lines)
+        or set(events) != set(lines)
+    ):
+        return False
+    matching_lines = 0
+    for line in lines:
+        pulses = events[line]
+        if len(pulses) != 2 * frames + 1 or not pulses[0].get("initial") or pulses[0].get("level") != 0:
+            continue
+        previous_sample = pulses[0].get("sample", -1)
+        complete = True
+        for index, event in enumerate(pulses[1:], 1):
+            sample = event.get("sample", -1)
+            if (
+                event.get("initial")
+                or "level" not in event
+                or event["level"] != (index % 2)
+                or sample <= previous_sample
+            ):
+                complete = False
+                break
+            previous_sample = sample
+        if complete:
+            matching_lines += 1
+    return matching_lines >= len(cameras)
+
+
+def _reconcile_generation_count(
+    recorded: RecordedPass, count: GenerationCountDiscrepancy, cameras: set[str], waveforms: set[str], frames: int
+) -> RecordedPass:
+    """Downgrade a one-cycle AO count shortfall to a warning only when independent records verify capture."""
+    verified = (
+        count.expected - count.generated == count.samples_per_cycle
+        and count.expected == frames * count.samples_per_cycle
+        and waveforms == cameras
+        and _complete_trigger_loopbacks(recorded, cameras, frames)
+    )
+    message = count.message
+    if verified:
+        message += "; complete camera capture and electrical TTL/FIRE records verified; retained as a warning"
+        return recorded.model_copy(
+            update={"warnings": [*recorded.warnings, message], "violations": [*recorded.violations, message]}
+        )
+    return recorded.model_copy(
+        update={"violations": [*recorded.violations, message + "; independent capture verification failed"]}
+    )
+
+
+@dataclass
+class _DarkfieldTracker:
+    """Tracks before/after dark-frame state for one ``(task, profile)`` group, excluding operator pauses."""
+
+    first_volume_index: int
+    frames: int
+    before_acquired_at: str
+    threshold_s: float
+    scan_started_mono: float = field(default_factory=time.monotonic)
+    paused_at_start_s: float = 0.0
+    after_acquired_at: str | None = None
+    task_scan_duration_s: float | None = None
+    completed_volumes: list[int] = field(default_factory=list)
+
+    def elapsed_active_s(self, total_paused_s: float) -> float:
+        return max(0.0, (time.monotonic() - self.scan_started_mono) - (total_paused_s - self.paused_at_start_s))
+
+    def _paths(self, volume_index: int, profile_id: str, channel_id: str, tag: str) -> tuple[str, str]:
+        vol_dir = f"{self.first_volume_index:06d}"
+        acq = f"{vol_dir}/{profile_id}/{channel_id}/dark/{tag}.ome.zarr"
+        rel = (
+            f"dark/{tag}.ome.zarr"
+            if volume_index == self.first_volume_index
+            else f"../../../{vol_dir}/{profile_id}/{channel_id}/dark/{tag}.ome.zarr"
+        )
+        return rel, acq
+
+    def _base_meta(self) -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "frames": self.frames,
+            "lasers_off": True,
+            "post_scan_threshold_s": self.threshold_s,
+            "task_scan_duration_s": self.task_scan_duration_s,
+            "before_acquired_at": self.before_acquired_at,
+            "after_acquired_at": self.after_acquired_at,
+        }
+
+    def channel_meta(self, volume_index: int, profile_id: str, channel_id: str) -> dict[str, Any]:
+        rel_before, acq_before = self._paths(volume_index, profile_id, channel_id, "before")
+        rel_after, acq_after = (
+            self._paths(volume_index, profile_id, channel_id, "after")
+            if self.after_acquired_at is not None
+            else (None, None)
+        )
+        return {
+            **self._base_meta(),
+            "before": rel_before,
+            "after": rel_after,
+            "acquisition_before": acq_before,
+            "acquisition_after": acq_after,
+        }
+
+    def volume_meta(self, volume_index: int, profile_id: str, channel_ids: Sequence[str]) -> dict[str, Any]:
+        return {
+            **self._base_meta(),
+            "channels": {ch_id: self.channel_meta(volume_index, profile_id, ch_id) for ch_id in channel_ids},
+        }
+
+
+def _write_json(target: Path, payload: Mapping[str, Any]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(f"{json.dumps(payload, indent=2, default=str)}\n", encoding="utf-8")
 
 
 @dataclass(frozen=True)
@@ -143,6 +300,9 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
         self._preview_channels = Cell[tuple[DeviceId, ...]](self._preview_choice(self._active_profile.value))
         self._preview: _Preview | None = None
         self._acquisition: _Acquisition | None = None
+        self._resume_event = asyncio.Event()
+        self._resume_event.set()
+        self._paused_duration_s: float = 0.0
         self._plan = Computed[TaskPlans](self._store, fn=self._work_out_plan)
         self._new_task_tile = Computed[dict[SpecimenAxis, tuple[float, float]] | None](
             self._store, self._active_profile, fn=self._work_out_new_task_tile
@@ -190,7 +350,11 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
 
     @action(on="acquisition", verb="start")
     async def start_acquisition(
-        self, operator: Operator, name: str | None = None, plan_fingerprint: str | None = None
+        self,
+        operator: Operator,
+        name: str | None = None,
+        plan_fingerprint: str | None = None,
+        continue_on_error: bool | None = None,
     ) -> uuid.UUID:
         """Start the current plan into the chosen storage and return the acquisition ID once its record exists.
 
@@ -220,6 +384,7 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
             found = await gather_all(*(cameras[c].folder_exists(storage, run_folder) for c in used), message="storage")
             if any(found):
                 problems.add(SPIMIssueCode.ACQUISITION_FOLDER_EXISTS, f"The run folder {run_folder} already exists.")
+            problems += await self._frame_rate_problems(state, plan.volumes, cameras)
             limits: dict[SpecimenAxis, Span] = {axis: await self._hal.stage[axis].get_limits() for axis in Stage.axes()}
             speeds = {volume.scan.speed for volume in plan.volumes if volume.scan.speed is not None}
             scan_axis = self._hal.stage[self._config.scan.axis]
@@ -237,6 +402,11 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
             volumes = plan.volumes
             if plan_fingerprint is not None and plan_fingerprint != plan.fingerprint:
                 raise StaleError("The plan changed since it was shown; look at it again")
+            effective_continue = (
+                state.continue_on_error_next if continue_on_error is None else bool(continue_on_error)
+            )
+            if state.continue_on_error_next:
+                await self._store.update({("continue_on_error_next",): False})
             await self._end_preview()
             if self._config.scan.motion == "sweep":
                 if short := sorted({v.task for v in volumes if v.scan.speed is None or v.scan.count < 2}):
@@ -268,16 +438,97 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
                 visits=visits,
             )
             requires = {self._store, self._active_profile, self._power_mode, *self._config.all_devices}
-            info = AcquisitionInfo(acquisition_id=acquisition.id, visits=len(volumes))
+            self._resume_event.set()
+            self._paused_duration_s = 0.0
+            info = AcquisitionInfo(
+                acquisition_id=acquisition.id,
+                visits=len(volumes),
+                continue_on_error=effective_continue,
+            )
             activity = await self._scheduler.start(info, requires, stop=self.stop_acquisition)
             recorded = asyncio.get_running_loop().create_future()
             # A fresh context: the run must not inherit this operation's mark, or its own commands would skip the lock.
             task = asyncio.create_task(
-                self._acquire(acquisition, volumes, activity, recorded), context=contextvars.Context()
+                self._acquire(
+                    acquisition,
+                    volumes,
+                    activity,
+                    recorded,
+                    continue_on_error=effective_continue,
+                ),
+                context=contextvars.Context(),
             )
             self._acquisition = _Acquisition(activity, task)
         await recorded
         return acquisition.id
+
+    async def _frame_rate_problems(
+        self, state: SPIMState, volumes: Sequence[Volume], cameras: Cameras
+    ) -> Problems:
+        """Validate explicit ``target_frame_rate_hz`` on profiles against camera ``acquisition_rate_limit_hz``."""
+        problems = Problems()
+        for profile_id in sorted({v.profile for v in volumes}):
+            profile = state.profiles[profile_id]
+            if profile.target_frame_rate_hz is None:
+                continue
+            target_hz = float(profile.target_frame_rate_hz)
+            for camera_id in sorted(profile.lights()):
+                handle = cameras.get(camera_id)
+                if handle is None:
+                    continue
+                limit_hz = await handle.acquisition_rate_limit_hz.get()
+                if limit_hz is not None and math.isfinite(limit_hz) and limit_hz > 0 and target_hz > limit_hz:
+                    msg = (
+                        f"Profile '{profile_id}' target_frame_rate_hz ({target_hz:g} Hz) exceeds camera "
+                        f"'{camera_id}' acquisition_rate_limit_hz ({limit_hz:g} Hz)"
+                    )
+                    problems.add(SPIMIssueCode.PROFILE_FRAME_RATE_EXCEEDED, msg, "profiles", profile_id)
+        return problems
+
+    @action(on="acquisition", verb="pause")
+    async def pause_acquisition(self) -> None:
+        """Pause the running acquisition after the current visit finishes."""
+        if (running := self._acquisition) is None or running.task.done():
+            raise RejectedError("No acquisition is running")
+        info = running.activity.info
+        if not isinstance(info, AcquisitionInfo) or info.stopping or info.paused:
+            raise RejectedError("Acquisition cannot be paused in its current state")
+        self._resume_event.clear()
+        await running.activity.update(info.model_copy(update={"pause_requested": True}))
+
+    @action(on="acquisition", verb="resume")
+    async def resume_acquisition(self) -> None:
+        """Resume a paused acquisition or cancel a pending pause request."""
+        if (running := self._acquisition) is None or running.task.done():
+            raise RejectedError("No acquisition is running")
+        info = running.activity.info
+        if not isinstance(info, AcquisitionInfo) or info.stopping or (not info.paused and not info.pause_requested):
+            raise RejectedError("Acquisition is not paused")
+        self._resume_event.set()
+        await running.activity.update(info.model_copy(update={"pause_requested": False}))
+
+    @action(on="acquisition", verb="set_continue_on_error_next")
+    async def set_continue_on_error_next(self, enabled: bool) -> None:
+        """Set whether the next acquisition continues past per-visit errors."""
+        async with self._scheduler.run("setting continue_on_error_next", requires={self._store}):
+            await self._store.update({("continue_on_error_next",): bool(enabled)})
+
+    @action(on="acquisition", verb="update_darkfield")
+    async def update_darkfield(
+        self,
+        darkfield_frames: int | None = None,
+        darkfield_post_scan_threshold_s: float | None = None,
+    ) -> None:
+        """Update darkfield frame count and/or post-scan duration threshold."""
+        updates: dict[tuple[str, ...], Any] = {}
+        if darkfield_frames is not None:
+            updates[("darkfield_frames",)] = int(darkfield_frames)
+        if darkfield_post_scan_threshold_s is not None:
+            updates[("darkfield_post_scan_threshold_s",)] = float(darkfield_post_scan_threshold_s)
+        if not updates:
+            return
+        async with self._state_edit("Update darkfield settings") as edit:
+            await edit.record(updates)
 
     @failsafe(on="acquisition", verb="stop")
     async def stop_acquisition(self) -> None:
@@ -288,7 +539,8 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
             return
         info = running.activity.info
         if isinstance(info, AcquisitionInfo):
-            await running.activity.update(info.model_copy(update={"stopping": True}))
+            await running.activity.update(info.model_copy(update={"stopping": True, "pause_requested": False}))
+        self._resume_event.set()
         running.task.cancel()
         _, pending = await asyncio.wait({running.task}, timeout=_STOP_WAIT_S)
         if pending:
@@ -661,21 +913,70 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
         volumes: Sequence[Volume],
         activity: Activity,
         recorded: asyncio.Future[None],
+        *,
+        continue_on_error: bool = False,
     ) -> None:
         """Run every visit of ``acquisition``, at full power, then release the cameras' writers and end the activity.
         Its own commands never go through the scheduler: the activity holds every device, so the scheduler would refuse
         them, and ``close`` holds the scheduler while it waits for this task to end, so taking it here would deadlock.
         ``recorded`` is set once the record exists, or to the error that came before."""
-        info = AcquisitionInfo(acquisition_id=acquisition.id, visits=len(volumes))
+        info = AcquisitionInfo(
+            acquisition_id=acquisition.id,
+            visits=len(volumes),
+            continue_on_error=continue_on_error,
+        )
+        state = self._store.value
+        dark_frames = state.darkfield_frames
+        dark_threshold_s = state.darkfield_post_scan_threshold_s
+        trackers: dict[tuple[TaskId, ProfileId], _DarkfieldTracker] = {}
         try:
             await self._power_mode.set("full")
             async with self._records.record(acquisition) as run:
                 recorded.set_result(None)
                 for index, volume in enumerate(volumes):
-                    info = info.model_copy(update={"visit": index})
+                    info = info.model_copy(update={"visit": index, "paused_duration_s": self._paused_duration_s})
                     await activity.update(info)
-                    async with run.visit(index) as visit:
-                        await self._visit(index, volume, acquisition, visit)
+                    key = (volume.task, volume.profile)
+                    tracker = trackers.get(key)
+                    if dark_frames >= 2 and tracker is None:
+                        tracker = _DarkfieldTracker(
+                            first_volume_index=index,
+                            frames=dark_frames,
+                            before_acquired_at=dt.datetime.now(dt.UTC).isoformat(),
+                            threshold_s=dark_threshold_s,
+                            paused_at_start_s=self._paused_duration_s,
+                        )
+                        trackers[key] = tracker
+                        await self._capture_darkfield_group(index, volume, acquisition, dark_frames, tag="before")
+                    try:
+                        async with run.visit(index) as visit:
+                            await self._visit(index, volume, acquisition, visit, darkfield=tracker)
+                        if tracker is not None:
+                            tracker.completed_volumes.append(index)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as visit_error:
+                        if not continue_on_error:
+                            raise
+                        logger.warning(
+                            "Visit %d (%s/%s) failed under continue_on_error; continuing: %s",
+                            index,
+                            volume.task,
+                            volume.profile,
+                            visit_error,
+                        )
+                    is_last_in_group = index + 1 >= len(volumes) or (
+                        (volumes[index + 1].task, volumes[index + 1].profile) != key
+                    )
+                    if tracker is not None and is_last_in_group:
+                        tracker.task_scan_duration_s = tracker.elapsed_active_s(self._paused_duration_s)
+                        if tracker.task_scan_duration_s <= tracker.threshold_s:
+                            tracker.after_acquired_at = dt.datetime.now(dt.UTC).isoformat()
+                            await self._capture_darkfield_group(
+                                tracker.first_volume_index, volume, acquisition, dark_frames, tag="after"
+                            )
+                    if index + 1 < len(volumes):
+                        await self._await_pause_if_requested(activity, info, index, len(volumes))
         except asyncio.CancelledError:
             logger.info("Acquisition %s stopped", acquisition.id)
         except BaseException as error:
@@ -685,10 +986,79 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
         finally:
             if not recorded.done():
                 recorded.set_exception(RejectedError("The acquisition was stopped before it started"))
-            await activity.update(info.model_copy(update={"stopping": True}))
+            await activity.update(
+                info.model_copy(update={"stopping": True, "paused": False, "pause_requested": False})
+            )
             await self._release_writers()
             self._acquisition = None
             await activity.end()
+
+    async def _await_pause_if_requested(
+        self, activity: Activity, info: AcquisitionInfo, volume_index: int, total_volumes: int
+    ) -> None:
+        if self._resume_event.is_set():
+            return
+        paused_info = info.model_copy(
+            update={"paused": True, "pause_requested": False, "paused_duration_s": self._paused_duration_s}
+        )
+        await activity.update(paused_info)
+        pause_started = time.monotonic()
+        logger.info("Acquisition paused after visit %d of %d", volume_index + 1, total_volumes)
+        await self._resume_event.wait()
+        self._paused_duration_s += time.monotonic() - pause_started
+        logger.info("Acquisition resumed at visit %d of %d", volume_index + 2, total_volumes)
+        await activity.update(
+            paused_info.model_copy(update={"paused": False, "paused_duration_s": self._paused_duration_s})
+        )
+
+    async def _capture_darkfield_group(
+        self,
+        first_volume_index: int,
+        volume: Volume,
+        acquisition: Acquisition,
+        dark_frames: int,
+        *,
+        tag: str,
+    ) -> None:
+        """Capture stationary dark frames (lasers off) for each camera of ``volume``."""
+        hal = self._hal
+        await hal.lights_off()
+        profile = self._store.value.profiles[volume.profile]
+        channel_of = {camera: channel for channel, of in profile.channels.items() for camera in of}
+        cameras = {camera: hal.area_camera(camera) for camera in volume.transforms}
+        visit_folder = acquisition.folder / acquisition.visits[first_volume_index].folder / f"{first_volume_index:06d}"
+        settings = self._store.value.writer
+        for camera, handle in cameras.items():
+            channel = channel_of[camera]
+            base_tf = volume.transforms[camera]
+            dark_tf = replace(base_tf, shape=(dark_frames, base_tf.shape[1], base_tf.shape[2]))
+            await handle.open_image(
+                storage=acquisition.storage,
+                subpath=visit_folder / volume.profile / channel / camera / "dark" / f"{tag}.ome.zarr",
+                transform=dark_tf,
+                settings=settings,
+                when_full="wait",
+                attributes={"voxel": {"darkfield": tag, "lasers_off": True, "frames": dark_frames}},
+            )
+        try:
+            chain = profile.trigger_chain(self._config)
+            cycles = await self._load_profile_timelines(profile, partial(chain.start_of, count=dark_frames))
+            batches = await gather_all(*(c.begin_batch(dark_frames) for c in cameras.values()), message="darkfield arm")
+            if self._config.scan.pacer != "software":
+                await gather_all(
+                    *(
+                        hal.signal_generator(g).load(c.model_copy(update={"start": OwnClock(count=dark_frames)}))
+                        for g, c in cycles.items()
+                    ),
+                    message="darkfield timelines",
+                )
+            await gather_all(*(hal.signal_generator(g).start() for g in cycles), message="darkfield start")
+            await self._wait_for_batches(cameras, batches)
+            await gather_all(*(hal.signal_generator(g).stop() for g in cycles), message="darkfield stop")
+        finally:
+            with suppress(Exception):
+                await gather_all(*(c.wait_until_collected() for c in cameras.values()), message="darkfield collect")
+            await gather_all(*(c.close_image() for c in cameras.values()), message="darkfield close")
 
     async def _release_writers(self) -> None:
         """Free every camera's writer. A failure is logged, and the others are still freed."""
@@ -698,7 +1068,15 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
             if isinstance(result, BaseException):
                 logger.warning("The writer of %s was not released: %r", camera, result)
 
-    async def _visit(self, index: int, volume: Volume, acquisition: Acquisition, visit: VisitRecording) -> None:
+    async def _visit(
+        self,
+        index: int,
+        volume: Volume,
+        acquisition: Acquisition,
+        visit: VisitRecording,
+        *,
+        darkfield: _DarkfieldTracker | None = None,
+    ) -> None:
         """Run 1 visit of ``acquisition``: set the devices to its profile and its stop, open 1 image on each camera in
         the visit's folder, scan, stop the scan's devices, save each camera's final counts, and close the images. Each
         image names its acquisition and its place in the run in its own metadata. Each cleanup step runs on every
@@ -717,9 +1095,19 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
         when_full = "drop" if scan.motion == "sweep" else "wait"
         channel_of = {camera: channel for channel, of in profile.channels.items() for camera in of}
         opened: dict[DeviceId, AreaCameraHandle] = {}
+        visit_folder = acquisition.folder / acquisition.visits[index].folder / f"{index:06d}"
+        sampling_yz = {
+            cam: resolve_camera_sampling_yz(
+                cam,
+                profile,
+                self._sensors()[cam],
+                self._camera_magnification(cam, {**profile.positions, **volume.positions}),
+            ).model_dump()
+            for cam in cameras
+            if cam in self._sensors()
+        }
         try:
             async with AsyncExitStack() as watching:
-                visit_folder = acquisition.folder / acquisition.visits[index].folder / f"{index:06d}"
                 for camera, handle in cameras.items():
                     channel = channel_of[camera]
                     location = await handle.open_image(
@@ -744,13 +1132,60 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
                     # The camera streams its progress to the record, which saves it at most once a second.
                     watching.callback(handle.progress.subscribe(partial(self._frames_collected, visit, camera)))
                 await self._reset_live(tuple(cameras))
+                sweep_meta: dict[str, Any] = {}
                 try:
                     if scan.motion == "sweep":
-                        await self._sweep_scan(volume, profile, cameras)
+                        sweep_meta = await self._sweep_scan(volume, profile, cameras)
                     elif scan.pacer == "software":
                         await self._software_scan(volume, profile, cameras)
                     else:
                         await self._step_scan(volume, profile, cameras)
+                except Exception as scan_error:
+                    with suppress(Exception):
+                        resolved = self._system.resolve_storage(acquisition.storage, visit_folder)
+                        if isinstance(resolved.target, Path):
+                            await asyncio.to_thread(
+                                _write_json,
+                                resolved.target / "scan_failure.json",
+                                {
+                                    "acquisition_id": str(acquisition.id),
+                                    "visit": index,
+                                    "task": volume.task,
+                                    "profile": volume.profile,
+                                    "error": str(scan_error),
+                                    "camera_sampling_yz": sampling_yz,
+                                },
+                            )
+                    raise
+                else:
+                    with suppress(Exception):
+                        resolved = self._system.resolve_storage(acquisition.storage, visit_folder)
+                        if isinstance(resolved.target, Path):
+                            await asyncio.to_thread(
+                                _write_json,
+                                resolved.target / "scan.json",
+                                {
+                                    "acquisition_id": str(acquisition.id),
+                                    "visit": index,
+                                    "task": volume.task,
+                                    "profile": volume.profile,
+                                    "axis": scan.axis,
+                                    "motion": scan.motion,
+                                    "scan": {
+                                        "first": volume.scan.first,
+                                        "spacing": volume.scan.spacing,
+                                        "count": volume.scan.count,
+                                        "speed": volume.scan.speed,
+                                    },
+                                    "camera_sampling_yz": sampling_yz,
+                                    "darkfield": (
+                                        darkfield.volume_meta(index, volume.profile, list(channel_of.values()))
+                                        if darkfield is not None
+                                        else None
+                                    ),
+                                    **sweep_meta,
+                                },
+                            )
                 finally:
                     # Every light dark, generators, the scan axis, then each camera's batch ended (a grab that waits
                     # for a trigger gives up after its timeout), so its image can close.
@@ -861,10 +1296,15 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
             await self._wait_for_batches(cameras, batches)
             done += count
 
-    async def _sweep_scan(self, volume: Volume, profile: SPIMProfile, cameras: Cameras) -> None:
-        """Sweep the scan axis once at the planned speed. Each of its pulses plays 1 cycle of every generator, which
-        triggers 1 frame; the stage sends the count of pulses, and the generators play until stopped. The stage cannot
-        wait, so a batch that finds every buffer busy is dropped."""
+    async def _sweep_scan(self, volume: Volume, profile: SPIMProfile, cameras: Cameras) -> dict[str, Any]:
+        """Sweep the scan axis once at the planned speed.
+
+        When a generator reports ``edge_pacing`` (encoder-paced NI-DAQ continuous scan), plans the pass via
+        :func:`plan_continuous_pass`, arms an optional :class:`PositionRecorderHandle`, starts the generator via
+        ``start_paced``, sweeps the stage, reconciles any 1-cycle ``GenerationCountDiscrepancy`` against complete
+        trigger loopbacks, and returns the ``recorded`` / ``generation_count`` metadata for ``scan.json``.
+        Otherwise runs the standard pulse-driven ``Sweep`` flow.
+        """
         hal, config = self._hal, self._config
         chain = profile.trigger_chain(config)
         axis = hal.stage[config.scan.axis]
@@ -872,6 +1312,15 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
         if run.speed is None:  # refused at Start; narrows the type
             raise RejectedError(f"A sweep of '{volume.task}' has no speed")
         cycles = await self._load_profile_timelines(profile, partial(chain.start_of, count=run.count))
+        edge_paced: list[tuple[DeviceId, Cycle, Any]] = []
+        for g, cycle in cycles.items():
+            pacing = await hal.signal_generator(g).get_edge_pacing()
+            if pacing is not None:
+                edge_paced.append((g, cycle, pacing))
+
+        if edge_paced:
+            return await self._continuous_edge_paced_sweep(volume, profile, cameras, edge_paced[0])
+
         batches = await gather_all(*(c.begin_batch(run.count) for c in cameras.values()), message="arm the cameras")
         await self._lights_on(profile)
         await self._start_generators(cycles, chain)
@@ -883,6 +1332,109 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
         await axis.wait_until_still(2 * travel / sweep.speed + _SWEEP_SLACK_S)
         await self._wait_for_batches(cameras, batches)
         await self._wait_for_generators(cycles)
+        return {}
+
+    async def _continuous_edge_paced_sweep(
+        self,
+        volume: Volume,
+        profile: SPIMProfile,
+        cameras: Cameras,
+        paced: tuple[DeviceId, Cycle, Any],
+    ) -> dict[str, Any]:
+        """Run an encoder-paced continuous sweep with ``plan_continuous_pass``, ``start_paced``, and recorder."""
+        hal, config = self._hal, self._config
+        axis = hal.stage[config.scan.axis]
+        run = volume.scan
+        gen_id, cycle, pacing = paced
+        gen = hal.signal_generator(gen_id)
+        limits = await axis.get_limits()
+        res = await axis.resolution.get()
+        edge_spacing = res.pulses if res and res.pulses else abs(run.spacing)
+        accel = float(await axis.props.get_value("acceleration") or 10_000.0)
+        max_speed = 10_000.0
+        with suppress(Exception):
+            speed_val = await axis.props.get_value("speed")
+            if isinstance(speed_val, (int, float)) and speed_val > 0:
+                max_speed = max(float(speed_val), abs(run.speed or 0.0) * 1.1)
+        ramptime = 0.0
+        with suppress(Exception):
+            ramptime = float(await axis.props.get_value("ramptime_ms") or 0.0)
+        info = ContinuousAxisInfo(
+            edge_spacing=edge_spacing,
+            max_speed=max_speed,
+            acceleration=accel,
+            ramptime_ms=ramptime,
+            window_available=pacing.window_source is not None,
+        )
+        planned, errors = plan_continuous_pass(
+            z_start=run.first,
+            z_step=abs(run.spacing),
+            frames=run.count,
+            cycle=cycle,
+            scan=ContinuousScanParams(speed_tolerance=float(config.scan.margin or 0.05)),
+            info=info,
+            pacing=pacing,
+            limits=(float(limits.low), float(limits.high)),
+            camera_rate_hz=float(profile.target_frame_rate_hz) if profile.target_frame_rate_hz else None,
+            rest_time_s=max(0.0, abs(run.spacing) / run.speed - cycle.duration),
+        )
+        if planned is None:
+            raise RejectedError("; ".join(errors))
+
+        recorder: PositionRecorderHandle | None = next(iter(hal.position_recorders.values()), None)
+        if recorder is not None:
+            await recorder.arm(
+                RecorderArm(
+                    filter_s=planned.division.filter_s,
+                    origin=float(await axis.position.get()),
+                    edge_spacing=edge_spacing,
+                    frames=run.count,
+                    spacing=abs(run.spacing),
+                    first_exposure=planned.first_exposure,
+                    speed=planned.speed,
+                    active_markers=sorted(cameras),
+                )
+            )
+        recorded: RecordedPass | None = None
+        discrepancy: GenerationCountDiscrepancy | None = None
+        try:
+            batches = await gather_all(*(c.begin_batch(run.count) for c in cameras.values()), message="arm the cameras")
+            await self._lights_on(profile)
+            await gen.start_paced(planned.division)
+            last = planned.start + (planned.end - planned.start)
+            await axis.sweep(Sweep(first=planned.start, last=last, speed=planned.speed))
+            if recorder is not None:
+                await recorder.mark_motion()
+            await axis.wait_until_still(planned.timeout_s)
+            await self._wait_for_batches(cameras, batches)
+            discrepancy = await gen.wait_until_done(planned.timeout_s, reconcile_count=True)
+            if recorder is not None:
+                recorded = await recorder.finish(planned.timeout_s)
+                if discrepancy is not None:
+                    recorded = _reconcile_generation_count(
+                        recorded,
+                        discrepancy,
+                        set(cameras),
+                        set(cycle.volts),
+                        run.count,
+                    )
+        except Exception:
+            if recorder is not None:
+                with suppress(Exception):
+                    await recorder.abort()
+            raise
+        if recorded is not None and recorded.errors:
+            raise RuntimeError("; ".join(recorded.errors))
+        return {
+            "recorded": recorded.model_dump(mode="json") if recorded is not None else None,
+            "generation_count": discrepancy.model_dump(mode="json") if discrepancy is not None else None,
+            "sweep_plan": {
+                "start": planned.start,
+                "end": planned.end,
+                "speed": planned.speed,
+                "division": planned.division.model_dump(mode="json"),
+            },
+        }
 
     def _check_spacing(self, ran: float | None, planned: float) -> None:
         """Raise when the scan axis runs a spacing other than the planned one, which the plan rounded to the resolution
@@ -941,3 +1493,245 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
         lit = await self._hal.lights_on(dict.fromkeys(profile.lights().values()))
         if blocked := sorted(source for source, paths in lit.items() if not paths):
             raise RejectedError(f"The light of {', '.join(blocked)} has no way to the specimen now")
+
+    @asynccontextmanager
+    async def _stationary_capture(
+        self, what: str
+    ) -> AsyncGenerator[tuple[SPIMProfile, dict[DeviceId, AreaCameraHandle], tuple[float, float, float] | None]]:
+        """Pause preview if active, set full power, yield active profile/cameras/stage_xyz, and ensure lights off."""
+        async with self._scheduler.run(what, requires=()):
+            if self._acquisition is not None:
+                raise RejectedError("Cannot run stationary capture while an acquisition is active")
+            profile_id = self._active_profile.value
+            profile = self._store.value.profiles[profile_id]
+            cameras = {cam: self._hal.area_camera(cam) for cam in profile.lights()}
+            if not cameras:
+                raise RejectedError(f"Profile '{profile_id}' has no channels")
+            await self._end_preview()
+            await self._power_mode.set("full")
+            await self._apply_powers(profile, "full")
+            stage_xyz: tuple[float, float, float] | None = None
+            with suppress(Exception):
+                x, y, z = await gather_all(
+                    *(self._hal.stage[a].get_position() for a in ("x", "y", "z")),
+                    message="read stage",
+                )
+                stage_xyz = (float(x), float(y), float(z))
+            try:
+                yield profile, cameras, stage_xyz
+            finally:
+                with suppress(Exception):
+                    await self._hal.lights_off()
+
+    async def _capture_gated_burst(
+        self,
+        profile: SPIMProfile,
+        cameras: Mapping[DeviceId, AreaCameraHandle],
+        num_frames: int,
+        *,
+        slot_key: str,
+        lasers_on: bool,
+    ) -> None:
+        """Arm cameras, gate lasers, fire ``num_frames`` generator cycles, and grab raw frames."""
+        await gather_all(
+            *(c.arm_capture(num_frames, trigger_mode=TriggerMode.ON) for c in cameras.values()),
+            message="arm capture",
+        )
+        cycles = await self._load_profile_timelines(
+            profile, lambda _g: OwnClock(count=num_frames)
+        )
+        if lasers_on:
+            await self._lights_on(profile)
+        else:
+            await self._hal.lights_off()
+        try:
+            await gather_all(*(self._hal.signal_generator(g).start() for g in cycles), message="start burst")
+            await gather_all(
+                *(c.capture_frames_raw(num_frames, slot_key=slot_key) for c in cameras.values()),
+                message="capture frames",
+            )
+            await gather_all(
+                *(
+                    self._hal.signal_generator(g).wait_until_done(num_frames * c.duration + _GENERATOR_SLACK_S)
+                    for g, c in cycles.items()
+                ),
+                message="wait burst",
+            )
+        finally:
+            with suppress(Exception):
+                await self._hal.lights_off()
+            with suppress(Exception):
+                await gather_all(*(self._hal.signal_generator(g).stop() for g in cycles), message="stop burst")
+
+    def _camera_magnification(self, camera_id: DeviceId, positions: Mapping[str, AxisPosition]) -> float:
+        paths = self._config.optics.paths_to(camera_id, positions)
+        mags = [m for path in paths if (m := self._config.magnification(path, positions)) is not None]
+        return float(mags[0]) if mags else 1.0
+
+    async def _camera_capture_info(
+        self, camera_id: DeviceId, handle: AreaCameraHandle
+    ) -> tuple[tuple[float, float], float]:
+        profile = self._store.value.profiles[self._active_profile.value]
+        positions = {**self._store.value.positions, **profile.positions}
+        resolved_positions = {k: v for k, v in positions.items() if isinstance(v, str)}
+        magnification = self._camera_magnification(camera_id, resolved_positions)
+        sensor = await handle.sensor.get()
+        binning = await handle.props.get_value("binning")
+        exp_val = await handle.props.get_value("exposure_time_ms")
+        b = int(binning) if isinstance(binning, (int, float)) and binning >= 1 else 1
+        px_um = (float(sensor.pixel_um.y) * b / magnification, float(sensor.pixel_um.x) * b / magnification)
+        exp_ms = float(exp_val) if isinstance(exp_val, (int, float)) else 10.0
+        return px_um, exp_ms
+
+    @action(on="preview", verb="snapshot")
+    async def snapshot(self, *, save_tiff: bool = True) -> dict[str, Any]:
+        """Capture one laser-gated frame per active channel, optionally save calibrated TIFFs, and keep displayed."""
+        async with self._stationary_capture("take a snapshot") as (profile, cameras, stage_xyz):
+            profile_id = self._active_profile.value
+            await self._capture_gated_burst(profile, cameras, 1, slot_key="snapshot", lasers_on=True)
+            now = dt.datetime.now()
+            snap_dir = self._system.store / self.name / "snapshots" / now.strftime("%Y%m%d")
+            pos_part = (
+                f"_x{round(stage_xyz[0])}um_y{round(stage_xyz[1])}um_z{round(stage_xyz[2])}um"
+                if stage_xyz is not None
+                else ""
+            )
+            channel_of = {cam: ch for ch, cams in profile.channels.items() for cam in cams}
+            base_meta = {
+                "instrument": self.name,
+                "profile_id": profile_id,
+                "timestamp": now.isoformat(),
+                "stage_xyz_um": list(stage_xyz) if stage_xyz is not None else None,
+            }
+
+            async def _process_one(camera_id: DeviceId, handle: AreaCameraHandle) -> tuple[str, dict[str, Any]]:
+                ch_id = channel_of[camera_id]
+                px_um, exp_ms = await self._camera_capture_info(camera_id, handle)
+                fname = (
+                    f"snapshot_{now:%Y%m%d_%H%M%S}_{profile_id}_{ch_id}_{camera_id}"
+                    f"{pos_part}_{round(exp_ms)}ms.tif"
+                )
+                meta = {**base_meta, "channel_id": ch_id, "camera_id": camera_id, "exposure_time_ms": exp_ms}
+                info = await handle.process_snapshot(
+                    slot_key="snapshot",
+                    save_path=str(snap_dir / fname) if save_tiff else None,
+                    pixel_size_um=px_um,
+                    metadata=meta,
+                )
+                return ch_id, info.model_dump(mode="json")
+
+            processed = dict(
+                await gather_all(*(_process_one(cid, h) for cid, h in cameras.items()), message="snapshot")
+            )
+
+        return {
+            "timestamp": now.isoformat(),
+            "profile_id": profile_id,
+            "stage_xyz_um": stage_xyz,
+            "output_dir": str(snap_dir),
+            "frames": processed,
+        }
+
+    @action(on="preview", verb="run_snr_diagnostics")
+    async def run_snr_diagnostics(self, *, num_frames: int = 32, dark_frames: int = 8) -> dict[str, Any]:
+        """Capture stationary signal/dark frames, compute SNR/bleaching diagnostics, and write ``snr_report.html``."""
+        if not 2 <= num_frames <= 256:
+            raise RejectedError("num_frames must be between 2 and 256")
+        if not (dark_frames == 0 or 2 <= dark_frames <= 128):
+            raise RejectedError("dark_frames must be 0 or between 2 and 128")
+
+        async with self._stationary_capture("run stationary SNR diagnostics") as (profile, cameras, stage_xyz):
+            profile_id = self._active_profile.value
+            channel_of = {cam: ch for ch, cams in profile.channels.items() for cam in cams}
+            try:
+                await self._capture_gated_burst(profile, cameras, num_frames, slot_key="signal", lasers_on=True)
+                if dark_frames > 0:
+                    await self._capture_gated_burst(profile, cameras, dark_frames, slot_key="dark", lasers_on=False)
+                now = dt.datetime.now()
+                report_id = f"snr_{now:%Y%m%d_%H%M%S}_{profile_id}"
+                out_dir = self._system.store / self.name / "snr_diagnostics" / report_id
+
+                async def _analyze_one(camera_id: DeviceId, handle: AreaCameraHandle) -> tuple[str, CameraSnrAnalysis]:
+                    ch_id = channel_of[camera_id]
+                    px_um, exp_ms = await self._camera_capture_info(camera_id, handle)
+                    sig_buf = await handle.pop_diag_buffer("signal")
+                    dark_buf = await handle.pop_diag_buffer("dark") if dark_frames > 0 else None
+
+                    def _decode(buf: dict[str, Any] | None) -> np.ndarray | None:
+                        if buf is None:
+                            return None
+                        raw_bytes = base64.b64decode(buf["data_b64"])
+                        return np.frombuffer(raw_bytes, dtype=np.dtype(buf["dtype"])).reshape(tuple(buf["shape"]))
+
+                    sig_stack = _decode(sig_buf)
+                    if sig_buf is None or sig_stack is None:
+                        return self._raise_missing_snr(camera_id)
+                    dark_stack = _decode(dark_buf)
+                    eff_px = (
+                        float(px_um[0]) * int(sig_buf["gpu_bin_y"]),
+                        float(px_um[1]) * int(sig_buf["gpu_bin_x"]),
+                    )
+                    analysis = await asyncio.to_thread(
+                        compute_camera_snr_diagnostics,
+                        sig_stack,
+                        dark_frames=dark_stack,
+                        camera_id=camera_id,
+                        channel_id=ch_id,
+                        profile_id=profile_id,
+                        valid_bits=int(sig_buf["valid_bits"]),
+                        exposure_time_ms=exp_ms,
+                        pixel_size_um=eff_px,
+                        output_dir=out_dir,
+                        hardware_binning=int(sig_buf["hardware_binning"]),
+                        gpu_bin_y=int(sig_buf["gpu_bin_y"]),
+                        gpu_bin_x=int(sig_buf["gpu_bin_x"]),
+                        gpu_pre_filter=str(sig_buf["gpu_pre_filter"]),
+                        gpu_filter_size=int(sig_buf["gpu_filter_size"]),
+                    )
+                    return camera_id, analysis
+
+                cam_analyses = dict(
+                    await gather_all(*(_analyze_one(cid, h) for cid, h in cameras.items()), message="snr analysis")
+                )
+            except BaseException:
+                with suppress(Exception):
+                    await gather_all(*(h.capture_frames_raw(0) for h in cameras.values()), message="release snr")
+                raise
+
+        laser_summary = {
+            ch_id: {"source": source, "power": profile.power.get(source)}
+            for ch_id, lights in profile.channels.items()
+            for source in lights.values()
+        }
+        report_path = await asyncio.to_thread(
+            render_snr_html_report,
+            report_id=report_id,
+            timestamp=now,
+            instrument_name=self.name,
+            profile_id=profile_id,
+            stage_xyz_um=stage_xyz,
+            laser_summary=laser_summary,
+            cameras=cam_analyses,
+            output_dir=out_dir,
+        )
+        return SnrReportResult(
+            report_id=report_id,
+            timestamp=now.isoformat(),
+            profile_id=profile_id,
+            num_frames=num_frames,
+            dark_frames=dark_frames,
+            stage_xyz_um=stage_xyz,
+            output_dir=str(out_dir),
+            report_path=str(report_path),
+            metrics_path=str(out_dir / "snr_metrics.json"),
+            report_url=f"snr-reports/{report_id}",
+            cameras={cid: cam.without_previews() for cid, cam in cam_analyses.items()},
+        ).model_dump(mode="json")
+
+    @staticmethod
+    def _raise_missing_snr(camera_id: DeviceId) -> Any:
+        raise RuntimeError(f"No signal frames buffered on camera {camera_id}")
+
+    def get_snr_report_html(self, report_id: str) -> str:
+        """Read a previously generated ``snr_report.html`` by ``report_id``."""
+        return read_snr_report_html(self._system.store / self.name / "snr_diagnostics", report_id)

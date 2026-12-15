@@ -5,10 +5,10 @@ import itertools
 import json
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Self
 
-from pydantic import TypeAdapter
+from pydantic import PositiveFloat, TypeAdapter
 from vxlib.schema import FrozenModel
 from vxlib.vector import Span, Transform, Vec3D
 
@@ -326,7 +326,17 @@ class Planner:
                 raise ValueError(f"'{camera}' has not reported its sensor.")
             region = profile.fov.get(camera, AreaROI(x=0, y=0, w=sensor.size_px.x, h=sensor.size_px.y))
             axes = self._config.camera_axes(camera, chosen)
-            frames[camera] = camera_frame(axes, sensor, region, binning=self._binning(profile.props.get(camera, {})))
+            props = profile.props.get(camera, {})
+            frame = camera_frame(axes, sensor, region, binning=self._binning(props))
+            gpu_bin_y = int(props.get("gpu_bin_y", 1))
+            gpu_bin_x = int(props.get("gpu_bin_x", 1))
+            if gpu_bin_y > 1 or gpu_bin_x > 1:
+                frame = replace(
+                    frame,
+                    shape=(frame.shape[0], max(1, frame.shape[1] // gpu_bin_y), max(1, frame.shape[2] // gpu_bin_x)),
+                    steps=(frame.steps[0], frame.steps[1] * gpu_bin_y, frame.steps[2] * gpu_bin_x),
+                )
+            frames[camera] = frame
         return positions, frames
 
     def _positions(self, profile: SPIMProfile, picks: Mapping[str, AxisPosition]) -> dict[DeviceId, AxisPosition]:
@@ -362,7 +372,11 @@ class Planner:
                 f"Profile '{profile_id}' has no timeline: a sweep takes its speed from the timeline's length."
             )
         frame_time = max(float(timeline.duration) for timeline in profile.timelines.values())
-        return spacing / frame_time * (1 - float(scan.margin or 0))
+        min_period = frame_time / (1 - float(scan.margin or 0))
+        if profile.target_frame_rate_hz is not None:
+            effective_period = max(1.0 / float(profile.target_frame_rate_hz), min_period)
+            return spacing / effective_period
+        return spacing / min_period
 
     def _tile_positions(
         self, region: Region, task: TaskDefaults, tile: Mapping[SpecimenAxis, Span]
@@ -484,7 +498,48 @@ class Planner:
         return tiles
 
 
+class CameraSamplingYZ(FrozenModel):
+    """Sample-space (y, z) pixel pitch in µm for one camera."""
+
+    y: PositiveFloat
+    z: PositiveFloat
+
+
+def default_camera_sampling_yz(
+    sensor: CameraSensor,
+    magnification: float,
+    *,
+    binning: int = 1,
+    gpu_bin_y: int = 1,
+    gpu_bin_x: int = 1,
+) -> CameraSamplingYZ:
+    """Derive sample-space (y, z) pixel pitch in µm from sensor pixel size, magnification, and binning."""
+    return CameraSamplingYZ(
+        y=float(sensor.pixel_um.y) * binning * gpu_bin_y / magnification,
+        z=float(sensor.pixel_um.x) * binning * gpu_bin_x / magnification,
+    )
+
+
+def resolve_camera_sampling_yz(
+    camera_id: DeviceId,
+    profile: SPIMProfile,
+    sensor: CameraSensor,
+    magnification: float,
+    *,
+    binning: int = 1,
+    gpu_bin_y: int = 1,
+    gpu_bin_x: int = 1,
+) -> CameraSamplingYZ:
+    """Resolve explicit ``profile.camera_sampling_yz[camera_id]`` or fall back to ``default_camera_sampling_yz``."""
+    if (explicit := profile.camera_sampling_yz.get(camera_id)) is not None:
+        return CameraSamplingYZ(y=explicit[0], z=explicit[1])
+    return default_camera_sampling_yz(
+        sensor, magnification, binning=binning, gpu_bin_y=gpu_bin_y, gpu_bin_x=gpu_bin_x
+    )
+
+
 __all__ = [
+    "CameraSamplingYZ",
     "Footprint",
     "FootprintId",
     "PlannedScan",
@@ -494,4 +549,6 @@ __all__ = [
     "Unplanned",
     "Volume",
     "Zone",
+    "default_camera_sampling_yz",
+    "resolve_camera_sampling_yz",
 ]

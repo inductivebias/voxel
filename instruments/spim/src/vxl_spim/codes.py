@@ -32,6 +32,10 @@ class SPIMIssueCode(IssueCode):
         "profile.unstarted",
         "No signal of the profile starts the chain of triggers, so a waiting device never runs.",
     )
+    PROFILE_FRAME_RATE_EXCEEDED = (
+        "profile.frame_rate_exceeded",
+        "The profile's target frame rate exceeds a camera's acquisition rate limit or exposure window.",
+    )
     TASK_OVERLAP_MISSING = "task.overlap.missing", "A task's overlap leaves out a tiled axis."
     TASK_OVERLAP_UNEXPECTED = "task.overlap.unexpected", "A task's overlap names an axis that is not tiled."
     TASK_PATH_SCAN_MISSING = "task.path.scan.missing", "A task's path does not give the scan axis a direction."

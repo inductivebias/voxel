@@ -26,6 +26,7 @@ from vxl.devices.camera.line import LineCameraHandle
 from vxl.devices.light import ControlMode, DimmableHandle, LaserHandle, ModulatorHandle, ShutterHandle
 from vxl.devices.node import NodeMonitorHandle
 from vxl.devices.signals.generator.handle import GeneratorHandle
+from vxl.devices.signals.recording import PositionRecorderHandle
 from vxl.errors import NotFoundError, RejectedError, StartupError
 from vxl.instrument.codes import DeviceIssueCode
 from vxl.instrument.config import InstrumentConfig
@@ -46,6 +47,7 @@ _HANDLES: dict[str, type[DeviceHandle[Any]]] = {
     "line_camera": LineCameraHandle,
     "discrete_axis": DiscreteAxisHandle,
     "generator": GeneratorHandle,
+    "position_recorder": PositionRecorderHandle,
     "linear_axis": LinearAxisHandle,
     "rotation_axis": RotationAxisHandle,
     "laser": LaserHandle,
@@ -79,6 +81,7 @@ class HAL:
         self._routers: dict[DeviceId, DiscreteAxisHandle] = {}
         self._lasers: dict[DeviceId, LaserHandle] = {}
         self._signal_generators: dict[DeviceId, GeneratorHandle] = {}
+        self._position_recorders: dict[DeviceId, PositionRecorderHandle] = {}
         self._modulators: dict[DeviceId, ModulatorHandle] = {}
         self._shutters: dict[DeviceId, ShutterHandle] = {}
         self._device_views = Cell[dict[DeviceId, DeviceView]]({})
@@ -172,6 +175,10 @@ class HAL:
     @property
     def signal_generators(self) -> Mapping[DeviceId, GeneratorHandle]:
         return self._signal_generators
+
+    @property
+    def position_recorders(self) -> Mapping[DeviceId, PositionRecorderHandle]:
+        return self._position_recorders
 
     def device(self, device_id: DeviceId) -> DeviceHandle[Any]:
         """The handle of an open device. Raise :class:`NotFoundError` with its name when there is none."""
@@ -356,6 +363,11 @@ class HAL:
         self._lasers = {device_id: handle for device_id, handle in handles.items() if isinstance(handle, LaserHandle)}
         self._signal_generators = {
             device_id: handle for device_id, handle in sorted(handles.items()) if isinstance(handle, GeneratorHandle)
+        }
+        self._position_recorders = {
+            device_id: handle
+            for device_id, handle in sorted(handles.items())
+            if isinstance(handle, PositionRecorderHandle)
         }
         self._modulators = {
             device_id: handle for device_id, handle in handles.items() if isinstance(handle, ModulatorHandle)

@@ -3,7 +3,7 @@
   import type { ClassValue } from 'svelte/elements';
 
   import { getInstrumentSelection } from '$lib/context.svelte';
-  import { DiscreteAxis, LinearAxis } from '$lib/core/device.svelte';
+  import { AreaCamera, DiscreteAxis, LinearAxis } from '$lib/core/device.svelte';
   import type { OperationParam, PropValue, StageFollowRule } from '$lib/core/types';
   import StageNumericField, { SPATIAL_UNITS } from '$lib/features/run/StageNumericField.svelte';
   import { Prefs } from '$lib/ui/prefs';
@@ -42,6 +42,7 @@
   );
   const axis = $derived(sheet.device instanceof LinearAxis ? sheet.device : undefined);
   const slots = $derived(sheet.device instanceof DiscreteAxis ? sheet.device : undefined);
+  const camera = $derived(sheet.device instanceof AreaCamera ? sheet.device : undefined);
   const followRule = $derived.by(() => {
     const rule = sheet.session?.instrument.state.value.positions?.[id];
     return typeof rule === 'object' ? rule : undefined;
@@ -300,6 +301,29 @@
               {@render axisPosition(axis)}
             {:else if slots}
               {@render slotsPosition(slots)}
+            {:else if camera && (camera.outputFrameSizePx || camera.acquisitionRateLimitHz !== undefined)}
+              {@const sensorPx = camera.value<{ x: number; y: number }>('frame_size_px')}
+              {@const outPx = camera.outputFrameSizePx}
+              <Section heading="Output">
+                <div class={[GRID, 'grid-cols-[minmax(0,1fr)_auto] gap-x-3']}>
+                  {#if sensorPx || outPx}
+                    <span class="truncate text-fg-muted">Frame size</span>
+                    <span class="font-mono tabular-nums">
+                      {#if sensorPx && outPx && (outPx.x !== sensorPx.x || outPx.y !== sensorPx.y)}
+                        {sensorPx.x} × {sensorPx.y} → {outPx.x} × {outPx.y} px
+                      {:else if outPx ?? sensorPx}
+                        {(outPx ?? sensorPx)!.x} × {(outPx ?? sensorPx)!.y} px
+                      {/if}
+                    </span>
+                  {/if}
+                  {#if camera.acquisitionRateLimitHz !== undefined}
+                    <span class="truncate text-fg-muted">Acquisition rate limit</span>
+                    <span class="font-mono tabular-nums">
+                      {camera.acquisitionRateLimitHz.toFixed(1)} <span class="text-fg-muted">Hz</span>
+                    </span>
+                  {/if}
+                </div>
+              </Section>
             {/if}
 
             {#if sheet.settings.length > 0}

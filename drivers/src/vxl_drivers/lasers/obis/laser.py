@@ -185,7 +185,7 @@ class ObisLaser(Laser):
         if not isfinite(value):
             raise ValueError("power must be finite")
         with self._link.transaction():
-            self._link.command(self._sour(f"POW:LEV:IMM:AMPL {value / 1000:.5f}"))
+            self._link.command(self._sour(f"POW:LEV:IMM:AMPL {value / 1000:.6f}"))
             readback = self._link.number(self._sour("POW:LEV:IMM:AMPL?")) * 1000
             if abs(readback - value) > self._setpoint_tolerance_mw:
                 raise ObisError(f"OBIS power setpoint reads {readback} mW after setting {value} mW")
@@ -219,7 +219,7 @@ class ObisLaser(Laser):
     @stream("slow", label="Base Plate Temperature", units="°C")
     def temperature_c(self) -> float:
         self._ensure_open()
-        return self._link.number(self._sour("TEMP:BAS?"), suffix="C")
+        return self._link.number(self._sour("TEMP:BAS?"), suffix="Cc")
 
     @property
     @fact(label="Model")
@@ -254,11 +254,15 @@ class ObisLaser(Laser):
 
     @property
     @stream(label="Interlock")
-    def interlock(self) -> str:
-        """Reply to SYST:LOCK?, unparsed until its meaning is confirmed."""
-        # TODO: verify on real hardware what SYST:LOCK? replies with the interlock open and closed.
+    def interlock(self) -> str | None:
+        """Reply to SYST:LOCK?, or None on standalone laser heads that return ERR-100."""
         self._ensure_open()
-        return self._link.query(self._syst("LOCK?"))
+        try:
+            return self._link.query(self._syst("LOCK?"))
+        except ObisError as error:
+            if error.code == "ERR-100":
+                return None
+            raise
 
     @property
     @stream("slow", label="Status Code")

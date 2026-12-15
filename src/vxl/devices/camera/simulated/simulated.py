@@ -186,6 +186,10 @@ class SimulatedCamera(AreaCamera):
     def frame_rate_hz(self, value: float) -> None:
         self._frame_rate_hz = value
 
+    @property
+    def acquisition_rate_limit_hz(self) -> float | None:
+        return round(1000.0 / (self._exposure_time_ms + self.readout_time_ms), 2)
+
     def _get_roi(self) -> AreaROI:
         return AreaROI(
             x=self._roi_width_offset_px,

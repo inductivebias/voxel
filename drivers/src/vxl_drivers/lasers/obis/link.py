@@ -83,7 +83,7 @@ class ObisLink:
     def number(self, message: str, *, suffix: str = "") -> float:
         reply = self.query(message)
         try:
-            value = float(reply.removesuffix(suffix))
+            value = float(reply.rstrip(suffix) if suffix else reply)
         except ValueError as error:
             raise ObisError(f"Expected a number for {message!r}, got {reply!r}") from error
         if not isfinite(value):

@@ -40,11 +40,17 @@ _EXAMPLES: dict[str, Mapping[str, Any] | Callable[[Microscope], Mapping[str, Any
     "rename_task": {"task_id": "a", "new_id": "c"},
     "update_profile": {"profile_id": "gfp", "spacing": 2.5, "label": "GFP"},
     "update_writer_settings": {"shard_frame_chunks": 4},
+    "update_darkfield": {"darkfield_frames": 4},
     "set_preview_channels": {"channels": ["camera"]},
     "set_camera_region": {"camera": "camera", "region": None},
     "start_preview": {},
     "stop_preview": {},
+    "snapshot": {"save_tiff": False},
+    "run_snr_diagnostics": {"num_frames": 2, "dark_frames": 0},
+    "set_continue_on_error_next": {"enabled": True},
     "start_acquisition": {"operator": {"id": "local:ana", "name": "ana"}, "name": "beads"},
+    "pause_acquisition": {},
+    "resume_acquisition": {},
     "stop_acquisition": {},
 }
 """1 valid call of each operation that the SPIM microscope declares itself, in the order they run; a function

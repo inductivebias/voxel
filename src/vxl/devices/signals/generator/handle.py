@@ -7,7 +7,7 @@ from vxlib.vector import Span
 
 from vxl.devices.base import Pin
 
-from .base import Cycle, Generator, GeneratorState
+from .base import Cycle, EdgeDivision, EdgePacing, GenerationCountDiscrepancy, Generator, GeneratorState
 
 _PINS = TypeAdapter(list[Pin])
 _STATE: TypeAdapter[GeneratorState] = TypeAdapter(GeneratorState)
@@ -29,12 +29,23 @@ class GeneratorHandle(DeviceHandle[Generator]):
         """Play the loaded cycle, as it says how it starts."""
         await self.call("start")
 
+    async def start_paced(self, division: EdgeDivision) -> dict[str, float | int | str]:
+        """Play a finite run of cycles paced by external edges."""
+        return await self.call("start_paced", division)
+
     async def stop(self) -> None:
         await self.call("stop")
 
-    async def wait_until_done(self, timeout_s: float) -> None:
+    async def wait_until_done(
+        self, timeout_s: float, *, reconcile_count: bool = False
+    ) -> GenerationCountDiscrepancy | None:
         """Wait until a counted run ends."""
-        await self.call("wait_until_done", timeout_s)
+        value = await self.call("wait_until_done", timeout_s, reconcile_count=reconcile_count)
+        return GenerationCountDiscrepancy.model_validate(value) if value is not None else None
+
+    async def get_edge_pacing(self) -> EdgePacing | None:
+        val = await self.props.get_value("edge_pacing")
+        return None if val is None else EdgePacing.model_validate(val)
 
     async def get_cycle(self) -> Cycle | None:
         """The whole cycle that the generator plays, every sample."""

@@ -3,6 +3,7 @@
 import json
 import logging
 import math
+import os
 import threading
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -11,35 +12,39 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Self, cast
+from typing import Any, Literal, Self, cast
 
 import numpy as np
 import psutil
 from cloudpathlib import S3Path
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from vxlib.dtype import Dtype as PixelType
 from vxlib.imaging.writer import FrameLease, FrameRange, ImageWriter, WhenFull, WriterProgress, WriterSizing
 from vxlib.vector import IVec2D, Transform, UIVec3D
 
 from ome_zarr_writer.array import ArrayWriter
 from ome_zarr_writer.dataset import (
+    BinningMode,
     Compression,
     DownscaleType,
     Dtype,
     OmeZarrDataset,
+    PreFilterType,
     ScaleLevel,
     SpaceUnit,
     Zarr3ArrayMeta,
     Zarr3GroupMeta,
 )
+from ome_zarr_writer.preprocess import PreprocessConfig
 from ome_zarr_writer.sizing import (
     MIN_SLOTS,
     RingBudgetExceededError,
     RingSizingError,
+    gpu_workspace_bytes,
     per_slot_bytes,
     slots_for_budget,
 )
-from ome_zarr_writer.slot import BatchResult, BatchSlot, OutputSetup, SlotStage
+from ome_zarr_writer.slot import _GPU_CONCURRENT_WORKERS, BatchResult, BatchSlot, OutputSetup, SlotStage
 from ome_zarr_writer.storage import DirectS3, Local, S3Store, StagedS3, StagingConfig, Storage
 from ome_zarr_writer.transfer import TransferJob, run_s5cmd
 
@@ -74,11 +79,25 @@ class WriterSettings(BaseModel):
         description="Frames in 1 batch, rounded up to whole shards: a step scan pauses after each, and a slot holds 1",
     )
     compression: Compression = Field(default=Compression.BLOSC_LZ4, description="Compression codec for zarr chunks")
+    compression_level: int | None = Field(
+        default=None, ge=0, le=9, description="Codec compression level (defaults to 3)"
+    )
+    compression_shuffle: Literal["noshuffle", "shuffle", "bitshuffle"] | None = Field(
+        default=None, description="Blosc shuffle mode (defaults to 'shuffle' for GPU writer, 'bitshuffle' for CPU)"
+    )
+    skip_empty_chunks: bool = Field(
+        default=False, description="Omit all-fill_value chunks from Zarr v3 shard index and skip empty shards"
+    )
     downscale_type: DownscaleType = Field(
         default=DownscaleType.GAUSSIAN,
         description="Pyramid downsample method. Gaussian (anti-aliased) is the default for display-quality",
     )
     target_shard_gb: float = 1.0
+    io_timeout_s: float = Field(default=300.0, gt=0, allow_inf_nan=False)
+    use_gpu: bool = Field(
+        default_factory=lambda: os.environ.get("VOXEL_WRITER_GPU", "0").lower() in ("1", "true", "yes"),
+        description="Use GPU-accelerated pyramid generation and shard compression when available",
+    )
 
     @property
     def chunk_shape(self) -> UIVec3D:
@@ -105,6 +124,46 @@ class WriterConfig(WriterSettings):
     transform: Transform
     voxel_unit: SpaceUnit = SpaceUnit.MICROMETER
     dtype: Dtype = Dtype.UINT16
+    bin_y: int = Field(default=1, ge=1, le=16)
+    bin_x: int = Field(default=1, ge=1, le=16)
+    bin_mode: BinningMode = BinningMode.MEAN
+    pre_filter: PreFilterType = PreFilterType.NONE
+    filter_size: int = Field(default=3, ge=3, le=5)
+    highpass_add: float = 100.0
+    raw_frame_y: int | None = Field(default=None, ge=1)
+    raw_frame_x: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _check_raw_frame_matches_volume(self) -> Self:
+        for axis, raw, bin_, out in (
+            ("y", self.raw_frame_y, self.bin_y, self.volume_shape.y),
+            ("x", self.raw_frame_x, self.bin_x, self.volume_shape.x),
+        ):
+            if raw is not None and raw // bin_ != out:
+                raise ValueError(
+                    f"raw_frame_{axis}={raw} binned by bin_{axis}={bin_} gives {raw // bin_}, "
+                    f"but volume_shape.{axis}={out}; the camera frame and output volume must agree"
+                )
+        return self
+
+    @cached_property
+    def preprocess_config(self) -> PreprocessConfig:
+        return PreprocessConfig(
+            bin_y=self.bin_y,
+            bin_x=self.bin_x,
+            pre_filter=self.pre_filter,
+            filter_size=self.filter_size,
+            bin_mode=self.bin_mode,
+            highpass_add=self.highpass_add,
+        )
+
+    @cached_property
+    def raw_batch_shape(self) -> UIVec3D:
+        if self.bin_y == 1 and self.bin_x == 1 and self.raw_frame_y is None and self.raw_frame_x is None:
+            return self.batch_shape
+        ry = self.raw_frame_y if self.raw_frame_y is not None else self.volume_shape.y * self.bin_y
+        rx = self.raw_frame_x if self.raw_frame_x is not None else self.volume_shape.x * self.bin_x
+        return UIVec3D(z=self.rounded_batch_frames, y=ry, x=rx)
 
     @property
     def volume_shape(self) -> UIVec3D:
@@ -174,6 +233,8 @@ class WriterConfig(WriterSettings):
                 chunk_shape=[sc.z, sc.y, sc.x],
                 dtype=self.dtype,
                 compression=self.compression,
+                compression_level=self.compression_level,
+                compression_shuffle=self.compression_shuffle,
                 dimension_names=["z", "y", "x"],
             )
 
@@ -184,7 +245,10 @@ class WriterConfig(WriterSettings):
             downscale_type=self.downscale_type,
         )
 
-        return OmeZarrDataset(group=group, arrays=arrays)
+        ds = OmeZarrDataset(group=group, arrays=arrays)
+        if (pp_meta := self.preprocess_config.to_metadata()) is not None:
+            ds = ds.with_attributes({"preprocessing": pp_meta})
+        return ds
 
 
 class Timing(BaseModel):
@@ -240,6 +304,7 @@ class BatchMetrics(BaseModel):
     collected_frames: int = 0
     dropped: bool = False
     flushed_bytes: int = 0
+    written_bytes: int | None = None
     transfered_bytes: int = 0
     collecting: Timing = Field(default_factory=Timing)
     processing: Timing = Field(default_factory=Timing)
@@ -270,22 +335,51 @@ class Ring:
     batch_shape: UIVec3D
     max_level: ScaleLevel
     dtype: Dtype
+    raw_batch_shape: UIVec3D | None = None
 
     @classmethod
-    def allocate(cls, *, slots: int, prefix: str, batch_shape: UIVec3D, max_level: ScaleLevel, dtype: Dtype) -> "Ring":
+    def allocate(
+        cls,
+        *,
+        slots: int,
+        prefix: str,
+        batch_shape: UIVec3D,
+        max_level: ScaleLevel,
+        dtype: Dtype,
+        raw_batch_shape: UIVec3D | None = None,
+    ) -> "Ring":
         """Allocate `slots` BatchSlots for one batch geometry, built concurrently (each spawns a worker
         and prefaults its shared memory)."""
+        raw_shape = raw_batch_shape if (raw_batch_shape is not None and raw_batch_shape != batch_shape) else None
 
         def _build(i: int) -> BatchSlot:
-            return BatchSlot(name=f"{prefix}_{i}", shape_l0=batch_shape, max_level=max_level, dtype=dtype)
+            return BatchSlot(
+                name=f"{prefix}_{i}",
+                shape_l0=batch_shape,
+                max_level=max_level,
+                dtype=dtype,
+                raw_shape_l0=raw_shape,
+            )
 
         with ThreadPoolExecutor(max_workers=min(slots, 8)) as pool:
             built = tuple(pool.map(_build, range(slots)))
-        return cls(slots=built, batch_shape=batch_shape, max_level=max_level, dtype=dtype)
+        return cls(slots=built, batch_shape=batch_shape, max_level=max_level, dtype=dtype, raw_batch_shape=raw_shape)
 
-    def matches(self, batch_shape: UIVec3D, max_level: ScaleLevel, dtype: Dtype) -> bool:
+    def matches(
+        self,
+        batch_shape: UIVec3D,
+        max_level: ScaleLevel,
+        dtype: Dtype,
+        raw_batch_shape: UIVec3D | None = None,
+    ) -> bool:
         """Whether this ring's slots have the given batch shape, pyramid depth, and dtype."""
-        return self.batch_shape == batch_shape and self.max_level == max_level and self.dtype == dtype
+        raw_shape = raw_batch_shape if (raw_batch_shape is not None and raw_batch_shape != batch_shape) else None
+        return (
+            self.batch_shape == batch_shape
+            and self.max_level == max_level
+            and self.dtype == dtype
+            and self.raw_batch_shape == raw_shape
+        )
 
     def bind_output(self, setup: OutputSetup) -> None:
         """Point every slot's worker at the dataset described by `setup` (open its per-level writers)."""
@@ -325,14 +419,24 @@ class DatasetWriter:
         backend: ArrayWriter.Backend,
         when_full: WhenFull = "wait",
         attributes: Mapping[str, Any] | None = None,
+        use_gpu: bool = False,
     ) -> None:
-        if not ring.matches(config.batch_shape, config.max_level, config.dtype):
+        if not ring.matches(config.batch_shape, config.max_level, config.dtype, config.raw_batch_shape):
             raise ValueError(
                 f"ring geometry {ring.batch_shape}/{ring.max_level}/{ring.dtype} does not match writer "
                 f"config {config.batch_shape}/{config.max_level}/{config.dtype}"
             )
         if len(ring) < 2:
             raise ValueError(f"ring needs at least 2 slots, got {len(ring)}")
+
+        if (
+            backend == ArrayWriter.Backend.GPU
+            and config.compression_shuffle is None
+            and config.compression in (Compression.LZ4, Compression.BLOSC_LZ4, Compression.BLOSC_ZSTD)
+        ):
+            config = config.model_copy(update={"compression_shuffle": "shuffle"})
+            if "dataset" in config.__dict__:
+                object.__delattr__(config, "dataset")
 
         self._config = config
         self._when_full: WhenFull = when_full
@@ -368,6 +472,9 @@ class DatasetWriter:
                 batch_frames=self._batch_frames,
                 frame_count=self._frame_count,
                 reduction=config.downscale_type,
+                use_gpu=use_gpu,
+                skip_empty_chunks=config.skip_empty_chunks,
+                preprocess=config.preprocess_config,
             )
         )
 
@@ -474,7 +581,7 @@ class DatasetWriter:
     def _dropped_frame(self) -> Generator[np.ndarray]:
         """Lend scratch memory for 1 frame of the batch being dropped, and count the frame once the block ends."""
         if self._scratch is None:
-            shape = self._config.batch_shape
+            shape = self._config.raw_batch_shape
             self._scratch = np.empty((shape.y, shape.x), dtype=self._config.dtype.dtype)
         self._frame_open = True
         try:
@@ -663,6 +770,7 @@ class DatasetWriter:
         batch.processing.started, batch.processing.ended = result.process_started, result.process_ended
         batch.flushing.started, batch.flushing.ended = result.flush_started, result.flush_ended
         batch.flushed_bytes = result.flushed_bytes
+        batch.written_bytes = result.written_bytes
 
     def _queue_upload(self, batch_idx: int) -> None:
         """Queue the s5cmd upload of a written batch's shards (staged only). Blocks if max_pending uploads
@@ -775,12 +883,13 @@ class OMEZarrWriter(ImageWriter[WriterSettings, Storage]):
     """Write one dataset per image. Retain the ring across images with matching batch shape, pyramid depth,
     and dtype. A failed image close forces a fresh ring on the next open."""
 
-    def __init__(self, *, backend: ArrayWriter.Backend = ArrayWriter.Backend.TS, slots: int | None = None) -> None:
+    def __init__(self, *, backend: ArrayWriter.Backend | None = None, slots: int | None = None) -> None:
         """``slots`` fixes the ring depth, as a benchmark does; when it is ``None`` each ring is sized from the memory
         that :meth:`open_image` or :meth:`open_dataset` allows."""
         self._backend = backend
         self._slots = slots
         self._ring: Ring | None = None
+        self._ring_use_gpu: bool | None = None
         self._active: DatasetWriter | None = None
         self._ring_failed = False
 
@@ -863,7 +972,17 @@ class OMEZarrWriter(ImageWriter[WriterSettings, Storage]):
         if not images:
             raise ValueError("no images to size")
         configs = [self._config(dtype, transform, settings) for transform, dtype in images]
-        slot = max(per_slot_bytes(c.batch_shape, c.max_level, c.dtype) for c in configs)
+        slot = max(
+            per_slot_bytes(
+                c.batch_shape,
+                c.max_level,
+                c.dtype,
+                use_gpu=self._effective_use_gpu(c),
+                shard_shape=c.shard_shape,
+                raw_batch_shape=c.raw_batch_shape,
+            )
+            for c in configs
+        )
         budget = self._slots * slot if self._slots is not None else ram_bytes
         raw = sum(config.raw_bytes for config in configs)
         match target:
@@ -878,13 +997,48 @@ class OMEZarrWriter(ImageWriter[WriterSettings, Storage]):
             raw_bytes=raw, needed_bytes=needed, buffer_bytes=slot, min_buffers=MIN_SLOTS, ram_budget_bytes=budget
         )
 
+    def _effective_use_gpu(self, config: WriterConfig) -> bool:
+        wants_gpu = config.use_gpu or self._backend == ArrayWriter.Backend.GPU
+        if not wants_gpu:
+            return False
+        from ome_zarr_writer.pyramid_gpu import get_free_gpu_bytes, is_gpu_available  # noqa: PLC0415
+
+        if not is_gpu_available():
+            return False
+        free_vram = get_free_gpu_bytes()
+        shard = config.shard_shape if self._backend in (None, ArrayWriter.Backend.GPU) else None
+        needed = _GPU_CONCURRENT_WORKERS * gpu_workspace_bytes(
+            config.batch_shape,
+            config.max_level,
+            config.dtype,
+            raw_batch_shape=config.raw_batch_shape,
+            shard_shape=shard,
+        )
+        if free_vram > 0 and needed > int(free_vram * 0.85):
+            log.warning(
+                "GPU batch workspaces (%d MiB) exceed 85%% of free VRAM (%d MiB); falling back to CPU writer",
+                needed // (1024 * 1024),
+                free_vram // (1024 * 1024),
+            )
+            return False
+        return True
+
     def _depth(self, config: WriterConfig, ram_bytes: int) -> int:
         """The ring depth that an image of ``config`` gets: the fixed ``slots``, else as many as fit in ``ram_bytes``.
         Too little RAM gives MIN_SLOTS here, as the memory check reports that case."""
         if self._slots is not None:
             return self._slots
+        use_gpu = self._effective_use_gpu(config)
         try:
-            return slots_for_budget(config.batch_shape, config.max_level, config.dtype, budget_bytes=ram_bytes)
+            return slots_for_budget(
+                config.batch_shape,
+                config.max_level,
+                config.dtype,
+                budget_bytes=ram_bytes,
+                use_gpu=use_gpu,
+                shard_shape=config.shard_shape,
+                raw_batch_shape=config.raw_batch_shape,
+            )
         except RingBudgetExceededError:
             return MIN_SLOTS
 
@@ -912,10 +1066,20 @@ class OMEZarrWriter(ImageWriter[WriterSettings, Storage]):
         when the writer has them, else within ``ram_bytes`` and the memory free now."""
         if self._active is not None:
             raise RuntimeError("an image is already open; call close_image() first")
-        geometry = (config.batch_shape, config.max_level, config.dtype)
-        if self._ring is None or self._ring_failed or not self._ring.matches(*geometry):
+        effective_use_gpu = self._effective_use_gpu(config)
+        geometry = (config.batch_shape, config.max_level, config.dtype, config.raw_batch_shape)
+        if (
+            self._ring is None
+            or self._ring_failed
+            or self._ring_use_gpu != effective_use_gpu
+            or not self._ring.matches(*geometry)
+        ):
             self._drop_ring()  # first, so the free memory read below is not depressed by the ring being given back
-            slots = self._slots if self._slots is not None else self._slots_within(config, ram_bytes)
+            slots = (
+                self._slots
+                if self._slots is not None
+                else self._slots_within(config, ram_bytes, use_gpu=effective_use_gpu)
+            )
             if slots < MIN_SLOTS:  # a ring this shallow cannot overlap collect with flush
                 raise RingSizingError(f"ring depth must be at least {MIN_SLOTS}, got {slots}")
             self._ring = Ring.allocate(
@@ -924,14 +1088,32 @@ class OMEZarrWriter(ImageWriter[WriterSettings, Storage]):
                 batch_shape=config.batch_shape,
                 max_level=config.max_level,
                 dtype=config.dtype,
+                raw_batch_shape=config.raw_batch_shape,
             )
+            self._ring_use_gpu = effective_use_gpu
+
+        effective_backend = (
+            ArrayWriter.Backend.TS
+            if (self._backend == ArrayWriter.Backend.GPU and not effective_use_gpu)
+            else (
+                self._backend
+                if self._backend is not None
+                else (ArrayWriter.Backend.GPU if effective_use_gpu else ArrayWriter.Backend.TS)
+            )
+        )
         self._active = DatasetWriter(
-            config, storage, self._ring, backend=self._backend, when_full=when_full, attributes=attributes
+            config,
+            storage,
+            self._ring,
+            backend=effective_backend,
+            when_full=when_full,
+            attributes=attributes,
+            use_gpu=effective_use_gpu,
         )
         return self._active
 
     @staticmethod
-    def _slots_within(config: WriterConfig, ram_bytes: int | None) -> int:
+    def _slots_within(config: WriterConfig, ram_bytes: int | None, *, use_gpu: bool = False) -> int:
         if ram_bytes is None:
             raise RingSizingError("a ring needs either fixed slots or a memory budget")
         slots = slots_for_budget(
@@ -940,8 +1122,21 @@ class OMEZarrWriter(ImageWriter[WriterSettings, Storage]):
             config.dtype,
             budget_bytes=ram_bytes,
             available_bytes=psutil.virtual_memory().available,
+            use_gpu=use_gpu,
+            shard_shape=config.shard_shape,
+            raw_batch_shape=config.raw_batch_shape,
         )
-        slot_gb = per_slot_bytes(config.batch_shape, config.max_level, config.dtype) / 1e9
+        slot_gb = (
+            per_slot_bytes(
+                config.batch_shape,
+                config.max_level,
+                config.dtype,
+                use_gpu=use_gpu,
+                shard_shape=config.shard_shape,
+                raw_batch_shape=config.raw_batch_shape,
+            )
+            / 1e9
+        )
         log.info("Ring of %d slots (%.2f GB each) within %.2f GB", slots, slot_gb, ram_bytes / 1e9)
         return slots
 
@@ -996,6 +1191,7 @@ class OMEZarrWriter(ImageWriter[WriterSettings, Storage]):
     def _drop_ring(self) -> None:
         """Release the retained ring, if any."""
         ring, self._ring = self._ring, None
+        self._ring_use_gpu = None
         self._ring_failed = False
         if ring is not None:
             ring.close()

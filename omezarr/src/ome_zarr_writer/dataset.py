@@ -12,6 +12,7 @@ Contains:
   and a single iterator for shard enumeration.
 """
 
+import json
 import math
 from collections.abc import Iterator, Mapping
 from enum import IntEnum, StrEnum
@@ -186,7 +187,10 @@ class Zarr3ArrayMeta(SparseModel):
         chunk_shape: list[int],
         dtype: Dtype,
         compression: Compression,
+        compression_level: int | None = None,
+        compression_shuffle: Literal["noshuffle", "shuffle", "bitshuffle"] | None = None,
         dimension_names: list[str | None] | None = None,
+        attributes: dict[str, Any] | None = None,
     ) -> "Zarr3ArrayMeta":
         """A sharded array meta — outer (shard) chunk grid wrapping an inner
         chunk shape inside a `sharding_indexed` codec.
@@ -202,31 +206,44 @@ class Zarr3ArrayMeta(SparseModel):
                 ShardingIndexedCodec(
                     configuration=_ShardingConfig(
                         chunk_shape=chunk_shape,
-                        codecs=inner_codecs_for(compression, dtype.itemsize),
+                        codecs=inner_codecs_for(
+                            compression, dtype.itemsize, level=compression_level, shuffle=compression_shuffle
+                        ),
                     )
                 )
             ],
             dimension_names=dimension_names,
+            attributes=attributes or {},
         )
 
 
-def inner_codecs_for(compression: Compression, typesize: int) -> list[InnerCodec]:
+def inner_codecs_for(
+    compression: Compression,
+    typesize: int,
+    *,
+    level: int | None = None,
+    shuffle: Literal["noshuffle", "shuffle", "bitshuffle"] | None = None,
+) -> list[InnerCodec]:
     """Inner codec chain (applied to each inner chunk inside a shard) for one of
     our supported `Compression` presets. Encodes our level/shuffle policy."""
+    clevel = 3 if level is None else level
+    blosc_shuffle: Literal["noshuffle", "shuffle", "bitshuffle"] = "bitshuffle" if shuffle is None else shuffle
     codecs: list[InnerCodec] = [BytesCodec()]
     if compression == Compression.NONE:
         return codecs
     if compression == Compression.GZIP:
-        codecs.append(GzipCodec(configuration=_GzipConfig(level=3)))
+        codecs.append(GzipCodec(configuration=_GzipConfig(level=clevel)))
     elif compression == Compression.ZSTD:
-        codecs.append(ZstdCodec(configuration=_ZstdConfig(level=3)))
+        codecs.append(ZstdCodec(configuration=_ZstdConfig(level=clevel)))
     elif compression in (Compression.LZ4, Compression.BLOSC_LZ4):
         codecs.append(
-            BloscCodec(configuration=_BloscConfig(cname="lz4", clevel=3, shuffle="bitshuffle", typesize=typesize))
+            BloscCodec(configuration=_BloscConfig(cname="lz4", clevel=clevel, shuffle=blosc_shuffle, typesize=typesize))
         )
     elif compression == Compression.BLOSC_ZSTD:
         codecs.append(
-            BloscCodec(configuration=_BloscConfig(cname="zstd", clevel=3, shuffle="bitshuffle", typesize=typesize))
+            BloscCodec(
+                configuration=_BloscConfig(cname="zstd", clevel=clevel, shuffle=blosc_shuffle, typesize=typesize)
+            )
         )
     else:
         raise ValueError(f"Unsupported compression: {compression}")
@@ -271,6 +288,22 @@ class DownscaleType(StrEnum):
     MEAN = "mean"
     MIN = "min"
     MAX = "max"
+
+
+class PreFilterType(StrEnum):
+    NONE = "none"
+    MEAN = "mean"
+    GAUSSIAN = "gaussian"
+    MEDIAN = "median"
+    HIGHPASS = "highpass"
+
+
+class BinningMode(StrEnum):
+    MEAN = "mean"
+    MEDIAN = "median"
+    SUM = "sum"
+    MAX = "max"
+    NEAREST = "nearest"
 
 
 IMAGE = "image"
@@ -560,3 +593,18 @@ class OmeZarrDataset(SparseModel):
             dest = target / relpath
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(meta.model_dump_json(), encoding="utf-8")
+
+    @classmethod
+    def read_metadata(cls, target: Path | S3Path) -> "OmeZarrDataset":
+        """Read an OME-Zarr 0.6 / Zarr v3 dataset from `target` without modifying it."""
+        raw = json.loads((target / "zarr.json").read_text(encoding="utf-8"))
+        group = Zarr3GroupMeta.model_validate(raw)
+        multiscales = group.attributes.ome.multiscales or []
+        arrays: dict[ScaleLevel, Zarr3ArrayMeta] = {}
+        for ms in multiscales:
+            for ds in ms.datasets:
+                level = ScaleLevel(int(ds.path))
+                if level not in arrays:
+                    array_raw = (target / ds.path / "zarr.json").read_text(encoding="utf-8")
+                    arrays[level] = Zarr3ArrayMeta.model_validate_json(array_raw)
+        return cls(group=group, arrays=arrays)

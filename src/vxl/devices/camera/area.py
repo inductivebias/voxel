@@ -1,17 +1,30 @@
 """An area camera: the device that reads out a rectangle of its sensor, and the controller that runs it."""
 
 import asyncio
+import base64
 import logging
 import shutil
 import time
 from abc import abstractmethod
 from collections.abc import Mapping
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import PurePosixPath
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import numpy as np
-from ome_zarr_writer import Local, OMEZarrWriter, StagedS3, Storage, WriterSettings
+from ome_zarr_writer import (
+    BinningMode,
+    Local,
+    OMEZarrWriter,
+    PreFilterType,
+    StagedS3,
+    Storage,
+    WriterConfig,
+    WriterSettings,
+    filter_and_bin_2d,
+    filter_and_bin_volume,
+)
 from pydantic import BaseModel, Field, JsonValue
 from rigup.interface import StreamTier, action, choice, fact, failsafe, integer, number, query, stream
 from vxlib.dtype import Dtype
@@ -19,6 +32,7 @@ from vxlib.imaging.writer import FrameLease, FrameRange, ImageWriter, WhenFull, 
 from vxlib.schema import FrozenModel
 from vxlib.vector import IVec2D, Transform, Vec2D
 
+from vxl._utils.tiff import write_tiff_2d
 from vxl.devices.base import DeviceType
 from vxl.devices.camera.base import (
     BINNING_OPTIONS,
@@ -43,6 +57,30 @@ from vxl.storage import ImageLocation, StorageSpec
 from vxl.system import System
 
 log = logging.getLogger(__name__)
+
+GPU_BINNING_OPTIONS = [1, 2, 3, 4, 6, 8]
+GPU_BIN_MODE_OPTIONS = [m.value for m in BinningMode if m is not BinningMode.SUM]
+GPU_FILTER_OPTIONS = [f.value for f in PreFilterType]
+GPU_FILTER_SIZE_OPTIONS = [3, 5]
+
+
+class SnapshotFrameInfo(FrozenModel):
+    """Metadata returned by a camera controller after capturing a single-frame snapshot."""
+
+    camera_id: str
+    width: int
+    height: int
+    dtype: str
+    min_adu: float
+    max_adu: float
+    mean_adu: float
+    std_adu: float
+    hardware_binning: int = 1
+    gpu_bin_y: int = 1
+    gpu_bin_x: int = 1
+    gpu_pre_filter: str = "none"
+    gpu_filter_size: int = 3
+    saved_path: str | None = None
 
 
 class ROIGrid(BaseModel):
@@ -107,6 +145,7 @@ class AreaCameraController(CameraController["AreaCamera"], streaming={"fast": 0.
         self._task_kind: Literal["batch", "close"] | None = None
         self._batch = 0
         self._publish_tasks: dict[LiveLayer, asyncio.Task[None]] = {}
+        self._diag_buffers: dict[str, np.ndarray] = {}
         self._ram = self._system.ram
         self._ram.reserve(self.device.id, weight=1.0)
 
@@ -243,8 +282,14 @@ class AreaCameraController(CameraController["AreaCamera"], streaming={"fast": 0.
         """Grab frames for the live view while the mode is PREVIEW. On every way out, stop the camera, free its
         buffer and go back to IDLE."""
         try:
+            def _grab_for_preview() -> tuple[np.ndarray, ValidBits]:
+                frame = self.device.grab_frame_owned()
+                if self.device.has_gpu_binning:
+                    frame = self.device.apply_gpu_binning_2d(frame)
+                return frame, self._valid_bits()
+
             while self._mode == CameraMode.PREVIEW:
-                frame, valid_bits = await self._run(lambda: (self.device.grab_frame_owned(), self._valid_bits()))
+                frame, valid_bits = await self._run(_grab_for_preview)
                 if self._mode != CameraMode.PREVIEW:
                     break
                 self._live.submit_frame(frame, idx=self._frame_idx, valid_bits=valid_bits)
@@ -268,6 +313,140 @@ class AreaCameraController(CameraController["AreaCamera"], streaming={"fast": 0.
         await self._preview_task  # the loop stops the camera as it ends
         self._preview_task = None
         self._live.cancel_pending()
+
+    def _diag_meta(self) -> tuple[dict[str, Any], ValidBits]:
+        return (
+            {
+                "hardware_binning": int(self.device.binning),
+                "gpu_bin_y": int(self.device.gpu_bin_y),
+                "gpu_bin_x": int(self.device.gpu_bin_x),
+                "gpu_pre_filter": str(self.device.gpu_pre_filter),
+                "gpu_filter_size": int(self.device.gpu_filter_size),
+            },
+            self._valid_bits(),
+        )
+
+    @action()
+    async def arm_capture(
+        self,
+        num_frames: int = 1,
+        trigger_mode: TriggerMode = TriggerMode.ON,
+        trigger_polarity: TriggerPolarity = TriggerPolarity.RISING_EDGE,
+    ) -> None:
+        """Arm the camera for a stationary diagnostic capture (snapshot or SNR burst)."""
+        if self._mode != CameraMode.IDLE:
+            raise RuntimeError(f"Cannot arm capture: camera in {self._mode} mode")
+        await self._run(
+            lambda: self.device.start(
+                frame_count=num_frames, trigger_mode=trigger_mode, trigger_polarity=trigger_polarity
+            )
+        )
+
+    @action()
+    async def capture_frames_raw(self, num_frames: int = 1, *, slot_key: str = "snapshot") -> int:
+        """Grab ``num_frames`` raw frames into ``_diag_buffers[slot_key]``, then stop and free buffer."""
+
+        def _grab_all() -> np.ndarray:
+            first = self.device.grab_frame_owned()
+            if num_frames == 1:
+                return first[np.newaxis]
+            buf = np.empty((num_frames, *first.shape), dtype=first.dtype)
+            buf[0] = first
+            for i in range(1, num_frames):
+                self.device.grab_frame(out=buf[i])
+            return buf
+
+        try:
+            if num_frames <= 0:
+                self._diag_buffers.clear()
+                return 0
+            self._diag_buffers[slot_key] = await self._run(_grab_all)
+            return num_frames
+        finally:
+            with suppress(Exception):
+                await self._run(self.device.stop)
+            with suppress(Exception):
+                await self._run(self.device.free_buffer)
+
+    @action()
+    async def process_snapshot(
+        self,
+        *,
+        slot_key: str = "snapshot",
+        save_path: str | None = None,
+        pixel_size_um: tuple[float, float] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> SnapshotFrameInfo:
+        """Apply GPU binning, compute stats, publish to live, and optionally save a 2D TIFF."""
+        stack = self._diag_buffers.pop(slot_key, None)
+        if stack is None or stack.shape[0] < 1:
+            raise RuntimeError(f"No raw snapshot frame in slot {slot_key!r} on camera {self.device.id}")
+        raw = stack[-1]
+
+        def _bin_and_stats() -> tuple[np.ndarray, dict[str, float], dict[str, Any], ValidBits]:
+            f = self.device.apply_gpu_binning_2d(raw)
+            meta, valid_bits = self._diag_meta()
+            return (
+                f,
+                {
+                    "min_adu": float(np.min(f)),
+                    "max_adu": float(np.max(f)),
+                    "mean_adu": round(float(np.mean(f, dtype=np.float32)), 2),
+                    "std_adu": round(float(np.std(f, dtype=np.float32)), 2),
+                },
+                meta,
+                valid_bits,
+            )
+
+        frame, stats, gpu_meta, valid_bits = await self._run(_bin_and_stats)
+        eff_px = (
+            (float(pixel_size_um[0]) * gpu_meta["gpu_bin_y"], float(pixel_size_um[1]) * gpu_meta["gpu_bin_x"])
+            if pixel_size_um
+            else None
+        )
+        self._live.submit_frame(frame, idx=self._frame_idx, valid_bits=valid_bits)
+        self._frame_idx += 1
+        saved_str: str | None = None
+        if save_path is not None:
+            saved_path = await self._run(
+                lambda: write_tiff_2d(save_path, frame, pixel_size_um=eff_px, metadata=metadata)
+            )
+            saved_str = str(saved_path)
+
+        return SnapshotFrameInfo.model_validate(
+            {
+                "camera_id": self.device.id,
+                "width": int(frame.shape[1]),
+                "height": int(frame.shape[0]),
+                "dtype": str(frame.dtype),
+                "saved_path": saved_str,
+                **stats,
+                **gpu_meta,
+            }
+        )
+
+    @action()
+    async def pop_diag_buffer(self, slot_key: str = "signal") -> dict[str, Any] | None:
+        """Apply GPU 3D binning if enabled, emit the last frame to live, and return the base64-encoded stack."""
+        stack = self._diag_buffers.pop(slot_key, None)
+        if stack is None:
+            return None
+
+        def _prepare() -> tuple[np.ndarray, ValidBits, dict[str, Any]]:
+            arr = self.device.apply_gpu_binning_3d(stack) if self.device.has_gpu_binning else stack
+            gpu_meta, valid_bits = self._diag_meta()
+            return np.ascontiguousarray(arr), valid_bits, gpu_meta
+
+        arr, valid_bits, gpu_meta = await self._run(_prepare)
+        self._live.submit_frame(arr[-1], idx=self._frame_idx, valid_bits=valid_bits)
+        self._frame_idx += 1
+        return {
+            "shape": list(arr.shape),
+            "dtype": str(arr.dtype),
+            "data_b64": base64.b64encode(arr.tobytes()).decode("ascii"),
+            "valid_bits": int(valid_bits),
+            **gpu_meta,
+        }
 
     @action()
     async def open_image(
@@ -304,15 +483,53 @@ class AreaCameraController(CameraController["AreaCamera"], streaming={"fast": 0.
             log.info("allocate_buffer for %s took %.1fs", self.device.id, time.perf_counter() - started)
 
             target = self._system.resolve_storage(storage, subpath)
-            size, dtype = await self._run(lambda: (self.device.frame_size_px, self.device.pixel_type))
-            if self._writer is None:
-                self._writer = self.writer()
-            started = time.perf_counter()
-            written = await self._run(
-                lambda: self._writer_or_fail().open_image(
-                    target, size, dtype, transform, settings, self.ram_budget_bytes(), when_full, attributes
+            size, out_size, dtype, has_binning, bin_kwargs = await self._run(
+                lambda: (
+                    self.device.frame_size_px,
+                    self.device.output_frame_size_px,
+                    self.device.pixel_type,
+                    self.device.has_gpu_binning,
+                    self.device.gpu_binning_kwargs,
                 )
             )
+            if self._writer is None:
+                self._writer = self.writer()
+            writer = self._writer_or_fail()
+            started = time.perf_counter()
+            if has_binning and isinstance(writer, OMEZarrWriter):
+                from ome_zarr_writer.writer import _levels_that_fit  # noqa: PLC0415
+
+                bin_y, bin_x = int(bin_kwargs["bin_y"]), int(bin_kwargs["bin_x"])
+                if (bin_y > 1 or bin_x > 1) and transform.shape[1:] == (size.y, size.x):
+                    transform = replace(
+                        transform,
+                        shape=(transform.shape[0], out_size.y, out_size.x),
+                        steps=(transform.steps[0], transform.steps[1] * bin_y, transform.steps[2] * bin_x),
+                    )
+                _, height, width = transform.shape
+                levels = _levels_that_fit(min(height, width), settings.max_level)
+                if levels < settings.max_level:
+                    settings = settings.model_copy(update={"max_level": levels})
+                cfg = WriterConfig(
+                    **settings.model_dump(),
+                    transform=transform,
+                    dtype=dtype,
+                    **bin_kwargs,
+                    raw_frame_y=size.y,
+                    raw_frame_x=size.x,
+                )
+                dataset = await self._run(
+                    lambda: writer.open_dataset(
+                        cfg, target, ram_bytes=self.ram_budget_bytes(), when_full=when_full, attributes=attributes
+                    )
+                )
+                written = target.model_copy(update={"target": dataset.target})
+            else:
+                written = await self._run(
+                    lambda: writer.open_image(
+                        target, size, dtype, transform, settings, self.ram_budget_bytes(), when_full, attributes
+                    )
+                )
             log.info(
                 "Image opened for %s at %s in %.1fs", self.device.id, written.target, time.perf_counter() - started
             )
@@ -516,6 +733,88 @@ class AreaCamera(Camera, kind=DeviceType.AREA_CAMERA, controller=AreaCameraContr
     trigger_polarity: TriggerPolarity = TriggerPolarity.RISING_EDGE
 
     _buffer_allocated = False
+    _gpu_bin_y: int = 1
+    _gpu_bin_x: int = 1
+    _gpu_bin_mode: BinningMode = BinningMode.MEAN
+    _gpu_pre_filter: PreFilterType = PreFilterType.NONE
+    _gpu_filter_size: int = 3
+
+    @integer(options=GPU_BINNING_OPTIONS)
+    @stream(label="GPU Bin Y", desc="Software/GPU rectangular binning factor along Y (rows).")
+    def gpu_bin_y(self) -> int:
+        return self._gpu_bin_y
+
+    @gpu_bin_y.setter
+    def gpu_bin_y(self, value: int) -> None:
+        self._gpu_bin_y = int(value)
+
+    @integer(options=GPU_BINNING_OPTIONS)
+    @stream(label="GPU Bin X", desc="Software/GPU rectangular binning factor along X (columns).")
+    def gpu_bin_x(self) -> int:
+        return self._gpu_bin_x
+
+    @gpu_bin_x.setter
+    def gpu_bin_x(self, value: int) -> None:
+        self._gpu_bin_x = int(value)
+
+    @choice(options=GPU_BIN_MODE_OPTIONS)
+    @stream(label="GPU Bin Mode", desc="Reduction mode for GPU rectangular (Y x X) binning.")
+    def gpu_bin_mode(self) -> str:
+        return self._gpu_bin_mode.value
+
+    @gpu_bin_mode.setter
+    def gpu_bin_mode(self, value: str) -> None:
+        self._gpu_bin_mode = BinningMode(str(value).lower())
+
+    @choice(options=GPU_FILTER_OPTIONS)
+    @stream(label="GPU Pre-Filter", desc="2D spatial filter applied prior to GPU rectangular binning.")
+    def gpu_pre_filter(self) -> str:
+        return self._gpu_pre_filter.value
+
+    @gpu_pre_filter.setter
+    def gpu_pre_filter(self, value: str) -> None:
+        self._gpu_pre_filter = PreFilterType(str(value).lower())
+
+    @integer(options=GPU_FILTER_SIZE_OPTIONS)
+    @stream(label="GPU Filter Size", desc="Kernel size (3 or 5) for GPU pre-filter.")
+    def gpu_filter_size(self) -> int:
+        return self._gpu_filter_size
+
+    @gpu_filter_size.setter
+    def gpu_filter_size(self, value: int) -> None:
+        self._gpu_filter_size = int(value)
+
+    @property
+    @stream(label="Output Frame Size", units="px")
+    def output_frame_size_px(self) -> IVec2D:
+        raw = self.frame_size_px
+        return IVec2D(y=max(1, raw.y // self._gpu_bin_y), x=max(1, raw.x // self._gpu_bin_x))
+
+    @property
+    def has_gpu_binning(self) -> bool:
+        return self._gpu_bin_y > 1 or self._gpu_bin_x > 1 or self._gpu_pre_filter is not PreFilterType.NONE
+
+    @property
+    def gpu_binning_kwargs(self) -> dict[str, Any]:
+        return {
+            "bin_y": self._gpu_bin_y,
+            "bin_x": self._gpu_bin_x,
+            "bin_mode": self._gpu_bin_mode,
+            "pre_filter": self._gpu_pre_filter,
+            "filter_size": self._gpu_filter_size,
+        }
+
+    def apply_gpu_binning_2d(self, frame: np.ndarray) -> np.ndarray:
+        return filter_and_bin_2d(frame, **self.gpu_binning_kwargs) if self.has_gpu_binning else frame
+
+    def apply_gpu_binning_3d(self, stack: np.ndarray) -> np.ndarray:
+        return filter_and_bin_volume(stack, **self.gpu_binning_kwargs) if self.has_gpu_binning else stack
+
+    @property
+    @stream("fast", label="Acquisition Rate Limit", units="Hz")
+    def acquisition_rate_limit_hz(self) -> float | None:
+        """Maximum triggered acquisition rate in Hz when reported by the driver, else None."""
+        return None
 
     @property
     @fact()
@@ -719,4 +1018,4 @@ class AreaCamera(Camera, kind=DeviceType.AREA_CAMERA, controller=AreaCameraContr
         """Stop the camera."""
 
 
-__all__ = ["AreaCamera", "AreaCameraController", "AreaROI", "ROIGrid"]
+__all__ = ["AreaCamera", "AreaCameraController", "AreaROI", "ROIGrid", "SnapshotFrameInfo"]

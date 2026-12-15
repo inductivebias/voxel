@@ -32,7 +32,7 @@ from urllib.parse import unquote
 from fastapi import APIRouter, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ValidationError
 from pydantic_core import to_jsonable_python
 from rigup.activity import ActivityBusyError
@@ -139,6 +139,7 @@ class InstrumentRouter(APIRouter):
         self.add_api_route("/devices/{device_id:key}", self._device, methods=["GET"])
         self.add_api_route("/devices/{device_id:key}", self._set_device, methods=["PATCH"])
         self.add_api_route("/devices/{device_id:key}:{operation:key}", self._run_device, methods=["POST"])
+        self.add_api_route("/snr-reports/{report_id:key}", self._snr_report, methods=["GET"])
         self.add_api_route("/interface", self._described, methods=["GET"])
         self.add_api_route("/openapi.json", self._page, methods=["GET"], include_in_schema=False)
 
@@ -271,6 +272,17 @@ class InstrumentRouter(APIRouter):
 
     async def _described(self) -> JSONResponse:
         return JSONResponse(self._interface.model_dump(mode="json"))
+
+    async def _snr_report(self, report_id: str) -> HTMLResponse:
+        async with self._lease() as instrument:
+            getter = getattr(instrument, "get_snr_report_html", None)
+            if getter is None:
+                raise HTTPException(404, "SNR diagnostics reports are not supported on this instrument")
+            try:
+                html = getter(report_id)
+            except (FileNotFoundError, ValueError) as error:
+                raise HTTPException(404, str(error)) from error
+        return HTMLResponse(content=html)
 
     async def _page(self) -> JSONResponse:
         """The API page of these routes, with the models that the operations name."""

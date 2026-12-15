@@ -9,7 +9,7 @@ from contextlib import suppress
 from typing import Annotated, Literal, Self
 
 import numpy as np
-from pydantic import Field, PositiveInt, model_validator
+from pydantic import BaseModel, Field, PositiveInt, model_validator
 from rigup.device import Device, DeviceController
 from rigup.interface import StreamTier, action, fact, failsafe, query, stream
 from vxlib.schema import FrozenModel
@@ -20,6 +20,36 @@ from vxl.devices.base import DeviceType, Pin
 
 type GeneratorState = Literal["empty", "loaded", "running"]
 """``empty``: no cycle. ``loaded``: a cycle is armed and waits for a start. ``running``: it plays."""
+
+
+class GenerationCountDiscrepancy(BaseModel, frozen=True):
+    """Unconfirmed one-cycle shortfall; the caller must reconcile independent recordings."""
+
+    generated: int = Field(ge=0)
+    expected: int = Field(gt=0)
+    samples_per_cycle: int = Field(gt=0)
+
+    @property
+    def message(self) -> str:
+        return f"AO generated {self.generated} samples per channel, expected {self.expected}"
+
+
+class EdgeDivision(BaseModel, frozen=True):
+    """One edge-paced run: play ``cycles`` cycles, each after ``divider`` rising edges on the edge source,
+    the first after ``initial_delay`` edges."""
+
+    filter_s: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    cycles: int = Field(ge=1, le=2**32 - 1)
+    divider: int = Field(ge=4, le=2**32 - 1)
+    initial_delay: int = Field(ge=2, le=2**32 - 1)
+
+
+class EdgePacing(BaseModel, frozen=True):
+    """A generator's ability to pace cycles by external edges."""
+
+    window_source: str | None = None
+    source: str
+    filter_s: float
 
 
 class OwnClock(FrozenModel):
@@ -157,28 +187,60 @@ class GeneratorController(DeviceController["Generator"], streaming={"fast": 0.1}
             self._loaded, self._loaded_view, self._state = None, None, "empty"
             raise
 
+    async def _reset_after_error(self) -> None:
+        """Best-effort release so the next ``load()`` rebuilds from a known-clean slate."""
+        with suppress(Exception):
+            await self._run(self.device.release)
+        self._loaded, self._loaded_view, self._state = None, None, "empty"
+
     @action(desc="Play the loaded cycle, as it says how it starts")
     async def start(self) -> None:
         if self._state == "empty":
             raise RuntimeError(f"{self.device.id} has no cycle to start: load one first")
         if self._state == "running":
             return
-        await self._run(self.device.start)
+        try:
+            await self._run(self.device.start)
+        except Exception as error:
+            if not isinstance(error, (NotImplementedError, RuntimeError, ValueError)):
+                await self._reset_after_error()
+            raise
         self._state = "running"
+
+    @action(label="Start Edge-Paced Output", desc="Play a finite run of cycles paced by external edges")
+    async def start_paced(self, division: EdgeDivision) -> dict[str, float | int | str]:
+        if self._state != "loaded":
+            raise RuntimeError(f"{self.device.id} start_paced requires loaded state, got {self._state}")
+        try:
+            readback = await self._run(self.device.start_paced, division)
+        except Exception as error:
+            if not isinstance(error, (NotImplementedError, RuntimeError, ValueError)):
+                await self._reset_after_error()
+            raise
+        self._state = "running"
+        return readback
 
     @failsafe(desc="Stop playing; the cycle stays loaded")
     async def stop(self) -> None:
         if self._state != "running":
             return
-        await self._run(self.device.stop)
+        try:
+            await self._run(self.device.stop)
+        except Exception as error:
+            if not isinstance(error, (NotImplementedError, RuntimeError, ValueError)):
+                await self._reset_after_error()
+            raise
         self._state = "loaded"
 
     @action(label="Wait until done", desc="Wait until a counted run ends")
-    async def wait_until_done(self, timeout_s: float) -> None:
+    async def wait_until_done(
+        self, timeout_s: float, *, reconcile_count: bool = False
+    ) -> GenerationCountDiscrepancy | None:
         if self._state != "running":
             raise RuntimeError(f"{self.device.id} is not running")
-        await self._run(self.device.wait_until_done, timeout_s)
+        discrepancy = await self._run(lambda: self.device.wait_until_done(timeout_s, reconcile_count=reconcile_count))
         await self.stop()
+        return discrepancy
 
 
 class Generator(Device, kind=DeviceType.GENERATOR, controller=GeneratorController):
@@ -195,6 +257,11 @@ class Generator(Device, kind=DeviceType.GENERATOR, controller=GeneratorControlle
     @abstractmethod
     def voltage_range(self) -> Span: ...
 
+    @property
+    @fact(desc="External edge source that can pace cycles; None if unsupported")
+    def edge_pacing(self) -> EdgePacing | None:
+        return None
+
     @abstractmethod
     def arm(self, cycle: Cycle) -> None:
         """Reserve what ``cycle`` needs, and check that it can be played. Raise when it cannot."""
@@ -203,6 +270,11 @@ class Generator(Device, kind=DeviceType.GENERATOR, controller=GeneratorControlle
     def start(self) -> None:
         """Play the armed cycle as its start says: on the generator's own clock, its count of cycles or until
         :meth:`stop`; or once for each edge at its input pin, until :meth:`stop`."""
+
+    def start_paced(self, division: EdgeDivision) -> dict[str, float | int | str]:
+        """Play ``division.cycles`` cycles paced by dividing edges from :attr:`edge_pacing`."""
+        del division
+        raise NotImplementedError(f"{self.id} does not support edge-paced generation")
 
     @abstractmethod
     def stop(self) -> None:
@@ -213,8 +285,11 @@ class Generator(Device, kind=DeviceType.GENERATOR, controller=GeneratorControlle
         """Give back everything that :meth:`arm` reserved, stopping first. Safe when nothing is armed."""
 
     @abstractmethod
-    def wait_until_done(self, timeout_s: float) -> None:
-        """Wait until a run on the generator's own clock with a count ends. Raise when the run is not counted."""
+    def wait_until_done(
+        self, timeout_s: float, *, reconcile_count: bool = False
+    ) -> GenerationCountDiscrepancy | None:
+        """Wait until a run on the generator's own clock with a count (or edge-paced run) ends. Raise when the run
+        is not counted."""
 
     def dispose(self) -> None:
         self.release()
@@ -223,6 +298,9 @@ class Generator(Device, kind=DeviceType.GENERATOR, controller=GeneratorControlle
 __all__ = [
     "Cycle",
     "CycleView",
+    "EdgeDivision",
+    "EdgePacing",
+    "GenerationCountDiscrepancy",
     "Generator",
     "GeneratorController",
     "GeneratorState",

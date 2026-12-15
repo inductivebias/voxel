@@ -15,8 +15,9 @@ import pytest
 from ome_zarr_writer import ScaleLevel
 from rigup.device.handle import PropView
 from vxl_drivers.metadata import ExaspimMetadata
-from vxl_spim.instrument import AcquisitionInfo, Microscope
+from vxl_spim.instrument import AcquisitionInfo, Microscope, _complete_trigger_loopbacks
 from vxl_spim.plan import PlannedTask, Unplanned
+from vxl_spim.state import SPIMState
 from vxl_spim.task import SPIMTask
 from vxlib.issues import Level
 from vxlib.schema import new_id
@@ -25,11 +26,13 @@ from vxl.devices.camera import handle as camera_handle
 from vxl.devices.camera.area import AreaCameraController
 from vxl.devices.camera.simulated.simulated import SimulatedCamera
 from vxl.devices.signals.generator.base import OwnClock
+from vxl.devices.signals.recording import FramePosition, RecordedPass
 from vxl.errors import RejectedError, StaleError
 from vxl.instrument.folder import InstrumentFolder
 from vxl.records import Acquisition, Operator, Records
 from vxl.settings import MachineSettings
 from vxl.station.station import SessionInfo, SessionView, StationInfo, StationStatus, StationView
+from vxl.storage import StorageSpec
 from vxl.system import System
 from vxl.web.station.topics import StationTopics
 
@@ -321,6 +324,10 @@ async def test_during_a_run_its_progress_shows_edits_and_device_actions_are_refu
         "visit": 0,
         "visits": 1,
         "stopping": False,
+        "paused": False,
+        "pause_requested": False,
+        "paused_duration_s": 0.0,
+        "continue_on_error": False,
     }
 
     with pytest.raises(RejectedError, match="already running"):
@@ -495,7 +502,7 @@ async def test_an_alternating_scan_steps_every_2nd_stop_back_down(config_data: d
 async def test_a_writer_that_does_not_fit_in_memory_refuses_the_start_and_keeps_the_preview(
     stepping: Microscope,
 ) -> None:
-    await stepping.update_writer_settings(batch_frames=10_000_000)  # frames of 64 x 64 px: about 80 GB per batch
+    await stepping.update_writer_settings(batch_frames=1_000_000_000)  # frames of 64 x 64 px: about 8 TB per batch
     await stepping.start_preview()
 
     with pytest.raises(RejectedError, match="Lower Batch frames or Pyramid level") as caught:
@@ -555,3 +562,102 @@ async def test_the_folder_preview_names_the_run_and_each_task_with_a_placeholder
 
     assert folders.run == f"{stepping.name}_{{start time}}_beads"
     assert folders.tasks == {"brain": f"{folders.run}/brain"}
+
+
+def test_complete_trigger_loopbacks_requires_one_line_per_camera() -> None:
+    frames = {
+        cam: [
+            FramePosition(frame=0, sample=2, time_s=0.002, position=0.1),
+            FramePosition(frame=1, sample=6, time_s=0.006, position=0.2),
+        ]
+        for cam in ("cam1", "cam2")
+    }
+    pulses = [
+        {"sample": 0, "level": 0, "initial": True},
+        {"sample": 1, "level": 1},
+        {"sample": 3, "level": 0},
+        {"sample": 5, "level": 1},
+        {"sample": 7, "level": 0},
+    ]
+    base = RecordedPass(
+        frames=frames,
+        samples=10,
+        motion_sample=0,
+        tolerance=0.05,
+        readback={
+            "clock_lines": ["line0"],
+            "digital_events": {"line0": pulses},
+            "marker_counts": {"cam1": 2, "cam2": 2},
+        },
+    )
+    # Only 1 clock line for 2 cameras must fail reconciliation.
+    assert not _complete_trigger_loopbacks(base, {"cam1", "cam2"}, 2)
+    # 2 matching clock lines for 2 cameras succeeds.
+    both = base.model_copy(
+        update={
+            "readback": {
+                "clock_lines": ["line0", "line1"],
+                "digital_events": {"line0": pulses, "line1": pulses},
+                "marker_counts": {"cam1": 2, "cam2": 2},
+            }
+        }
+    )
+    assert _complete_trigger_loopbacks(both, {"cam1", "cam2"}, 2)
+
+
+def test_spim_state_rejects_single_darkfield_frame() -> None:
+    with pytest.raises(ValueError, match="darkfield_frames must be 0 or >= 2"):
+        SPIMState(
+            storage=StorageSpec(),
+            task={
+                "overlap": {"x": "10 %", "y": "10 %"},
+                "path": {
+                    "scan": {"z": "forward"},
+                    "tiles": {"kind": "grid", "axes": [{"x": "forward"}, {"y": "forward"}]},
+                },
+                "iteration": "position_major",
+            },
+            profiles={"gfp": {"label": "GFP", "channels": {"gfp": {"camera": "laser"}}, "spacing": 1.0}},
+            darkfield_frames=1,
+        )
+
+
+async def test_target_frame_rate_hz_exceeding_camera_limit_is_rejected(stepping: Microscope) -> None:
+    await stepping.update_profile("gfp", target_frame_rate_hz=10_000.0)
+    with pytest.raises(RejectedError, match="target_frame_rate_hz"):
+        await stepping.start_acquisition(ANA)
+
+
+async def test_snapshot_and_snr_diagnostics_on_microscope(stepping: Microscope) -> None:
+    snap = await stepping.snapshot(save_tiff=True)
+    assert snap["profile_id"] == "gfp"
+    assert "gfp" in snap["frames"]
+    assert Path(snap["frames"]["gfp"]["saved_path"]).exists()
+
+    snr = await stepping.run_snr_diagnostics(num_frames=4, dark_frames=2)
+    assert snr["num_frames"] == 4
+    assert snr["dark_frames"] == 2
+    assert Path(snr["report_path"]).exists()
+    assert Path(snr["metrics_path"]).exists()
+    assert snr["report_id"] in stepping.get_snr_report_html(snr["report_id"])
+
+
+async def test_acquisition_writes_scan_json(stepping: Microscope) -> None:
+    acq_id = await stepping.start_acquisition(ANA, name="scan-json")
+    await stepping._acquisition.task  # type: ignore[union-attr]
+    stored = await stepping._records.acquisitions.get(acq_id)
+    assert stored is not None
+    visit_dir = stepping._system.store / stored.folder / stored.visits[0].folder / "000000"
+    assert (visit_dir / "scan.json").exists()
+
+
+async def test_darkfield_frames_acquisition_completes(stepping: Microscope) -> None:
+    await stepping._store.update({("darkfield_frames",): 2})
+    acq_id = await stepping.start_acquisition(ANA, name="darkfield")
+    await _finish(stepping)
+    stored = await stepping._records.acquisitions.get(acq_id)
+    assert stored is not None
+    assert stored.status == "completed"
+    visit_dir = MachineSettings.load().store / stored.folder / stored.visits[0].folder / "000000"
+    assert (visit_dir / "gfp" / "gfp" / "camera" / "dark" / "before.ome.zarr").exists()
+    assert (visit_dir / "gfp" / "gfp" / "camera" / "dark" / "after.ome.zarr").exists()

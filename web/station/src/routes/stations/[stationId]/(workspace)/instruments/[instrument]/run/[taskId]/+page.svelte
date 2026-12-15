@@ -2,7 +2,8 @@
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import { getInstrumentSelection, getNextRun, getOutlineFocus } from '$lib/context.svelte';
-  import { LinearAxis } from '$lib/core/device.svelte';
+  import { AreaCamera, LinearAxis } from '$lib/core/device.svelte';
+  import { parseMarginFraction, profilePeriodSeconds, scanTimingWarnings } from '$lib/core/spim-timing';
   import {
     type AxisEnd,
     type AxisPath,
@@ -99,6 +100,39 @@
   const others = $derived((spim?.state.profileIds ?? []).filter((id) => !task?.profiles.includes(id)));
   const planned = $derived(task ? session?.planned(task.id) : undefined);
   const plan = $derived(planned && 'stops' in planned ? planned : undefined);
+
+  const profileTimings = $derived.by(() => {
+    const config = spim?.config;
+    const profiles = spim?.state.get('profiles');
+    if (!config || !profiles || !session || !task) return [];
+    const margin = parseMarginFraction(config.scan.margin, 0.05);
+    return task.profiles.flatMap((profileId) => {
+      const profile = profiles[profileId];
+      if (!profile) return [];
+      const periodS = profilePeriodSeconds(profile, config);
+      if (periodS === null) return [];
+      const rateHz = 1 / periodS;
+      const speedUmS = profile.spacing / periodS;
+      const cameraIds = [...new Set(Object.values(profile.channels).flatMap((byCamera) => Object.keys(byCamera)))];
+      const warnings = scanTimingWarnings(
+        periodS,
+        margin,
+        cameraIds.map((id) => {
+          const device = session.device(id, AreaCamera);
+          const propExposure = profile.props[id]?.exposure_time_ms;
+          const propMode = profile.props[id]?.sensor_mode;
+          return {
+            cameraId: id,
+            exposureMs:
+              typeof propExposure === 'number' ? propExposure : (device?.value<number>('exposure_time_ms') ?? null),
+            sensorMode: typeof propMode === 'string' ? propMode : (device?.value<string>('sensor_mode') ?? null),
+            rateLimitHz: profileId === session.activeProfile ? (device?.acquisitionRateLimitHz ?? null) : null
+          };
+        })
+      );
+      return [{ profileId, label: profile.label || profileId, rateHz, speedUmS, warnings }];
+    });
+  });
   // Numbered among the volumes of every task, as the run takes them.
   const volumes = $derived(
     (session?.plannedVolumes ?? [])
@@ -582,6 +616,35 @@
           {/if}
         </Field.Row>
       </Field.Rows>
+      {#if profileTimings.length > 0}
+        <div class="mt-3 flex flex-col gap-2 border-t border-line-faint pt-2.5 text-sm">
+          {#each profileTimings as timing (timing.profileId)}
+            <div class="flex flex-col gap-1">
+              <div class="flex items-baseline justify-between gap-2 text-fg-muted">
+                <span class="font-medium text-fg">{timing.label}</span>
+                <span class="font-mono tabular-nums"
+                  >{timing.rateHz.toFixed(1)} Hz · {(timing.speedUmS / unit.scale).toFixed(unit.decimals)}
+                  {unit.label}/s</span
+                >
+              </div>
+              {#if timing.warnings.length > 0}
+                <ul
+                  class="flex flex-col gap-1 rounded-sm bg-warning-tint px-2.5 py-1.5 text-xs text-warning-fg"
+                  role="alert"
+                >
+                  {#each timing.warnings as warning (warning)}
+                    {@const Icon = LEVEL_ICONS.warning}
+                    <li class="flex items-start gap-1.5">
+                      <Icon class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                      <span>{warning}</span>
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
     </Section>
 
     <CollapsibleSection heading="Volumes" flush>
