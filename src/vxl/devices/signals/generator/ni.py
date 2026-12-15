@@ -3,6 +3,7 @@
 import logging
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -150,6 +151,8 @@ class NiGenerator(Generator):
                         trigger_source=lease.input_pfi_paths[0], trigger_edge=Edge.RISING
                     )
                     start_trigger.retriggerable = True
+                    with suppress(Exception):
+                        task.channels.all.ao_use_only_on_brd_mem = True
             task.out_stream.regen_mode = RegenerationMode.ALLOW_REGENERATION
             volts = [np.asarray(samples, dtype=np.float64) for samples in cycle.volts.values()]
             task.write(np.vstack(volts) if len(volts) > 1 else volts[0])
@@ -204,6 +207,8 @@ class NiGenerator(Generator):
             start_trigger.cfg_dig_edge_start_trig(trigger_source=trig_src, trigger_edge=Edge.RISING)
             start_trigger.retriggerable = True
             ao_task.out_stream.regen_mode = RegenerationMode.ALLOW_REGENERATION
+            with suppress(Exception):
+                ao_task.channels.all.ao_use_only_on_brd_mem = True
             volts = [np.asarray(samples, dtype=np.float64) for samples in cycle.volts.values()]
             ao_task.write(np.vstack(volts) if len(volts) > 1 else volts[0])
 
