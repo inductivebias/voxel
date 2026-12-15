@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { getLiveView } from '$lib/context.svelte';
+  import { getInstrumentSelection, getLiveView } from '$lib/context.svelte';
+  import { AreaCamera } from '$lib/core/device.svelte';
   import type { SpecimenAxis } from '$lib/core/types';
   import { SPATIAL_UNITS } from '$lib/features/run/StageNumericField.svelte';
   import { Prefs } from '$lib/ui/prefs';
@@ -11,6 +12,14 @@
   /** 1 plane, or 1 camera of it, with its marks. A drag pans, the wheel zooms at the pointer, a double-click fits. */
   let { panel }: { panel: LivePanel } = $props();
   const liveView = getLiveView();
+  const selection = getInstrumentSelection();
+
+  const streamStats = $derived(
+    panel.cameras.map((camId) => ({
+      id: camId,
+      stream: selection.session?.device(camId, AreaCamera)?.streamInfo ?? null
+    }))
+  );
 
   const WHEEL_SPEED = 0.0015;
   /** How far in a zoom goes: this many screen pixels for 1 camera pixel. */
@@ -182,6 +191,23 @@
     </svg>
   {/if}
 
+  <div class="mark stats">
+    {#each streamStats as { id, stream } (id)}
+      <span class="readout">
+        {#if panel.cameras.length > 1}<b>{id}</b>{/if}
+        {#if stream}
+          <span>{stream.frame_rate_fps.toFixed(1)} fps</span>
+          <span>{stream.data_rate_mbs.toFixed(1)} MB/s</span>
+          {#if stream.dropped_frames > 0}
+            <span class="text-warning-fg">{stream.dropped_frames} dropped</span>
+          {/if}
+        {:else}
+          <span class="opacity-60">Idle</span>
+        {/if}
+      </span>
+    {/each}
+  </div>
+
   <div class="mark scale">
     {#if at}
       <span class="readout">
@@ -236,6 +262,16 @@
     width: clamp(2rem, 10cqw, 3rem);
     height: clamp(2rem, 10cqw, 3rem);
     overflow: visible;
+  }
+  .stats {
+    left: var(--mark-inset);
+    top: var(--mark-inset);
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.25rem;
+    font: 0.75rem var(--font-mono);
+    font-variant-numeric: tabular-nums;
   }
   .scale {
     right: var(--mark-inset);

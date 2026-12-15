@@ -60,6 +60,7 @@ export { default as PanelLeft } from '~icons/lucide/panel-left';
 export { default as PanelRight } from '~icons/lucide/panel-right';
 export { default as Pause } from '~icons/lucide/pause';
 export { default as Pencil } from '~icons/lucide/pencil';
+export { default as Pin } from '~icons/lucide/pin';
 export { default as Play } from '~icons/lucide/play';
 export { default as Plug } from '~icons/lucide/plug';
 export { default as Plus } from '~icons/lucide/plus';
