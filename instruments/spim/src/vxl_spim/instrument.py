@@ -1388,6 +1388,8 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
 
         recorder: PositionRecorderHandle | None = next(iter(hal.position_recorders.values()), None)
         if recorder is not None:
+            with suppress(Exception):
+                await recorder.abort()
             await recorder.arm(
                 RecorderArm(
                     filter_s=planned.division.filter_s,
@@ -1429,7 +1431,7 @@ class Microscope(Instrument[SPIMConfig, SPIMState, SPIMView]):
                         set(cycle.volts),
                         run.count,
                     )
-        except Exception:
+        except BaseException:
             if recorder is not None:
                 with suppress(Exception):
                     await recorder.abort()
