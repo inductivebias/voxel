@@ -442,17 +442,29 @@
               {unit}
               right={Math.max(bar.px, 48) + 32}
               disabled={running || !session}
+              {moving}
               jog={{
                 available: jogAvailable,
                 armed: jogArmed,
                 driving: jogDriving,
                 padName,
+                speed: jogSpeed,
                 speedLabel: speedPreset.label,
                 onToggle: () => {
                   jogArmed = !jogArmed;
+                },
+                onCycleSpeed: () => {
+                  const idx = JOG_SPEEDS.findIndex((s) => s.id === jogSpeed);
+                  jogSpeed = JOG_SPEEDS[(idx + 1) % JOG_SPEEDS.length].id;
                 }
               }}
               onmove={(axis, value) => move({ [axis]: value })}
+              onhalt={() => {
+                jogArmed = false;
+                for (const axis of StagePlan.AXES) {
+                  void devices[axis]?.halt().catch((err) => reportFailure(err));
+                }
+              }}
             />
           {/snippet}
           <Zones {plan} {unit} editable={!running} onrule={(device, rule) => session?.setPositionRule(device, rule)} />

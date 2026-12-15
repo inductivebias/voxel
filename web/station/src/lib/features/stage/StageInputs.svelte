@@ -1,16 +1,19 @@
 <script lang="ts">
+  import type { JogSpeed } from '$lib/core/gamepad';
   import type { SpecimenAxis } from '$lib/core/types';
   import type { UnitSteps } from '$lib/features/run/StageNumericField.svelte';
   import { NumberBox } from '@voxel/kit';
-  import { Gamepad } from '@voxel/kit/icons';
+  import { Gamepad, Square } from '@voxel/kit/icons';
 
   interface JogControls {
     available: boolean;
     armed: boolean;
     driving: boolean;
     padName: string | null;
+    speed: JogSpeed;
     speedLabel: string;
     onToggle: () => void;
+    onCycleSpeed: () => void;
   }
 
   interface Props {
@@ -23,11 +26,25 @@
     /** Room to leave at the right, in px, for the scale bar. */
     right: number;
     disabled?: boolean;
+    moving?: boolean;
     jog?: JogControls;
     onmove?: (axis: SpecimenAxis, value: number) => void;
+    onhalt?: () => void;
   }
 
-  let { third, plane, position, unit, right, disabled = false, jog, onmove }: Props = $props();
+  let { third, plane, position, unit, right, disabled = false, moving = false, jog, onmove, onhalt }: Props = $props();
+
+  const SPEED_TONE: Record<JogSpeed, string> = {
+    slow: 'border-success-fg/70 bg-success-fg/15 text-success-fg',
+    med: 'border-warning-fg/70 bg-warning-fg/15 text-warning-fg',
+    fast: 'border-danger-fg/70 bg-danger-fg/15 text-danger-fg'
+  };
+
+  const SPEED_DOT: Record<JogSpeed, string> = {
+    slow: 'bg-success-fg',
+    med: 'bg-warning-fg',
+    fast: 'bg-danger-fg'
+  };
 
   const BOX = 'pointer-events-auto w-[6.2rem] flex-none bg-raised text-sm hover:bg-raised';
 </script>
@@ -63,27 +80,69 @@
         {@render field(axis, false)}
       </span>
     {/each}
-    {#if jog?.available}
+    {#if onhalt}
       <button
         type="button"
-        {disabled}
-        onclick={jog.onToggle}
-        aria-pressed={jog.armed}
-        title={jog.padName
-          ? `${jog.padName} — Left stick: ${plane[0].toUpperCase()}/${plane[1].toUpperCase()} · Right stick: ${third.toUpperCase()} · LB: arm · RB: speed · B: halt`
-          : `Gamepad jog (LB: arm · RB: speed · B: halt)`}
+        disabled={!moving}
+        onclick={onhalt}
+        title="Stop stage motion"
         class={[
-          'pointer-events-auto flex h-7 flex-none items-center gap-1.5 rounded-sm border px-2 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-45',
-          jog.driving
-            ? 'border-accent bg-accent/20 text-accent-fg'
-            : jog.armed
-              ? 'border-line-selected bg-raised text-fg'
-              : 'border-control-line bg-raised text-fg-muted hover:border-control-line-hover hover:text-fg'
+          'pointer-events-auto flex h-7 flex-none items-center gap-1 rounded-sm border px-2 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-45',
+          moving
+            ? 'border-danger-fg/70 bg-danger-fg/15 text-danger-fg hover:bg-danger-fg/25'
+            : 'border-control-line bg-raised text-fg-muted'
         ].join(' ')}
       >
-        <Gamepad class="size-3.5" />
-        <span>{jog.armed ? `Jog · ${jog.speedLabel}` : 'Jog OFF'}</span>
+        <Square class="size-3 fill-current" />
+        <span>Stop</span>
       </button>
+    {/if}
+    {#if jog?.available}
+      <div class="pointer-events-auto flex flex-none items-center">
+        <button
+          type="button"
+          {disabled}
+          onclick={jog.onToggle}
+          aria-pressed={jog.armed}
+          title={jog.padName
+            ? `${jog.padName} — Left stick: ${plane[0].toUpperCase()}/${plane[1].toUpperCase()} · Right stick: ${third.toUpperCase()} · LB: arm · RB: speed · B: halt`
+            : `Gamepad jog (${jog.speedLabel}) — LB or click: arm · RB: speed · B: halt`}
+          class={[
+            'flex h-7 items-center gap-1.5 rounded-l-sm border px-2 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-45',
+            jog.armed
+              ? SPEED_TONE[jog.speed]
+              : 'border-control-line bg-raised text-fg-muted hover:border-control-line-hover hover:text-fg'
+          ].join(' ')}
+        >
+          <Gamepad class={['size-3.5', !jog.padName && 'opacity-50'].filter(Boolean).join(' ')} />
+          <span>{jog.armed ? 'Jog ON' : 'Jog OFF'}</span>
+          <span
+            class={[
+              'size-2 rounded-full',
+              jog.driving
+                ? ['animate-pulse', SPEED_DOT[jog.speed]].join(' ')
+                : jog.armed
+                  ? SPEED_DOT[jog.speed]
+                  : 'bg-fg-muted/40'
+            ].join(' ')}
+            aria-hidden="true"
+          ></span>
+        </button>
+        <button
+          type="button"
+          {disabled}
+          onclick={jog.onCycleSpeed}
+          title="Cycle jog speed (Slow / Med / Fast)"
+          class={[
+            'flex h-7 items-center rounded-r-sm border border-l-0 px-2 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-45',
+            jog.armed
+              ? SPEED_TONE[jog.speed]
+              : 'border-control-line bg-raised text-fg-muted hover:border-control-line-hover hover:text-fg'
+          ].join(' ')}
+        >
+          {jog.speedLabel}
+        </button>
+      </div>
     {/if}
   </span>
 </section>
