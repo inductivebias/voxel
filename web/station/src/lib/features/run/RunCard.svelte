@@ -337,6 +337,36 @@
     reportFailure(session?.updateWriterSettings(fields));
   }
 
+  const activeProfile = $derived(
+    session?.activeProfile ? spim?.state.get('profiles')?.[session.activeProfile] : undefined
+  );
+  const activePeriod = $derived(
+    activeProfile && spim?.config ? profilePeriodSeconds(activeProfile, spim.config) : null
+  );
+  const activeRateHz = $derived(activePeriod && activePeriod > 0 ? 1 / activePeriod : undefined);
+  const activeCameras = $derived(
+    activeProfile
+      ? [...new Set(Object.values(activeProfile.channels).flatMap((byCamera) => Object.keys(byCamera)))]
+      : []
+  );
+
+  function setFrameRateHz(hz: number): void {
+    if (!session || !activeProfile || !Number.isFinite(hz) || hz <= 0) return;
+    const duration = `${Number((1000 / hz).toFixed(4))} ms`;
+    for (const [generator, timeline] of Object.entries(activeProfile.timelines)) {
+      reportFailure(session.setGeneratorTimeline(generator, { ...timeline, duration }));
+    }
+  }
+
+  function setExposureMs(cameraId: string, ms: number): void {
+    if (!session || !Number.isFinite(ms) || ms <= 0) return;
+    const device = session.device(cameraId, AreaCamera);
+    if (!device) return;
+    reportFailure(
+      device.set({ exposure_time_ms: ms }).then(() => session.saveToProfile(cameraId, ['exposure_time_ms']))
+    );
+  }
+
   async function start(): Promise<void> {
     if (!session) return;
     starting = true;
@@ -757,6 +787,45 @@
                   {/if}
                 </span>
               </div>
+              {#if activeProfile}
+                <div class={[FACTS, 'items-center']}>
+                  <span class="text-fg-muted">Rate</span>
+                  <NumberBox
+                    size="sm"
+                    class="w-28 bg-raised"
+                    aria-label="Target acquisition rate (Hz)"
+                    value={activeRateHz}
+                    min={0.1}
+                    step={1}
+                    decimals={2}
+                    suffix="Hz"
+                    disabled={!session || Object.keys(activeProfile.timelines).length === 0}
+                    onChange={setFrameRateHz}
+                  />
+                </div>
+                {#each activeCameras as camId (camId)}
+                  {@const cam = session?.device(camId, AreaCamera)}
+                  {@const propExp = activeProfile.props[camId]?.exposure_time_ms}
+                  {@const expVal = typeof propExp === 'number' ? propExp : cam?.value<number>('exposure_time_ms')}
+                  <div class={[FACTS, 'items-center']}>
+                    <span class="text-fg-muted">
+                      {activeCameras.length > 1 ? `Exposure (${camId})` : 'Exposure'}
+                    </span>
+                    <NumberBox
+                      size="sm"
+                      class="w-28 bg-raised"
+                      aria-label="Exposure time for {camId} (ms)"
+                      value={expVal}
+                      min={0.01}
+                      step={0.5}
+                      decimals={2}
+                      suffix="ms"
+                      disabled={!session || !cam}
+                      onChange={(value) => setExposureMs(camId, value)}
+                    />
+                  </div>
+                {/each}
+              {/if}
               {@render row(
                 'Writes to',
                 next.folders === undefined ? '' : storageLabel(storage, next.folders.run),
