@@ -36,7 +36,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import BaseRoute, Mount, Route
 from starlette.staticfiles import StaticFiles
-from starlette.types import Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 from vxlib.schema import FrozenModel
 
 from vxl.web.feed import FeedCursor, FeedRelay, feed_routes, keep_reading
@@ -391,7 +391,22 @@ class _Files(StaticFiles):
         if scope["type"] != "http":
             await send({"type": "websocket.close", "code": 1008})
             return
-        await super().__call__(scope, receive, send)
+
+        async def send_with_cors(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                headers.extend(
+                    [
+                        (b"access-control-allow-origin", b"*"),
+                        (b"access-control-allow-methods", b"GET, HEAD, OPTIONS"),
+                        (b"access-control-allow-headers", b"Range, Content-Type"),
+                        (b"access-control-expose-headers", b"Content-Length, Content-Range"),
+                    ]
+                )
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await super().__call__(scope, receive, send_with_cors)
 
     async def check_config(self) -> None:
         """Accept a folder that does not exist yet, such as a store before the first acquisition."""
