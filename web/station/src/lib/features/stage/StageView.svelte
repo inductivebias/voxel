@@ -84,7 +84,6 @@
     if (!jogAvailable || running || !session) return;
     return startGamepadJog({
       isArmed: () => jogArmed && !running,
-      axes: () => axes,
       speedScale: () => speedPreset.scale,
       send: (v) => void session.jogStage(v).catch((err) => reportFailure(err)),
       onToggle: () => {

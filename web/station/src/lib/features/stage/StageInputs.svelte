@@ -105,7 +105,7 @@
           onclick={jog.onToggle}
           aria-pressed={jog.armed}
           title={jog.padName
-            ? `${jog.padName} — Left stick: ${plane[0].toUpperCase()}/${plane[1].toUpperCase()} · Right stick: ${third.toUpperCase()} · LB: arm · RB: speed · B: halt`
+            ? `${jog.padName} — Left stick: X/Y · Right stick: Z · LB: arm · RB: speed · B: halt`
             : `Gamepad jog (${jog.speedLabel}) — LB or click: arm · RB: speed · B: halt`}
           class={[
             'flex h-7 items-center gap-1.5 rounded-l-sm border px-2 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-45',

@@ -1,18 +1,12 @@
 /**
  * Xbox-style gamepad reading and stick-to-stage mapping (browser standard layout).
- * Left stick drives horizontal/vertical stage-plane axes, right stick vertical drives the third/scan axis,
+ * Left stick drives X (left/right) and Y (up/down), right stick vertical drives Z,
  * LB toggles arming, RB cycles speed, B halts.
  */
 import type { SpecimenAxis } from './types';
 
 export type JogVector = Record<SpecimenAxis, number>;
 export type JogSpeed = 'slow' | 'med' | 'fast';
-
-export interface StageAxisMapping {
-  h: SpecimenAxis;
-  v: SpecimenAxis;
-  w: SpecimenAxis;
-}
 
 export const JOG_SPEEDS: readonly { id: JogSpeed; label: string; scale: number }[] = [
   { id: 'slow', label: 'Slow', scale: 1 / 30 },
@@ -32,27 +26,22 @@ function curve(mag: number): number {
   return LINEAR_SHARE * m + (1 - LINEAR_SHARE) * m ** 3;
 }
 
-/** Map raw standard-layout axes to specimen stage velocities in [-1, 1] matching the stage view axes. */
-export function jogVector(
-  axes: readonly number[],
-  mapping: StageAxisMapping = { h: 'x', v: 'y', w: 'z' },
-  speedScale = 1
-): JogVector {
+/** Map raw standard-layout axes to stage velocities in [-1, 1]: left stick -> X/Y, right stick vertical -> Z. */
+export function jogVector(axes: readonly number[], speedScale = 1): JogVector {
   const lx = axes[0] ?? 0;
   const ly = axes[1] ?? 0;
   const mag = Math.hypot(lx, ly);
   const scale = mag > DEAD_ZONE ? (curve(mag) / mag) * speedScale : 0;
   const rz = axes[3] ?? 0;
-  const out: JogVector = { x: 0, y: 0, z: 0 };
-  out[mapping.h] = lx * scale;
-  out[mapping.v] = -ly * scale;
-  out[mapping.w] = -Math.sign(rz) * curve(Math.abs(rz)) * speedScale;
-  return out;
+  return {
+    x: lx * scale,
+    y: -ly * scale,
+    z: -Math.sign(rz) * curve(Math.abs(rz)) * speedScale
+  };
 }
 
 export interface GamepadJogOptions {
   isArmed: () => boolean;
-  axes: () => StageAxisMapping;
   speedScale: () => number;
   send: (velocity: JogVector) => void;
   onToggle: () => void;
@@ -110,7 +99,7 @@ export function startGamepadJog(opts: GamepadJogOptions): () => void {
       stop();
       opts.onHalt();
     }
-    const v = jogVector(pad.axes, opts.axes(), opts.speedScale());
+    const v = jogVector(pad.axes, opts.speedScale());
     if (!opts.isArmed() || document.hidden || !document.hasFocus() || (v.x === 0 && v.y === 0 && v.z === 0)) {
       stop();
       return;
