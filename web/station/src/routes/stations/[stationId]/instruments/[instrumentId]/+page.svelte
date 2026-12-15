@@ -19,6 +19,7 @@
     isLoaded,
     type PlannedVolume,
     planningFov,
+    scanTimingWarnings,
     type ScaleLevel,
     type VolumeStatus,
     type XYDefinition
@@ -325,6 +326,66 @@
         : { tone: 'ok', text: 'Sample info complete' }
     );
     if (source.activity.kind === 'preview') out.push({ tone: 'warn', text: 'Preview stops when the run starts.' });
+    const wiring = source.hal.continuous_scan;
+    if (wiring) {
+      const seenWarnings = new Set<string>();
+      for (const task of tasks) {
+        if (!selectedTaskSet.has(task.id) || !task.scan) continue;
+        for (const profileId of task.profiles) {
+          const profile = profiles[profileId];
+          const sync = profile?.sync[wiring.generator];
+          if (!profile || !sync) continue;
+          let period = sync.duration + sync.rest_time;
+          if (task.scan.target_frame_rate_hz != null) {
+            period = Math.max(
+              1 / task.scan.target_frame_rate_hz,
+              (sync.duration + wiring.rearm_margin_s + 1 / sync.sample_rate) * (1 + wiring.speed_tolerance)
+            );
+          } else if (task.scan.camera_rate_fraction != null) {
+            continue;
+          }
+          const cameraIds = [
+            ...new Set(profile.channels.map((id) => source.imaging.channels[id]?.detection).filter(Boolean))
+          ];
+          const warnings = scanTimingWarnings(
+            period,
+            wiring.speed_tolerance,
+            cameraIds.map((id) => {
+              const device = source.devices.get(id);
+              const propExposure = profile.props[id]?.exposure_time_ms;
+              const propMode = profile.props[id]?.sensor_mode;
+              const divergence = source.divergence.get(id);
+              const canReadRate =
+                profileId === source.activeProfileId && !divergence?.roiChanged && !divergence?.changed.size;
+              return {
+                cameraId: id,
+                exposureMs:
+                  typeof propExposure === 'number'
+                    ? propExposure
+                    : ((device?.getProp('exposure_time_ms')?.value as number | undefined) ?? null),
+                sensorMode:
+                  typeof propMode === 'string'
+                    ? propMode
+                    : ((device?.getProp('sensor_mode')?.value as string | undefined) ?? null),
+                rateLimitHz: canReadRate
+                  ? ((device?.getProp('acquisition_rate_limit_hz')?.value as number | undefined) ?? null)
+                  : null
+              };
+            })
+          );
+          for (const warning of warnings) {
+            const key = `${task.id}\0${warning}`;
+            if (seenWarnings.has(key)) continue;
+            seenWarnings.add(key);
+            out.push({
+              tone: 'warn',
+              text: warning,
+              link: { label: 'Edit task', href: resolve(TASK_ROUTE, { ...routeParams, taskId: task.id }) }
+            });
+          }
+        }
+      }
+    }
     return out;
   }
 

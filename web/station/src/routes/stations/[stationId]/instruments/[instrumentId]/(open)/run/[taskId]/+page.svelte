@@ -17,7 +17,7 @@
     type TileOrder,
     type XYMode
   } from '$lib/core/model';
-  import { roundScanEnd } from '$lib/core/model/planning';
+  import { roundScanEnd, scanTimingWarnings } from '$lib/core/model/planning';
   import { prefs } from '$lib/core/prefs';
   import { getSpatialUnit } from '$lib/core/spatial-units';
   import FieldRow from '$lib/features/run/FieldRow.svelte';
@@ -37,7 +37,7 @@
   } from '@voxel/kit';
   import { reportFailure } from '@voxel/kit/failures';
   import { displayName } from '@voxel/kit/format';
-  import { Crosshair, GripVertical, Link, Plus, Trash, Unlink, X } from '@voxel/kit/icons';
+  import { Crosshair, GripVertical, Link, Plus, Trash, TriangleAlert, Unlink, X } from '@voxel/kit/icons';
   import * as Sortable from '@voxel/kit/sortable';
 
   const selected = getPageInstrument();
@@ -302,6 +302,43 @@
     return Math.max(1 / rate, (sync.duration + wiring.rearm_margin_s + 1 / sync.sample_rate) * tolerance);
   }
 
+  function profileTimingWarnings(profileId: string): string[] {
+    if (!instrument || !task?.scan) return [];
+    const profile = instrument.imaging.profiles[profileId];
+    const wiring = instrument.hal.continuous_scan;
+    const period = scanPeriod(profileId);
+    if (!profile || !wiring || period === null) return [];
+    const cameraIds = [
+      ...new Set(profile.channels.map((id) => instrument.imaging.channels[id]?.detection).filter(Boolean))
+    ];
+    return scanTimingWarnings(
+      period,
+      wiring.speed_tolerance,
+      cameraIds.map((id) => {
+        const device = instrument.devices.get(id);
+        const propExposure = profile.props[id]?.exposure_time_ms;
+        const propMode = profile.props[id]?.sensor_mode;
+        const divergence = instrument.divergence.get(id);
+        const canReadRate =
+          profileId === instrument.activeProfileId && !divergence?.roiChanged && !divergence?.changed.size;
+        return {
+          cameraId: id,
+          exposureMs:
+            typeof propExposure === 'number'
+              ? propExposure
+              : ((device?.getProp('exposure_time_ms')?.value as number | undefined) ?? null),
+          sensorMode:
+            typeof propMode === 'string'
+              ? propMode
+              : ((device?.getProp('sensor_mode')?.value as string | undefined) ?? null),
+          rateLimitHz: canReadRate
+            ? ((device?.getProp('acquisition_rate_limit_hz')?.value as number | undefined) ?? null)
+            : null
+        };
+      })
+    );
+  }
+
   function profileLabel(profileId: string): string {
     return instrument?.imaging.profiles[profileId]?.label || displayName(profileId);
   }
@@ -562,6 +599,7 @@
             {@const period = scanPeriod(profileId)}
             {#if sync && period !== null}
               {@const speed = task.scan.spacing / period}
+              {@const timingWarnings = profileTimingWarnings(profileId)}
               <div class="text-sm text-fg-muted">
                 <p class="font-medium text-fg">{profileLabel(profileId)}</p>
                 <ul class="mt-1 list-disc space-y-0.5 pl-5 tabular-nums">
@@ -615,6 +653,19 @@
                     {unit.label}
                   </li>
                 </ul>
+                {#if timingWarnings.length}
+                  <div
+                    class="mt-2 flex items-start gap-2 rounded-md bg-warning-tint px-3 py-2 text-xs text-warning-fg"
+                    role="alert"
+                  >
+                    <TriangleAlert class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                    <ul class="space-y-0.5">
+                      {#each timingWarnings as warning (warning)}
+                        <li>{warning}</li>
+                      {/each}
+                    </ul>
+                  </div>
+                {/if}
                 <p class="mt-2">
                   {#if task.scan.target_frame_rate_hz != null}
                     Stage speed is sampling × frame rate. DAQ re-arm limits may reduce the effective rate. Camera

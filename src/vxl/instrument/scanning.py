@@ -47,9 +47,8 @@ def _shortened_filter_s(configured: float, limit: float) -> float:
     quadrature phase for filter-clock quantization and transition margin."""
     if configured <= limit:
         return configured
-    filter_s = max(
-        v for v in (0.0, 0.1e-6, 0.5e-6, 1e-6, 2.56e-6, 5.12e-6, 10.24e-6, 20.48e-6, 100e-6, 200e-6) if v <= limit
-    )
+    # NI-DAQmx encoder digital filter supports 20 ns..5.12 us and 20 us..5.12 ms (gap between 5.12 and 20 us).
+    filter_s = max(v for v in (0.0, 0.1e-6, 0.5e-6, 1e-6, 2.56e-6, 5.12e-6, 20.48e-6, 100e-6, 200e-6) if v <= limit)
     if filter_s:
         logger.warning(
             "Shortened the %g us encoder filter to %g us for this scan speed", configured * 1e6, filter_s * 1e6

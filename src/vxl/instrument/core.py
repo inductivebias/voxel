@@ -136,7 +136,7 @@ def _complete_trigger_loopbacks(recorded: RecordedPass, cameras: set[str], frame
         or not cameras <= set(recorded.frames)
         or any(len(recorded.frames[camera]) != frames for camera in cameras)
         or any(readback.get("marker_counts", {}).get(camera) != frames for camera in cameras)
-        or len(lines) != len(cameras)
+        or len(lines) < len(cameras)
         or len(set(lines)) != len(lines)
         or set(events) != set(lines)
     ):
@@ -2905,16 +2905,37 @@ class Instrument:
                 * (1 + scan.speed_tolerance),
             )
         fastest_period_ms = 1000 * period / (1 + scan.speed_tolerance)
+        fastest_rate_hz = 1000 / fastest_period_ms
         check_exposure = camera_rate is None or volume.scan.target_frame_rate_hz is not None
+        check_camera_limit = check_exposure and self._active_profile_id.value == volume.profile
+        seen_cameras: set[str] = set()
         for channel_id in profile.channels:
             camera_id = self._store.value.imaging.channels[channel_id].detection
             if camera_id not in signals.waveforms:
                 violations.append(f"camera '{camera_id}' needs a trigger waveform")
+            if camera_id in seen_cameras:
+                continue
+            seen_cameras.add(camera_id)
             exposure = profile.props.get(camera_id, {}).get("exposure_time_ms")
             if exposure is None:
                 exposure = await self._hal.cameras[camera_id].props.get_value("exposure_time_ms")
             if check_exposure and float(exposure) >= fastest_period_ms:
                 violations.append(f"camera '{camera_id}' exposure must be shorter than {fastest_period_ms:g} ms")
+            if check_camera_limit:
+                try:
+                    limit_hz = await self._hal.cameras[camera_id].props.get_value("acquisition_rate_limit_hz")
+                except Exception:
+                    limit_hz = None
+                if (
+                    limit_hz is not None
+                    and math.isfinite(float(limit_hz))
+                    and float(limit_hz) > 0
+                    and fastest_rate_hz > float(limit_hz)
+                ):
+                    violations.append(
+                        f"camera '{camera_id}' max acquisition rate ({float(limit_hz):g} Hz) is slower than "
+                        f"{fastest_rate_hz:g} Hz ({1000 / float(limit_hz):g} ms > {fastest_period_ms:g} ms)"
+                    )
         return violations
 
     def _continuous_scan(self) -> ContinuousScan:

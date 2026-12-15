@@ -105,15 +105,17 @@ class SignalGeneratorController(DeviceController["SignalGenerator"]):
                     self._state = "ready"
             self._loaded = signals
         except Exception:
-            # Best-effort recovery: clear driver's loaded state so the next load()
-            # takes the full rebuild path from a known-clean slate.
-            try:
-                await self._run_sync(self.device.teardown)
-            except Exception:
-                self._log.warning("teardown during error recovery failed", exc_info=True)
-            self._state = "fresh"
-            self._loaded = None
+            await self._reset_after_error()
             raise
+
+    async def _reset_after_error(self) -> None:
+        """Best-effort teardown so the next ``load()`` rebuilds from a known-clean slate."""
+        try:
+            await self._run_sync(self.device.teardown)
+        except Exception:
+            self._log.warning("teardown during error recovery failed", exc_info=True)
+        self._state = "fresh"
+        self._loaded = None
 
     @describe(label="Start Output", desc="Begin signal generation")
     async def start(self, repeat: int | None = None) -> None:
@@ -121,14 +123,24 @@ class SignalGeneratorController(DeviceController["SignalGenerator"]):
             raise RuntimeError("Cannot start: no signals loaded (call load() first)")
         if self._state == "running":
             return
-        await self._run_sync(self.device.start, repeat)
+        try:
+            await self._run_sync(self.device.start, repeat)
+        except Exception as error:
+            if not isinstance(error, (NotImplementedError, RuntimeError, ValueError)):
+                await self._reset_after_error()
+            raise
         self._state = "running"
 
     @describe(label="Start Edge-Paced Output", desc="Play a finite run of cycles paced by external edges")
     async def start_paced(self, division: EdgeDivision) -> dict[str, float | int | str]:
         if self._state != "ready":
             raise RuntimeError(f"start_paced requires ready state, got {self._state}")
-        readback = await self._run_sync(self.device.start_paced, division)
+        try:
+            readback = await self._run_sync(self.device.start_paced, division)
+        except Exception as error:
+            if not isinstance(error, (NotImplementedError, RuntimeError, ValueError)):
+                await self._reset_after_error()
+            raise
         self._state = "running"
         return readback
 
@@ -136,7 +148,12 @@ class SignalGeneratorController(DeviceController["SignalGenerator"]):
     async def stop(self) -> None:
         if self._state != "running":
             return
-        await self._run_sync(self.device.stop)
+        try:
+            await self._run_sync(self.device.stop)
+        except Exception as error:
+            if not isinstance(error, (NotImplementedError, RuntimeError, ValueError)):
+                await self._reset_after_error()
+            raise
         self._state = "ready"
 
     @describe(label="Wait Until Done", desc="Block until the current finite generation completes")

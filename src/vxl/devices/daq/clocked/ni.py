@@ -532,13 +532,22 @@ class NiSignalGenerator(SignalGenerator):
             ao_task.start()
             divider.start()
         except Exception:
-            try:
-                ao_task.stop()
-            finally:
-                self._restore_counter_trigger()
+            self._rollback_start_paced(ao_task)
             raise
         self._finite_repeat = division.cycles
         return readback
+
+    def _rollback_start_paced(self, ao_task: NiTask) -> None:
+        """Stop AO and restore the periodic counter task without masking the start_paced error."""
+        try:
+            ao_task.stop()
+        except Exception:
+            self._log.warning("failed to stop AO task during start_paced rollback", exc_info=True)
+        finally:
+            try:
+                self._restore_counter_trigger()
+            except Exception:
+                self._log.warning("failed to restore counter trigger during start_paced rollback", exc_info=True)
 
     def _create_edge_divider(
         self, source_path: str, filter_s: float, division: EdgeDivision

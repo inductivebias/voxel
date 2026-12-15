@@ -129,3 +129,46 @@ export function roundScanEnd(start: number, end: number, spacing: number): numbe
   const steps = Math.max(1, Math.abs(count - nearest) <= 1e-9 * Math.max(1, count) ? nearest : Math.ceil(count));
   return Number((start + steps * spacing).toPrecision(15));
 }
+
+export interface ScanCameraTiming {
+  cameraId: string;
+  exposureMs?: number | null;
+  rateLimitHz?: number | null;
+  sensorMode?: string | null;
+}
+
+/**
+ * Return human-readable warnings when a scan's fastest trigger cadence (including stage speed
+ * tolerance) exceeds a camera's exposure time or SDK acquisition rate limit.
+ */
+export function scanTimingWarnings(
+  periodS: number,
+  speedTolerance: number,
+  cameras: readonly ScanCameraTiming[]
+): string[] {
+  if (!Number.isFinite(periodS) || periodS <= 0 || !Number.isFinite(speedTolerance) || speedTolerance < 0) {
+    return [];
+  }
+  const fastestPeriodMs = (1000 * periodS) / (1 + speedTolerance);
+  const fastestRateHz = 1000 / fastestPeriodMs;
+  const warnings: string[] = [];
+  for (const { cameraId, exposureMs, rateLimitHz, sensorMode } of cameras) {
+    if (typeof exposureMs === 'number' && Number.isFinite(exposureMs) && exposureMs >= fastestPeriodMs) {
+      warnings.push(
+        `${cameraId} exposure (${exposureMs} ms) must be shorter than ${fastestPeriodMs.toFixed(2)} ms at this frame rate and speed tolerance`
+      );
+    }
+    if (
+      typeof rateLimitHz === 'number' &&
+      Number.isFinite(rateLimitHz) &&
+      rateLimitHz > 0 &&
+      fastestRateHz > rateLimitHz
+    ) {
+      const modeLabel = sensorMode ? ` in ${sensorMode} mode` : '';
+      warnings.push(
+        `${cameraId} fastest scan rate (${fastestRateHz.toFixed(1)} Hz) exceeds its ${rateLimitHz.toFixed(1)} Hz limit${modeLabel}`
+      );
+    }
+  }
+  return warnings;
+}
