@@ -1050,6 +1050,7 @@ class ZaberLinearAxis(LinearAxis):
         scan_window_output: int | None = None,
         scan_window_triggers: tuple[int, int] | tuple[int, int, int] | None = None,
         scan_ignore_voltage_warning: bool = False,
+        min_run_up: float = 0.0,
     ) -> None:
         if units not in _UNITS:
             raise ValueError(f"Unsupported Zaber units {units!r}; expected one of {tuple(_UNITS)}")
@@ -1077,6 +1078,7 @@ class ZaberLinearAxis(LinearAxis):
         self._closed = False
         self._settings: dict[str, tuple[float, float]] = {}  # name -> (read time, value)
         self._sweep_target: float | None = None
+        self._min_run_up = max(0.0, float(min_run_up))
         self._ignore_voltage_warning = scan_ignore_voltage_warning
         self._axis = hub.reserve_axis(device_serial, axis_number)
         try:
@@ -1337,7 +1339,8 @@ class ZaberLinearAxis(LinearAxis):
             if self._continuous_scanner is not None
             else self.ramptime_ms
         )
-        return 1.1 * (speed**2 / (2 * accel) + speed * (ramptime_ms / 1000.0))
+        kinematic = 1.1 * (speed**2 / (2 * accel) + speed * (ramptime_ms / 1000.0))
+        return max(self._min_run_up, kinematic)
 
     def step_time(self, spacing: float) -> float:
         speed = self._get_speed()
