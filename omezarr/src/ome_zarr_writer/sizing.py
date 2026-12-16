@@ -8,7 +8,7 @@ from .dataset import ScaleLevel
 # Ring depth: at least 2, so collect overlaps downsample/flush; capped because coordination and cache
 # pressure outweigh the gains beyond it.
 MIN_SLOTS = 2
-MAX_SLOTS = 4
+MAX_SLOTS = 8
 
 
 class RingSizingError(RuntimeError):
