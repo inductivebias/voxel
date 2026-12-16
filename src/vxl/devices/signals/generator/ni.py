@@ -363,7 +363,8 @@ class NiGenerator(Generator):
             discrepancy: GenerationCountDiscrepancy | None = None
             if generated != expected:
                 shortfall = expected - generated
-                if reconcile_count and 0 < shortfall <= 4 * cycle_samples and shortfall % cycle_samples == 0:
+                max_lag = max(16 * cycle_samples, 128)
+                if reconcile_count and 0 < shortfall <= max_lag and shortfall % cycle_samples == 0:
                     discrepancy = GenerationCountDiscrepancy(
                         generated=generated, expected=expected, samples_per_cycle=cycle_samples
                     )

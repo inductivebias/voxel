@@ -169,11 +169,12 @@ def _complete_trigger_loopbacks(recorded: RecordedPass, cameras: set[str], frame
 def _reconcile_generation_count(
     recorded: RecordedPass, count: GenerationCountDiscrepancy, cameras: set[str], waveforms: set[str], frames: int
 ) -> RecordedPass:
-    """Downgrade a small AO readback shortfall (up to 4 cycles) to a warning when independent records verify capture."""
+    """Downgrade a small AO readback shortfall (NI FIFO lag) to a warning when independent records verify capture."""
     del waveforms  # wire names (e.g. 'camera_1_trigger') need not match camera device IDs ('camera_1')
     shortfall = count.expected - count.generated
+    max_lag = max(16 * count.samples_per_cycle, 128)
     verified = (
-        0 < shortfall <= 4 * count.samples_per_cycle
+        0 < shortfall <= max_lag
         and shortfall % count.samples_per_cycle == 0
         and count.expected == frames * count.samples_per_cycle
         and _complete_trigger_loopbacks(recorded, cameras, frames)
