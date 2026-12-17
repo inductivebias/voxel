@@ -1,6 +1,7 @@
 """``vxl scout``: fast continuous no-Zarr scout sweep that builds a clipped ScanStrip ROI."""
 
 import asyncio
+import datetime
 import math
 import time
 from collections.abc import Sequence
@@ -13,8 +14,24 @@ from vxl.instrument import Instrument
 from vxl.instrument.config import InstrumentState
 from vxl.instrument.roi_planner import ScoutSample, detect_tissue_samples, format_envelope_ascii, plan_roi_task
 from vxl.instrument.scout import ScoutConfig, run_continuous_scout, write_overview_omezarr
+from vxl.system import StationConfig
 
 _DEFAULT_STATION_HOME = Path.home() / ".voxel"
+
+
+def _default_overview_path() -> Path:
+    """Return a timestamped `.ome.zarr` path under the station store's `scouts/` directory."""
+    station_yaml = _DEFAULT_STATION_HOME / "station.yaml"
+    store_root = _DEFAULT_STATION_HOME / "store"
+    if station_yaml.is_file():
+        try:
+            cfg = StationConfig.load_from_yaml(station_yaml)
+            if cfg.store is not None:
+                store_root = Path(cfg.store)
+        except Exception:
+            pass
+    stamp = datetime.datetime.now(tz=datetime.UTC).strftime("%Y%m%d-%H%M%S")
+    return store_root / "scouts" / f"scout-{stamp}.ome.zarr"
 
 
 def resolve_instrument_home(target: str) -> Path:
@@ -100,9 +117,14 @@ async def _run_scout_async(
         stdout.write(f"Collected {len(samples)} samples.\n")
         stdout.write(format_envelope_ascii(envelope, x_box_um=cfg.x_range_um) + "\n")
 
-        if overview_out is not None:
-            out_zarr = write_overview_omezarr(samples, cfg=cfg, target=overview_out)
-            stdout.write(f"Wrote Neuroglancer overview OME-Zarr: {out_zarr}\n")
+        target_overview = overview_out
+        if target_overview is None:
+            target_overview = _default_overview_path()
+        elif target_overview.is_dir() and not target_overview.name.endswith(".ome.zarr"):
+            stamp = datetime.datetime.now(tz=datetime.UTC).strftime("%Y%m%d-%H%M%S")
+            target_overview = target_overview / f"scout-{stamp}.ome.zarr"
+        out_zarr = write_overview_omezarr(samples, cfg=cfg, target=target_overview)
+        stdout.write(f"Wrote Neuroglancer overview OME-Zarr: {out_zarr}\n")
 
         if save_plan:
             template = LineScan(

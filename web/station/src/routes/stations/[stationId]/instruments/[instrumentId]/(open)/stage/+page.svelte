@@ -5,6 +5,8 @@
   import { formatSpatialValue, getSpatialUnit } from '$lib/core/spatial-units';
   import LinkToggle from '$lib/features/imaging/LinkToggle.svelte';
   import PropertyDivergenceDot from '$lib/features/imaging/PropertyDivergenceDot.svelte';
+  import type { Point } from '$lib/features/stage/geometry';
+  import ScoutNavigator from '$lib/features/stage/ScoutNavigator.svelte';
   import StageGizmo from '$lib/features/stage/StageGizmo.svelte';
   import { deviceHref } from '$lib/navigation';
   import PageHeader from '$lib/shell/PageHeader.svelte';
@@ -37,6 +39,26 @@
   const stage = $derived(instrument.stage);
   const unit = $derived(getSpatialUnit(prefs.spatialUnit.get()));
   let gizmoView = $state<GizmoView>('iso');
+
+  const stageBounds = $derived(stage.bounds(true));
+  const travelBounds = $derived(stage.bounds(false));
+  const xyPosition = $derived.by<Point | null>(() => {
+    const x = stage.x.position?.value;
+    const y = stage.y.position?.value;
+    return x == null || y == null ? null : { x, y };
+  });
+  const xyTarget = $derived.by<Point | null>(() => {
+    const target = stage.target;
+    if (!target || !xyPosition) return null;
+    const x = target.x ?? xyPosition.x;
+    const y = target.y ?? xyPosition.y;
+    return Math.abs(x - xyPosition.x) > 0.5 || Math.abs(y - xyPosition.y) > 0.5 ? { x, y } : null;
+  });
+  const fov = $derived(stage.fov ? { width: stage.fov[0], height: stage.fov[1] } : null);
+
+  function moveXY(point: Point): void {
+    reportFailure(instrument.stage.moveTo({ x: point.x, y: point.y }));
+  }
 
   function reading(value: unknown): string {
     return typeof value === 'number' && Number.isFinite(value) ? Number(value.toPrecision(5)).toString() : '—';
@@ -105,7 +127,20 @@
 
 <PageHeader items={[{ label: 'Stage' }]} />
 <div class="page-body">
-  <div class="grid grid-cols-1 gap-3">
+  <div class="grid grid-cols-1 gap-4">
+    {#if stageBounds}
+      <ScoutNavigator
+        stationId={instrument.stationId}
+        bounds={stageBounds}
+        {travelBounds}
+        orientation={stage.orientation}
+        position={xyPosition}
+        target={xyTarget}
+        {fov}
+        onMove={moveXY}
+      />
+    {/if}
+    <div class="grid grid-cols-1 gap-3">
     {#each AXES as axis (axis)}
       {@const handle = stage.axis(axis)}
       {@const moving = stage.moving(axis)}
@@ -208,6 +243,7 @@
         </div>
       </Section>
     {/each}
+    </div>
   </div>
 </div>
 <div class="h-56 shrink-0 border-t border-line-faint px-4 py-2">

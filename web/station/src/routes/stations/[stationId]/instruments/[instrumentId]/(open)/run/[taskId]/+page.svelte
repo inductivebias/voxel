@@ -172,6 +172,7 @@
   const suggestedDarkFrames = $derived(Math.max(256, zChunkEdge));
   const acquireDarkFrames = $derived(Boolean(task?.acquire_dark_frames));
   const darkFrameCount = $derived(task?.dark_frame_count ?? suggestedDarkFrames);
+  const save2DImage = $derived(task?.save_2d_image ?? true);
 
   function setDarkFrameCount(count: number, context: EditContext = {}): void {
     patchTask({ dark_frame_count: Math.max(1, Math.min(4096, Math.round(count))) }, context);
@@ -702,6 +703,7 @@
             {/if}
           {/each}
           {@render darkFramesField()}
+          {@render save2DImageField()}
           <p class="text-sm text-fg-muted">
             {#if task.scan.z_stack}
               Each X end is exclusive. Complete all Y strips at a Z height, then advance Z by the inclusive plane step.
@@ -1038,9 +1040,23 @@
             />
           </FieldRow>
           {@render darkFramesField()}
+          {@render save2DImageField()}
         </div>
       </Section>
     {/if}
+
+    {#snippet save2DImageField()}
+      <FieldRow label="2D Overview">
+        <label class="flex h-ui-sm items-center gap-2 text-sm whitespace-nowrap text-fg">
+          <Checkbox
+            value={save2DImage}
+            onChange={(checked) => patchTask({ save_2d_image: checked })}
+            {disabled}
+          />
+          Save 2D image
+        </label>
+      </FieldRow>
+    {/snippet}
 
     {#snippet darkFramesField()}
       {@const chunks = suggestedDarkFrames / zChunkEdge}

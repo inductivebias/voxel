@@ -1,6 +1,6 @@
 <script lang="ts">
   import type Konva from 'konva';
-  import { untrack } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { Group } from 'svelte-konva';
 
   import { getPreviewContext, getRegionSelection, getVoxelStation } from '$lib/context.svelte';
@@ -10,11 +10,13 @@
   import { ContextMenu } from '@voxel/kit';
   import { reportFailure } from '@voxel/kit/failures';
   import { displayName } from '@voxel/kit/format';
-  import { Brush, Crosshair, Focus, Fullscreen, Plus, Square } from '@voxel/kit/icons';
+  import { Brush, Crosshair, Focus, Fullscreen, Plus, RefreshCw, Square } from '@voxel/kit/icons';
   import { watchTheme } from '@voxel/kit/style';
 
+  import CentimeterGrid from './CentimeterGrid.svelte';
   import Fov from './Fov.svelte';
   import type { Bounds, Point, Viewport } from './geometry';
+  import Image from './Image.svelte';
   import { Tasks } from './plan';
   import Position from './Position.svelte';
   import Routing from './Routing.svelte';
@@ -184,7 +186,7 @@
     reportFailure(stage.moveTo(clampPosition(point)));
   }
 
-  function handleStageClick(hits: readonly Konva.Shape[], screen: Point): void {
+  function handleStageClick(point: Point, hits: readonly Konva.Shape[], screen: Point): void {
     if (hits.some((hit) => hit.hasName('task-geometry'))) return;
     const tasks = taskTargets(tasksLayer?.destinations(hits) ?? []);
     if (tasks.length === 1) {
@@ -196,6 +198,7 @@
       taskChooser = null;
       editingTaskId = null;
       regionSelection.clear();
+      if (scoutClickToMove) goToPosition(point);
     }
   }
 
@@ -267,6 +270,82 @@
     const barUm = NICE_STEPS.findLast((step) => step <= targetUm) ?? NICE_STEPS[0];
     return { barPx: barUm * scale, label: barUm >= 1000 ? `${barUm / 1000} mm` : `${barUm} µm` };
   }
+
+  interface ScoutRunInfo {
+    id: string;
+    name: string;
+    path: string;
+    shape: [number, number, number, number];
+    bounds: { x: number; y: number; width: number; height: number };
+    z_positions: number[];
+  }
+
+  const SCOUT_COLORS = ['#38bdf8', '#f472b6', '#34d399', '#fbbf24', '#a78bfa'];
+  let scoutRuns = $state<ScoutRunInfo[]>([]);
+  let scoutSelectedIds = $state<string[]>([]);
+  let scoutZMode = $state<'mean' | 'max' | 'slice'>('mean');
+  let scoutZIdx = $state(0);
+  let scoutMaxDim = $state(2048);
+  let scoutVmin = $state(19);
+  let scoutVmax = $state(60);
+  let scoutOpacity = $state(0.85);
+  let scoutClickToMove = $state(false);
+  let scoutOpen = $state(true);
+  let scoutImages = $state<Record<string, { img: HTMLImageElement; rev: number }>>({});
+
+  async function loadScoutRuns(stationId: string) {
+    try {
+      const res = await fetch(`/api/stations/${encodeURIComponent(stationId)}/scouts`);
+      if (!res.ok) return;
+      const list: ScoutRunInfo[] = await res.json();
+      scoutRuns = list;
+      if (scoutSelectedIds.length === 0 && list.length > 0) {
+        scoutSelectedIds = [list[0].id];
+      } else {
+        scoutSelectedIds = scoutSelectedIds.filter((id) => list.some((r) => r.id === id));
+      }
+    } catch {
+      // ignore transient network errors during startup
+    }
+  }
+
+  function toggleScoutRun(id: string) {
+    scoutSelectedIds = scoutSelectedIds.includes(id)
+      ? scoutSelectedIds.filter((item) => item !== id)
+      : [...scoutSelectedIds, id];
+  }
+
+  $effect(() => {
+    const sid = instrument?.stationId;
+    if (sid) void loadScoutRuns(sid);
+  });
+
+  $effect(() => {
+    const sid = instrument?.stationId;
+    if (!sid) return;
+    const ids = scoutSelectedIds;
+    const mode = scoutZMode;
+    const zi = scoutZIdx;
+    const md = scoutMaxDim;
+    const lo = scoutVmin;
+    const hi = scoutVmax;
+    for (const id of ids) {
+      const params = new URLSearchParams({
+        z_mode: mode,
+        z_idx: String(zi),
+        max_dim: String(md),
+        vmin: String(lo),
+        vmax: String(hi)
+      });
+      const el = new globalThis.Image();
+      el.crossOrigin = 'anonymous';
+      el.onload = () => {
+        const prev = scoutImages[id]?.rev ?? 0;
+        scoutImages = { ...scoutImages, [id]: { img: el, rev: prev + 1 } };
+      };
+      el.src = `/api/stations/${encodeURIComponent(sid)}/scouts/${encodeURIComponent(id)}/image?${params}`;
+    }
+  });
 </script>
 
 {#snippet movementAction(label: string, target: Point, preview: (point: Point | null) => void)}
@@ -287,11 +366,82 @@
     orientation={stage.orientation}
     bind:viewport
     bind:marquee={() => regionSelection.bounds, (bounds) => regionSelection.setBounds(bounds)}
-    onstageclick={(_, hits, screen) => handleStageClick(hits, screen)}
+    onstageclick={(point, hits, screen) => handleStageClick(point, hits, screen)}
     onescape={stopEditing}
     onmenuopen={() => (taskChooser = null)}
   >
     {#snippet overlay(view, width, height, cursor)}
+      <div class="absolute top-3 left-3 z-20 flex max-w-72 flex-col gap-1.5 rounded border border-line bg-panel/90 p-2 text-xs shadow-sm backdrop-blur-xs">
+        <div class="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            class="font-medium text-fg hover:underline"
+            onclick={() => (scoutOpen = !scoutOpen)}
+          >
+            Scout Overlays ({scoutRuns.length})
+          </button>
+          <button
+            type="button"
+            class="rounded p-0.5 text-fg-muted hover:bg-element-hover hover:text-fg"
+            title="Refresh scout runs"
+            onclick={() => instrument && void loadScoutRuns(instrument.stationId)}
+          >
+            <RefreshCw class="size-3.5" />
+          </button>
+        </div>
+        {#if scoutOpen}
+          {#if scoutRuns.length === 0}
+            <div class="text-fg-muted">No scout overviews found.</div>
+          {:else}
+            <div class="flex max-h-28 flex-col gap-1 overflow-y-auto">
+              {#each scoutRuns as run, idx (run.id)}
+                <label class="flex cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 hover:bg-element-hover">
+                  <input
+                    type="checkbox"
+                    checked={scoutSelectedIds.includes(run.id)}
+                    onchange={() => toggleScoutRun(run.id)}
+                    class="accent-primary"
+                  />
+                  <span class="size-2 shrink-0 rounded-full" style:background={SCOUT_COLORS[idx % SCOUT_COLORS.length]}></span>
+                  <span class="truncate text-fg" title={run.path}>{run.name}</span>
+                </label>
+              {/each}
+            </div>
+            <div class="grid grid-cols-2 gap-1.5 border-t border-line-faint pt-1.5 text-[11px] text-fg-muted">
+              <label class="flex items-center justify-between gap-1">
+                Z:
+                <select bind:value={scoutZMode} class="rounded border border-line bg-canvas px-1 py-0.5 text-fg">
+                  <option value="mean">Mean</option>
+                  <option value="max">Max</option>
+                  <option value="slice">Slice</option>
+                </select>
+              </label>
+              <label class="flex items-center justify-between gap-1">
+                Dim:
+                <select bind:value={scoutMaxDim} class="rounded border border-line bg-canvas px-1 py-0.5 text-fg">
+                  <option value={2048}>2048</option>
+                  <option value={1024}>1024</option>
+                  <option value={512}>512</option>
+                  <option value={0}>Full</option>
+                </select>
+              </label>
+              <label class="col-span-2 flex items-center gap-1">
+                Contrast:
+                <input type="range" min="0" max="250" bind:value={scoutVmin} class="w-16 accent-primary" title="Black level" />
+                <input type="range" min="5" max="255" bind:value={scoutVmax} class="w-16 accent-primary" title="White level" />
+              </label>
+              <label class="col-span-2 flex items-center gap-1">
+                Opacity:
+                <input type="range" min="0.1" max="1" step="0.05" bind:value={scoutOpacity} class="flex-1 accent-primary" />
+              </label>
+              <label class="col-span-2 flex cursor-pointer items-center gap-1.5 text-fg">
+                <input type="checkbox" bind:checked={scoutClickToMove} class="accent-primary" />
+                Click to move
+              </label>
+            </div>
+          {/if}
+        {/if}
+      </div>
       {#if taskChooser}
         {@const chooserHeight = 29 + taskChooser.tasks.length * 30}
         <div
@@ -450,6 +600,27 @@
         </ContextMenu.Sub>
       {/if}
     {/snippet}
+    <CentimeterGrid />
+    <Group opacity={scoutOpacity}>
+      {#each scoutRuns as run, idx (run.id)}
+        {#if scoutSelectedIds.includes(run.id)}
+          {@const loaded = scoutImages[run.id]}
+          <Image
+            id={`stage-scout-${run.id}`}
+            label={run.name}
+            bounds={{
+              minX: run.bounds.x,
+              maxX: run.bounds.x + run.bounds.width,
+              minY: run.bounds.y,
+              maxY: run.bounds.y + run.bounds.height
+            }}
+            image={loaded?.img}
+            revision={loaded?.rev ?? 0}
+            color={SCOUT_COLORS[idx % SCOUT_COLORS.length]}
+          />
+        {/if}
+      {/each}
+    </Group>
     <RoutingRegions
       regions={routingRegions}
       bind:visible={() => routingRegionsVisible.get(), (value) => routingRegionsVisible.set(value)}

@@ -295,6 +295,7 @@ export interface AcquisitionTask {
   iteration: IterationOrder;
   acquire_dark_frames?: boolean;
   dark_frame_count?: number;
+  save_2d_image?: boolean;
 }
 
 /** Tile acquisition ordering strategy. */
@@ -402,6 +403,7 @@ export interface TaskPatch {
   iteration?: IterationOrder;
   acquire_dark_frames?: boolean;
   dark_frame_count?: number;
+  save_2d_image?: boolean;
 }
 
 // ---- preview control payloads ----

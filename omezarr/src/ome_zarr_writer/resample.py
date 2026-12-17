@@ -873,6 +873,8 @@ class ResampleResult:
     frames_skipped: tuple[int, ...]
     open_slots: int
     open_planes: int
+    image_2d_target: Path | S3Path | None = None
+    overview_target: Path | S3Path | None = None
 
 
 @dataclass(frozen=True)
@@ -946,6 +948,69 @@ def _output_geometry(
     return mapping, UVec3D(z=plane_spacing, y=du, x=dv), origin, 0.0, 0.0
 
 
+def _resample_2d_to_pixel_um(
+    proj: np.ndarray,
+    voxel_yx: tuple[float, float],
+    target_um: float,
+) -> np.ndarray:
+    """Resample a 2D array from ``voxel_yx`` micrometers/pixel to isotropic ``target_um`` pixels."""
+    h, w = proj.shape
+    vy, vx = voxel_yx
+    new_h = max(1, int(round(h * vy / target_um)))
+    new_w = max(1, int(round(w * vx / target_um)))
+    if new_h == h and new_w == w:
+        return proj
+    # Separable 1D interpolation along Y then X in physical micrometer coordinates.
+    src_y = (np.arange(h, dtype=np.float64) + 0.5) * vy
+    dst_y = (np.arange(new_h, dtype=np.float64) + 0.5) * target_um
+    src_x = (np.arange(w, dtype=np.float64) + 0.5) * vx
+    dst_x = (np.arange(new_w, dtype=np.float64) + 0.5) * target_um
+
+    tmp = np.empty((new_h, w), dtype=np.float32)
+    for col in range(w):
+        tmp[:, col] = np.interp(dst_y, src_y, proj[:, col])
+    out = np.empty((new_h, new_w), dtype=np.float32)
+    for row in range(new_h):
+        out[row, :] = np.interp(dst_x, src_x, tmp[row, :])
+    return out
+
+
+def _write_2d_omezarr(
+    proj: np.ndarray,
+    *,
+    storage: Storage,
+    voxel_yx: tuple[float, float],
+    origin_yx: tuple[float, float],
+    config: WriterConfig,
+    backend: ArrayWriter.Backend,
+) -> Path | S3Path | None:
+    """Write a 2D `(1, H, W)` OME-Zarr image with physical `(y, x)` origin and voxel spacing."""
+    h, w = proj.shape
+    ov_config = WriterConfig(
+        volume_shape=UIVec3D(z=1, y=h, x=w),
+        voxel_size=UVec3D(z=1.0, y=voxel_yx[0], x=voxel_yx[1]),
+        voxel_unit=config.voxel_unit,
+        dtype=config.dtype,
+        max_level=config.max_level,
+        downscale_type=config.downscale_type,
+        origin=Vec3D(z=0.0, y=origin_yx[0], x=origin_yx[1]),
+        shear_xz=0.0,
+        shear_yz=0.0,
+        channel_label=config.channel_label,
+        channel_color=config.channel_color,
+    )
+    writer = OMEZarrWriter(backend=backend, slots=MIN_SLOTS)
+    try:
+        writer.begin_stack(ov_config, storage)
+        with writer.new_frame() as frame:
+            np.copyto(frame, proj)
+        target = writer.target
+        writer.end_stack()
+        return target
+    finally:
+        writer.close()
+
+
 def resample_dataset(
     source: Path | S3Path,
     storage: Storage,
@@ -960,6 +1025,10 @@ def resample_dataset(
     slots: int = MIN_SLOTS,
     backend: ArrayWriter.Backend = ArrayWriter.Backend.TS,
     source_store: S3Store | None = None,
+    image_2d_storage: Storage | None = None,
+    overview_storage: Storage | None = None,
+    overview_pixel_um: float = 1.0,
+    overview_drop_axis: Literal["z", "y", "x"] = "z",
 ) -> ResampleResult:
     """Stream S1 frames from `source` onto the TTL planes and write C1 to `storage`.
 
@@ -1017,6 +1086,12 @@ def resample_dataset(
     reader = TSArrayReader(source / "0", store=source_store)
     writer = OMEZarrWriter(backend=backend, slots=slots)
 
+    want_2d = image_2d_storage is not None or overview_storage is not None
+    sum_xy = np.zeros((out_h, out_w), dtype=np.float64) if (want_2d and overview_drop_axis == "z") else None
+    strip_cols = np.zeros((out_h, n_out), dtype=np.float32) if (want_2d and overview_drop_axis == "x") else None
+    strip_rows = np.zeros((n_out, out_w), dtype=np.float32) if (want_2d and overview_drop_axis == "y") else None
+    plane_idx = 0
+
     def frames() -> Iterator[tuple[int, np.ndarray]]:
         for indices, slab in _timed_slabs(reader, resampler.timed):
             yield from zip(indices.tolist(), slab, strict=True)
@@ -1026,12 +1101,65 @@ def resample_dataset(
         for plane in resampler.planes(frames()):
             with writer.new_frame() as frame:
                 np.copyto(frame, plane)
+            if sum_xy is not None:
+                sum_xy += plane
+            elif strip_cols is not None:
+                strip_cols[:, plane_idx] = np.mean(plane, axis=1, dtype=np.float32)
+            elif strip_rows is not None:
+                strip_rows[plane_idx, :] = np.mean(plane, axis=0, dtype=np.float32)
+            plane_idx += 1
         target = writer.target
         writer.end_stack()
     finally:
         writer.close()
     if target is None:
         raise RuntimeError("OMEZarrWriter did not expose a target path")
+
+    image_2d_target: Path | S3Path | None = None
+    overview_target: Path | S3Path | None = None
+    if want_2d:
+        if sum_xy is not None:
+            proj_f = (sum_xy / max(1, plane_idx)).astype(np.float32)
+            voxel_2d = (float(voxel.y), float(voxel.x))
+            origin_2d = (float(origin.y), float(origin.x))
+        elif strip_cols is not None:
+            proj_f = strip_cols
+            voxel_2d = (float(voxel.y), float(voxel.z))
+            origin_2d = (float(origin.y), float(origin.z))
+        elif strip_rows is not None:
+            proj_f = strip_rows
+            voxel_2d = (float(voxel.z), float(voxel.x))
+            origin_2d = (float(origin.z), float(origin.x))
+        else:
+            raise ValueError(f"Unsupported overview_drop_axis: {overview_drop_axis!r}")
+
+        def _cast_proj(arr: np.ndarray) -> np.ndarray:
+            if meta.dtype.dtype == np.uint8:
+                return np.clip(np.round(arr), 0, 255).astype(np.uint8)
+            if meta.dtype.dtype == np.uint16:
+                return np.clip(np.round(arr), 0, 65535).astype(np.uint16)
+            return arr.astype(meta.dtype.dtype)
+
+        if image_2d_storage is not None:
+            image_2d_target = _write_2d_omezarr(
+                _cast_proj(proj_f),
+                storage=image_2d_storage,
+                voxel_yx=voxel_2d,
+                origin_yx=origin_2d,
+                config=config,
+                backend=backend,
+            )
+        if overview_storage is not None:
+            ov_arr = _resample_2d_to_pixel_um(proj_f, voxel_2d, overview_pixel_um)
+            overview_target = _write_2d_omezarr(
+                _cast_proj(ov_arr),
+                storage=overview_storage,
+                voxel_yx=(overview_pixel_um, overview_pixel_um),
+                origin_yx=origin_2d,
+                config=config,
+                backend=backend,
+            )
+
     accumulator = resampler.accumulator
     return ResampleResult(
         target=target,
@@ -1041,6 +1169,8 @@ def resample_dataset(
         frames_skipped=resampler.frames_skipped,
         open_slots=accumulator.n_slots,
         open_planes=accumulator.open_planes,
+        image_2d_target=image_2d_target,
+        overview_target=overview_target,
     )
 
 

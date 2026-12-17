@@ -59,6 +59,7 @@ class FreeRunPass:
     free_run: Mapping[str, Any]
     time_model: TimeModel
     cameras: dict[str, CameraEvents]
+    scan_axis: str = "z"
 
     @property
     def ttl_s(self) -> np.ndarray:
@@ -138,7 +139,8 @@ def load_free_run_pass(directory: Path) -> FreeRunPass:
             calibration_source=str(calibration.get("source", "nominal")),
         )
     model = time_model(ttl_s, arrays.get("encoder_t_s"), arrays.get("encoder_um"), direction=direction)
-    return FreeRunPass(directory=directory, free_run=free_run, time_model=model, cameras=cameras)
+    scan_axis = str(record.get("line_scan", {}).get("axis") or free_run.get("scan_axis") or "z")
+    return FreeRunPass(directory=directory, free_run=free_run, time_model=model, cameras=cameras, scan_axis=scan_axis)
 
 
 def _planes_with_gaps(coverage: np.ndarray) -> list[int]:
@@ -187,6 +189,7 @@ def resample_pass(
             readout_order=camera.readout_order,
         )
         source = directory / f"{camera.channel}.ome.zarr"
+        save_2d = bool(scan.free_run.get("save_2d_image", True))
         result = resample_dataset(
             source,
             Local(target=out_dir / camera.channel),
@@ -197,6 +200,10 @@ def resample_pass(
             sheet_angle_deg=sheet_angle_deg,
             voxel_size_yx=voxel_size_yx,
             cval=cval,
+            image_2d_storage=Local(target=out_dir / f"{camera.channel}.2d") if save_2d else None,
+            overview_storage=Local(target=out_dir / f"{camera.channel}.overview") if save_2d else None,
+            overview_pixel_um=1.0,
+            overview_drop_axis=("x" if scan.scan_axis == "x" else "z"),
         )
         target = Path(result.target)
         gaps = _planes_with_gaps(result.coverage)
@@ -204,6 +211,8 @@ def resample_pass(
         np.savez(out_dir / f"{camera.channel}.coverage.npz", coverage=result.coverage.astype(np.float32))
         record = {
             "source": str(source),
+            "image_2d": str(result.image_2d_target) if result.image_2d_target is not None else None,
+            "overview": str(result.overview_target) if result.overview_target is not None else None,
             "scan_json": str(directory / "scan.json"),
             "camera_id": camera_id,
             "channel": camera.channel,

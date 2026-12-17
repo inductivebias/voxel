@@ -459,6 +459,7 @@ class AcquisitionTask(FrozenModel):
     iteration: IterationOrder = IterationOrder.POSITION_MAJOR
     acquire_dark_frames: bool = False
     dark_frame_count: int = Field(default=256, ge=1, le=4096)
+    save_2d_image: bool = True
 
     @model_validator(mode="after")
     def _check_line_scan(self) -> Self:
@@ -486,6 +487,7 @@ class TaskPatch(Patch):
     iteration: IterationOrder | None = None
     acquire_dark_frames: bool | None = None
     dark_frame_count: Annotated[int, Field(ge=1, le=4096)] | None = None
+    save_2d_image: bool | None = None
 
 
 class WriterPatch(Patch):
