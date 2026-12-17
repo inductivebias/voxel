@@ -11,10 +11,11 @@ from uuid import UUID
 
 from .check import run_check
 from .node import serve as serve_node
+from .resample import run_resample
 from .station import import_catalog
 from .station import initialize as initialize_station
 
-_COMMANDS = {"check", "serve", "web", "qt", "node", "station"}
+_COMMANDS = {"check", "serve", "web", "qt", "node", "station", "resample"}
 _DEFAULT_HOST = "127.0.0.1"
 
 
@@ -49,6 +50,23 @@ def build_parser() -> argparse.ArgumentParser:
         "import-catalog",
         help="import the legacy file catalog into records.sqlite3 without modifying its files",
     )
+
+    resample = commands.add_parser("resample", help="resample a stored free-run pass onto its stage planes")
+    resample.add_argument("pass_dir", type=Path, help="pass directory holding scan.json and the S1 datasets")
+    resample.add_argument("--output", "-o", type=Path, help="output directory (default: <pass_dir>/resampled)")
+    resample.add_argument(
+        "--camera", action="append", default=[], dest="cameras", help="camera id to resample (repeatable; default all)"
+    )
+    resample.add_argument(
+        "--frame", choices=["stage", "camera"], dest="output_frame", help="C1 frame (default: the pass's output_frame)"
+    )
+    resample.add_argument(
+        "--angle-deg", type=float, dest="sheet_angle_deg", help="sheet angle to the motion (default: S1 shear affine)"
+    )
+    resample.add_argument(
+        "--voxel-size", type=float, nargs=2, metavar=("Y", "X"), help="stage-frame C1 row and column size (um)"
+    )
+    resample.add_argument("--cval", type=float, default=0.0, help="value for voxels no exposure observed")
     return parser
 
 
@@ -114,6 +132,19 @@ def run(
         if args.station_command == "import-catalog":
             return import_catalog(output=output, errors=errors)
         raise AssertionError(f"Unhandled station command: {args.station_command}")
+
+    if args.command == "resample":
+        return run_resample(
+            args.pass_dir,
+            output=args.output,
+            cameras=args.cameras,
+            output_frame=args.output_frame,
+            sheet_angle_deg=args.sheet_angle_deg,
+            voxel_size_yx=tuple(args.voxel_size) if args.voxel_size else None,
+            cval=args.cval,
+            stdout=output,
+            stderr=errors,
+        )
 
     raise AssertionError(f"Unhandled command: {args.command}")
 
