@@ -29,14 +29,14 @@ class ScoutConfig:
 
     x_range_um: tuple[float, float] = (20000.0, 130000.0)
     y_range_um: tuple[float, float] = (20000.0, 82000.0)
-    y_step_um: float = 2000.0
+    y_step_um: float = 4000.0
     coarse_y_step_um: float = 6000.0
     edge_band_um: float = 5000.0
     adaptive: bool = False
     z_positions_um: tuple[float, ...] = (16000.0, 16620.4)
-    speed_um_s: float = 25000.0
-    acceleration_um_s2: float = 30000.0
-    ramp_margin_um: float = 8000.0
+    speed_um_s: float = 15000.0
+    acceleration_um_s2: float = 10000.0
+    ramp_margin_um: float = 12000.0
     snr_threshold: float = 8.0
     min_delta: float = 5.0
     min_run_length: int = 3
