@@ -87,6 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
     scout.add_argument("--task-id", default="scout-roi", help="task id to save into state.json")
     scout.add_argument("--spacing", type=float, default=4.0, help="planned ROI X spacing (um)")
     scout.add_argument("--dwell-ms", type=float, default=2.5, help="planned ROI dwell time (ms)")
+    scout.add_argument("--overview-out", type=Path, help="optional OME-Zarr path for Neuroglancer 3D navigation")
     return parser
 
 
@@ -182,6 +183,7 @@ def run(
             task_id=args.task_id,
             spacing=args.spacing,
             dwell_ms=args.dwell_ms,
+            overview_out=args.overview_out,
             stdout=output,
             stderr=errors,
         )

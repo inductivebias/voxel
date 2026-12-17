@@ -1,16 +1,18 @@
 """``vxl scout``: fast continuous no-Zarr scout sweep that builds a clipped ScanStrip ROI."""
 
 import asyncio
+import math
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
 
-from vxl_records import LineScan, VoxelRecords
+from vxl_records import LineScan, SQLiteRecords
 
 from vxl.instrument import Instrument
 from vxl.instrument.config import InstrumentState
-from vxl.instrument.roi_planner import format_envelope_ascii, plan_roi_task
-from vxl.instrument.scout import ScoutConfig, run_continuous_scout
+from vxl.instrument.roi_planner import ScoutSample, detect_tissue_samples, format_envelope_ascii, plan_roi_task
+from vxl.instrument.scout import ScoutConfig, run_continuous_scout, write_overview_omezarr
 
 _DEFAULT_STATION_HOME = Path.home() / ".voxel"
 
@@ -36,32 +38,71 @@ async def _run_scout_async(
     task_id: str,
     spacing_um: float,
     dwell_time_ms: float,
+    overview_out: Path | None,
     stdout: TextIO,
 ) -> int:
-    records = VoxelRecords(_DEFAULT_STATION_HOME / "records.sqlite3")
-    inst = Instrument.load(home, records=records)
+    records = SQLiteRecords(_DEFAULT_STATION_HOME / "records.sqlite3", resolve_root=lambda spec: Path(spec.path))
+    inst = Instrument.from_path(home, records=records)
     await inst.open()
     try:
-        state = inst.state
+        state = inst.state.value
         chosen_profile = profile_id or next(iter(state.imaging.profiles))
         if chosen_profile not in state.imaging.profiles:
             raise ValueError(f"Unknown profile {chosen_profile!r}; available: {sorted(state.imaging.profiles)}")
         await inst.set_active_profile(chosen_profile)
         profile = state.imaging.profiles[chosen_profile]
-        camera_id = next(iter(inst.hal.cameras))
+        camera_id = next(iter(inst._hal.cameras))
         for ch_id in profile.channels:
             camera_id = state.imaging.channels[ch_id].detection
             break
-        camera = inst.hal.cameras[camera_id]
-        lasers = [inst.hal.lasers[lid] for lid in profile.lasers]
+        camera = inst._hal.cameras[camera_id]
+        lasers = inst._profile_lasers(profile)
+        for ch in lasers:
+            await ch.prepare_laser(profile.lasers[ch.uid])
 
         stdout.write(
             f"Scouting {home.name} (profile={chosen_profile}, camera={camera_id}, "
             f"x={cfg.x_range_um}, y={cfg.y_range_um} step={cfg.y_step_um}, z={cfg.z_positions_um})...\n"
         )
-        samples, envelope = await run_continuous_scout(stage=inst.hal.stage, camera=camera, lasers=lasers, cfg=cfg)
+        stdout.flush()
+        t_start = time.monotonic()
+        x_lo, x_hi = cfg.x_range_um
+        x_span = max(x_hi - x_lo, 1.0)
+        bar_w = 36
+
+        def _on_row(idx: int, total: int, y_um: float, z_um: float, row_samples: list[ScoutSample]) -> None:
+            elapsed = time.monotonic() - t_start
+            mm, ss = divmod(int(elapsed), 60)
+            hits = detect_tissue_samples(
+                row_samples,
+                snr_threshold=cfg.snr_threshold,
+                min_delta=cfg.min_delta,
+                min_run_length=cfg.min_run_length,
+            )
+            if hits:
+                xs = min(s.x_um for s in hits)
+                xe = max(s.x_um for s in hits)
+                i0 = max(0, min(bar_w - 1, int((xs - x_lo) / x_span * bar_w)))
+                i1 = max(i0 + 1, min(bar_w, int(math.ceil((xe - x_lo) / x_span * bar_w))))
+                bar = "." * i0 + "#" * (i1 - i0) + "." * (bar_w - i1)
+            else:
+                bar = "." * bar_w
+            stdout.write(f"  [{mm:02d}:{ss:02d}] {idx:2d}/{total} y={y_um/1e3:4.1f} z={z_um/1e3:4.1f} | {bar}\n")
+            stdout.flush()
+
+        samples, envelope = await run_continuous_scout(
+            stage=inst._hal.stage,
+            camera=camera,
+            lasers=lasers,
+            cfg=cfg,
+            on_row=_on_row,
+        )
         stdout.write(f"Collected {len(samples)} samples.\n")
         stdout.write(format_envelope_ascii(envelope, x_box_um=cfg.x_range_um) + "\n")
+
+        if overview_out is not None:
+            out_zarr = write_overview_omezarr(samples, cfg=cfg, target=overview_out)
+            stdout.write(f"Wrote Neuroglancer overview OME-Zarr: {out_zarr}\n")
 
         if save_plan:
             template = LineScan(
@@ -103,6 +144,7 @@ def run_scout(
     task_id: str = "scout-roi",
     spacing: float = 4.0,
     dwell_ms: float = 2.5,
+    overview_out: Path | None = None,
     stdout: TextIO,
     stderr: TextIO,
 ) -> int:
@@ -128,6 +170,7 @@ def run_scout(
                 task_id=task_id,
                 spacing_um=spacing,
                 dwell_time_ms=dwell_ms,
+                overview_out=overview_out,
                 stdout=stdout,
             )
         )

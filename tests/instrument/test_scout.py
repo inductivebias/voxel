@@ -1,12 +1,14 @@
 """Unit tests for the continuous no-Zarr scout runner."""
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+import tensorstore as ts
 
-from vxl.instrument.scout import ScoutConfig, run_continuous_scout
+from vxl.instrument.scout import ScoutConfig, run_continuous_scout, write_overview_omezarr
 
 
 class _FakeSignal:
@@ -17,9 +19,11 @@ class _FakeSignal:
         self._cb = cb
         return lambda: setattr(self, "_cb", None)
 
-    def emit(self, frame: np.ndarray) -> None:
+    async def emit(self, frame: np.ndarray) -> None:
         if self._cb is not None:
-            self._cb(frame)
+            res = self._cb(frame)
+            if hasattr(res, "__await__"):
+                await res
 
 
 class _FakeAxis:
@@ -68,7 +72,7 @@ class _FakeXAxis(_FakeAxis):
                 frame = np.full((16, 16), 20, dtype=np.uint8)
                 if 3 <= i <= 6:
                     frame[4:12, 4:12] = 90
-                self._camera.preview_frames.emit(frame)
+                await self._camera.preview_frames.emit(frame)
 
 
 class _FakeCamera:
@@ -98,7 +102,7 @@ class _FakeLaser:
 
 
 @pytest.mark.asyncio
-async def test_run_continuous_scout_serpentine_no_restart() -> None:
+async def test_run_continuous_scout_serpentine_no_restart(tmp_path: Path) -> None:
     cam = _FakeCamera()
     stage = _FakeStage(cam)
     laser = _FakeLaser()
@@ -111,7 +115,14 @@ async def test_run_continuous_scout_serpentine_no_restart() -> None:
         ramp_margin_um=0.0,
         min_run_length=2,
     )
-    samples, env = await run_continuous_scout(stage=stage, camera=cam, lasers=[laser], cfg=cfg)
+    rows_seen: list[int] = []
+    samples, env = await run_continuous_scout(
+        stage=stage,
+        camera=cam,
+        lasers=[laser],
+        cfg=cfg,
+        on_row=lambda idx, _total, _y, _z, _rs: rows_seen.append(idx),
+    )
 
     # Preview & laser enabled/disabled exactly once across all 3 serpentine rows
     assert cam.started == 1
@@ -119,5 +130,11 @@ async def test_run_continuous_scout_serpentine_no_restart() -> None:
     assert laser.enabled == 1
     assert laser.disabled == 1
     assert stage.x.speed == 5000.0  # restored
+    assert rows_seen == [1, 2, 3]
     assert len(samples) == 30
     assert env.y_positions_um == (20000.0, 23000.0, 26000.0)
+
+    out_zarr = write_overview_omezarr(samples, cfg=cfg, target=tmp_path / "overview", x_step_um=1000.0)
+    assert (out_zarr / "zarr.json").exists()
+    arr = ts.open({"driver": "zarr3", "kvstore": {"driver": "file", "path": str(out_zarr / "0")}}).result()
+    assert arr.shape == (1, 1, 3, 110)
