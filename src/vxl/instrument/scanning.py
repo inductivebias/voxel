@@ -29,6 +29,23 @@ _MIN_DIVIDER = 4
 
 
 @dataclass(frozen=True)
+class FreeRunPlan:
+    """The free-run part of a pass: plane grid, dwell, and the frame bound for each camera's writer."""
+
+    plane_spacing: float
+    """Same length unit as ``ContinuousPass.speed``'s numerator; whole encoder edges."""
+    dwell_time_s: float
+    n_planes: int
+    """TTL intervals inside the window."""
+    max_frames: dict[str, int]
+    """Per camera id: frame bound for the S1 writer."""
+    ttl_division: EdgeDivision
+    """Encoder edges per stage TTL."""
+    warnings: tuple[str, ...] = ()
+    """Non-fatal planning findings, such as a dwell under two frame periods."""
+
+
+@dataclass(frozen=True)
 class ContinuousPass:
     """Where one pass starts and ends, how fast it moves, and how the generator divides the encoder."""
 
@@ -40,6 +57,7 @@ class ContinuousPass:
     """Bounds of the first exposure's position: after ``initial_delay`` edges from an unknown phase."""
     timeout_s: float
     window: tuple[float, float] | None = None
+    free_run: FreeRunPlan | None = None
 
 
 def _shortened_filter_s(configured: float, limit: float) -> float:
@@ -179,7 +197,7 @@ def plan_continuous_pass(
     )
 
 
-__all__ = ["ContinuousPass", "plan_continuous_pass"]
+__all__ = ["ContinuousPass", "FreeRunPlan", "plan_continuous_pass"]
 
 
 def _window_plan(

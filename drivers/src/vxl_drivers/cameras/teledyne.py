@@ -777,6 +777,7 @@ class Kinetix(Camera):
         self._live_layout: tuple[tuple[int, ...], np.dtype] | None = None
         self._frames_grabbed = 0
         self._last_delivered = 0
+        self._last_frame_number: int | None = None
         self._dropped_frames = 0
         self._measured_fps = 0.0
 
@@ -1040,6 +1041,7 @@ class Kinetix(Camera):
         self._running = True
         self._frames_grabbed = 0
         self._last_delivered = 0
+        self._last_frame_number = None
         self._dropped_frames = 0
         self._measured_fps = 0.0
         self.log.debug(
@@ -1100,8 +1102,15 @@ class Kinetix(Camera):
 
         with self._lock:
             self._frames_grabbed += 1
+            self._last_frame_number = delivered
             self._dropped_frames = max(0, delivered - self._frames_grabbed)
             self._measured_fps = fps
+
+    @property
+    def last_frame_number(self) -> int | None:
+        """PVCAM's delivery counter for the last grabbed frame (reset to count from 1 at start)."""
+        with self._lock:
+            return self._last_frame_number
 
     def stop(self) -> None:
         with self._lock:

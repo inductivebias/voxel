@@ -1,4 +1,4 @@
-from .base import Camera, CameraController, CameraMode, CaptureState, SensorROI, StorageStatus
+from .base import Camera, CameraController, CameraMode, CaptureState, FrameNumbers, SensorROI, StorageStatus
 from .handle import CameraHandle
 
 __all__ = [
@@ -7,6 +7,7 @@ __all__ = [
     "CameraHandle",
     "CameraMode",
     "CaptureState",
+    "FrameNumbers",
     "SensorROI",
     "StorageStatus",
 ]

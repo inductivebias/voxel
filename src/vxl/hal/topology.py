@@ -178,6 +178,20 @@ class ContinuousScan(FrozenModel):
     speed_tolerance: float = Field(
         default=0.05, ge=0, lt=1, description="Fraction by which the axis may run faster than the planned speed"
     )
+    mode: Literal["triggered", "free_run"] = Field(
+        default="triggered",
+        description="triggered: encoder edges trigger each frame; free_run: cameras free-run and are time-tagged",
+    )
+    ttl_line: str | None = Field(
+        default=None, description="Recorder DI line carrying the stage TTL; None records virtual TTLs only"
+    )
+    camera_sync: Literal["independent", "camera_1_leads"] = Field(
+        default="independent",
+        description="Free-run only: each camera on its own timer, or the first camera triggering the others",
+    )
+    stop_on_frame_drop: bool = Field(
+        default=False, description="Free-run only: fail the pass at the first dropped frame instead of recording it"
+    )
 
 
 class HardwareTopology(RigConfig, frozen=True):
