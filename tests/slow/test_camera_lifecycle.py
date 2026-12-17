@@ -113,3 +113,48 @@ async def test_simulated_camera_stack_writes_v06_metadata_and_deskews(tmp_path: 
     assert deskewed_meta.volume_shape.x == expected_w
     assert deskewed_meta.volume_shape.y == 64
     assert deskewed_meta.volume_shape.z == 8
+
+
+async def test_free_running_batch_records_frame_numbers_and_stops_on_request(tmp_path: Path) -> None:
+    camera = SimulatedCamera(
+        "free-run-camera",
+        frame_source={"pattern": "gradient_x", "sensor_size_px": "64,64"},
+        start_delay_s=0,
+        stop_delay_s=0,
+        lost_frame_numbers=[3, 6],
+    )
+    camera.exposure_time_ms = 5
+    controller = CameraController(camera, system=System(store=tmp_path, scratch=tmp_path / "scratch"))
+
+    async def wait_state(target_state: CaptureState) -> None:
+        async with asyncio.timeout(15):
+            while await controller.capture_state() is not target_state:  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+
+    try:
+        await controller.open_stack(
+            num_frames=1000,
+            z_step=1,
+            magnification=1,
+            storage=StorageSpec(path=PurePosixPath("free_run")),
+            subpath=PurePosixPath("stack"),
+            settings=WriterSettings(max_level=ScaleLevel.L0),
+        )
+        await controller.begin_batch(1000, trigger_mode=TriggerMode.OFF)
+        async with asyncio.timeout(15):
+            while await controller.captured_frames() < 8:  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+        await controller.stop_batch()
+        await wait_state(CaptureState.DONE)
+
+        numbers = await controller.frame_numbers()
+        assert numbers.source == "camera"
+        delivered = await controller.captured_frames()
+        assert 8 <= delivered < 1000, "the batch ended at the request, short of its bound"
+        assert len(numbers.numbers) == delivered
+        assert numbers.numbers[:6] == [1, 2, 4, 5, 7, 8], "lost exposures keep their numbers"
+        assert await controller.dropped_frames() == 2
+        await controller.close_stack()
+        await wait_state(CaptureState.CLOSED)
+    finally:
+        await controller.close()

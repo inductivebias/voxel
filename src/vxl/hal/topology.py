@@ -199,6 +199,9 @@ class ContinuousScan(FrozenModel):
         description="Free-run camera timing: each camera on its own timer, or camera 1's exposure output "
         "triggering the others",
     )
+    stop_on_frame_drop: bool = Field(
+        default=False, description="Free-run only: fail the pass at the first dropped frame instead of recording it"
+    )
 
 
 class HardwareTopology(RigConfig, frozen=True):

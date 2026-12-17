@@ -4,6 +4,10 @@
 rising edges on another. The hardware-timed DI engine's sample clock paces every
 counter, so all inputs share sample indices; a worker thread drains aligned blocks
 while the pass runs.
+
+A triggered pass feeds the blocks to a ``PassAssociator``; a free-run pass feeds them,
+with the DI line levels, to a ``FreeRunTracker``. Both own all of the pass logic, so
+this module only configures, reads, and releases the NI tasks.
 """
 
 import contextlib
@@ -26,6 +30,7 @@ from vxl.devices.daq.hub_ni import NiDaqmx
 from vxl.devices.daq.hub_ni.resources import NiTaskLease
 
 from .base import PassAssociator, PositionRecorder, RecordedPass, RecorderArm
+from .free_run import FreeRunArm, FreeRunRecording, FreeRunTracker
 
 # The drain worker reads once a block of this duration is available on every input.
 _BLOCK_S = 0.02
@@ -90,16 +95,20 @@ class _Pass:
     failed stop or close keeps its handle and the lease for a retry.
     """
 
-    def __init__(self, uid: str, lease: NiTaskLease, *, block_samples: int, rate_hz: float) -> None:
+    def __init__(
+        self, uid: str, lease: NiTaskLease, *, block_samples: int, rate_hz: float, line_names: Sequence[str]
+    ) -> None:
         self._uid = uid
         self.lease = lease
+        # Configured names of the DI lines, in the lease's (and the DI task's) order.
+        self._line_names = tuple(line_names)
         self._block_samples = block_samples
         self._poll_s = block_samples / rate_hz / 2
         self.tasks: dict[str, NiTask] = {}
         self.position: NiTask | None = None
         self.edges: dict[str, NiTask] = {}
         self.clock: NiTask | None = None
-        self.associator: PassAssociator | None = None
+        self.associator: PassAssociator | FreeRunTracker | None = None
         self.readback: dict[str, Any] = {}
         self._started: set[str] = set()
         self._position_read: _Read | None = None
@@ -142,8 +151,8 @@ class _Pass:
         with self._read_lock, self._state_lock:
             self._associator().mark_motion(self._acquired())
 
-    def finish(self, timeout_s: float) -> RecordedPass:
-        """Stop the clock, drain the remaining samples, close everything, and associate."""
+    def finish(self, timeout_s: float) -> PassAssociator | FreeRunTracker:
+        """Stop the clock, drain the remaining samples, close everything, and return the filled sink."""
         if self._closed:
             raise RuntimeError(f"{self._uid}: an earlier cleanup failed; abort() retries it")
         self._stop.set()
@@ -164,7 +173,7 @@ class _Pass:
             failure.add_note(f"Cleanup also failed; abort() retries it: {cleanup_error}")
         if failure is not None:
             raise failure
-        return self._associator().result(self.readback, validate=False)
+        return self._associator()
 
     def abort(self) -> None:
         self._stop.set()
@@ -203,7 +212,7 @@ class _Pass:
             self.tasks[role].stop()
             self._started.discard(role)
 
-    def _associator(self) -> PassAssociator:
+    def _associator(self) -> PassAssociator | FreeRunTracker:
         if self.associator is None:
             raise RuntimeError("The recorder pass has no associator")
         return self.associator
@@ -245,14 +254,22 @@ class _Pass:
         Any failure leaves the inputs on different sample indices, so it ends the pass.
         """
         try:
-            positions, counts = self._read_aligned(samples, include_clock=include_clock)
+            positions, counts, digital = self._read_aligned(samples, include_clock=include_clock)
             with self._state_lock:
-                self._associator().add_block(positions, counts)
+                sink = self._associator()
+                if isinstance(sink, FreeRunTracker):
+                    if digital is None:
+                        raise RuntimeError("a free-run read needs the DI line levels")  # noqa: TRY301 - recorded as the pass failure.
+                    sink.add_block(positions, counts, dict(zip(self._line_names, digital, strict=True)))
+                else:
+                    sink.add_block(positions, counts)
         except BaseException as error:
             self._failure = error
             raise
 
-    def _read_aligned(self, samples: int, *, include_clock: bool) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    def _read_aligned(
+        self, samples: int, *, include_clock: bool
+    ) -> tuple[np.ndarray, dict[str, np.ndarray], np.ndarray | None]:
         if self._position_read is None or self._clock_read is None:
             raise RuntimeError("read before the recorder tasks were started")
         deadline = time.monotonic() + _READ_TIMEOUT_S
@@ -269,7 +286,8 @@ class _Pass:
                 raise TimeoutError(f"Timed out reading {samples} aligned samples")
             if (count := read(data, number_of_samples_per_channel=samples, timeout=remaining)) != samples:
                 raise RuntimeError(f"Short read of {count} of {samples} samples")
-        if digital is not None:
+        # A free-run pass keeps its TTL line itself; per-transition readback would duplicate it.
+        if digital is not None and not isinstance(self._associator(), FreeRunTracker):
             start = self._associator().samples
             rate = self.readback["sample_rate_hz"]
             for path, values in zip(self.lease.di_paths, digital, strict=True):
@@ -292,7 +310,7 @@ class _Pass:
                         self.readback["digital_events_truncated"] = True
                 self._digital_last[path] = int(values[-1])
             self.readback["digital_events"] = self._digital_events
-        return positions, counts
+        return positions, counts, digital
 
 
 def _describe_failure(error: BaseException) -> str:
@@ -347,10 +365,22 @@ class NiPositionRecorder(PositionRecorder):
         self._pass: _Pass | None = None
 
     @property
+    def sample_rate_hz(self) -> float:
+        return self._rate_hz
+
+    @property
     def is_recording(self) -> bool:
         return self._pass is not None
 
     def arm(self, request: RecorderArm) -> None:
+        self._arm(request)
+
+    def arm_free_run(self, request: FreeRunArm) -> None:
+        if request.ttl_line is not None and request.ttl_line not in self._clock_lines:
+            raise ValueError(f"{self.uid}: TTL line '{request.ttl_line}' is not one of the clock lines")
+        self._arm(request)
+
+    def _arm(self, request: RecorderArm | FreeRunArm) -> None:
         if self._pass is not None:
             raise RuntimeError(f"{self.uid}: a pass is already recording; finish or abort it first")
         lease = self._hub.reserve_input_task(
@@ -359,7 +389,9 @@ class NiPositionRecorder(PositionRecorder):
             timed_di_lines=self._clock_lines,
             input_pfis=(self.encoder_a, self._encoder_b, *self._markers.values()),
         )
-        recording = _Pass(self.uid, lease, block_samples=self._block_samples, rate_hz=self._rate_hz)
+        recording = _Pass(
+            self.uid, lease, block_samples=self._block_samples, rate_hz=self._rate_hz, line_names=self._clock_lines
+        )
         try:
             self._configure(recording, request)
             recording.start()
@@ -378,11 +410,29 @@ class NiPositionRecorder(PositionRecorder):
 
     def finish(self, timeout_s: float) -> RecordedPass:
         recording = self._require_pass()
+        if not isinstance(recording.associator, PassAssociator):
+            raise RuntimeError(f"{self.uid}: the armed pass is a free-run pass; call finish_free_run()")
         try:
-            return recording.finish(timeout_s)
+            sink = recording.finish(timeout_s)
         finally:
             if recording.closed:
                 self._pass = None
+        if not isinstance(sink, PassAssociator):
+            raise TypeError("the triggered pass lost its associator")
+        return sink.result(recording.readback, validate=False)
+
+    def finish_free_run(self, timeout_s: float) -> FreeRunRecording:
+        recording = self._require_pass()
+        if not isinstance(recording.associator, FreeRunTracker):
+            raise RuntimeError(f"{self.uid}: the armed pass is a triggered pass; call finish()")
+        try:
+            sink = recording.finish(timeout_s)
+        finally:
+            if recording.closed:
+                self._pass = None
+        if not isinstance(sink, FreeRunTracker):
+            raise TypeError("the free-run pass lost its tracker")
+        return sink.result(recording.readback)
 
     def abort(self) -> None:
         if self._pass is None:
@@ -395,7 +445,7 @@ class NiPositionRecorder(PositionRecorder):
             raise RuntimeError(f"{self.uid}: no pass is recording; call arm() first")
         return self._pass
 
-    def _configure(self, recording: _Pass, request: RecorderArm) -> None:
+    def _configure(self, recording: _Pass, request: RecorderArm | FreeRunArm) -> None:
         """Create and commit every task, verify the readbacks, and build the associator."""
         requested_filter_s = self.filter_s if request.filter_s is None else request.filter_s
         lease = recording.lease
@@ -476,9 +526,19 @@ class NiPositionRecorder(PositionRecorder):
             f"Encoder edge spacing readback {edge_spacing} does not match {request.edge_spacing}",
         )
 
-        recording.associator = PassAssociator(
-            request, list(self._markers), rate_hz=rate_hz, filter_s=filter_s, filter_clock_s=filter_clock_s
-        )
+        if isinstance(request, FreeRunArm):
+            recording.associator = FreeRunTracker(
+                request,
+                list(self._markers),
+                rate_hz=rate_hz,
+                filter_s=filter_s,
+                filter_clock_s=filter_clock_s,
+                lines=self._clock_lines,
+            )
+        else:
+            recording.associator = PassAssociator(
+                request, list(self._markers), rate_hz=rate_hz, filter_s=filter_s, filter_clock_s=filter_clock_s
+            )
         recording.readback = {
             "device": self._hub.device_name,
             "sample_rate_hz": rate_hz,

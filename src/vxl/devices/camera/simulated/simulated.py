@@ -1,6 +1,6 @@
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from random import randint
 from typing import ClassVar, cast, final
 
@@ -61,6 +61,7 @@ class SimulatedCamera(Camera):
         buffer_size_frames: int = 16,
         buffer_fill_range_percent: tuple[float, float] = (50.0, 75.0),
         buffer_update_interval_s: float = 5.0,
+        lost_frame_numbers: Collection[int] = (),
     ) -> None:
         if any(not math.isfinite(delay) or delay < 0 for delay in (start_delay_s, stop_delay_s)):
             raise ValueError("Camera operation delays must be finite and non-negative")
@@ -91,6 +92,9 @@ class SimulatedCamera(Camera):
         self._exposure_time_ms: float = 10.0
         self._frame_rate_hz: float = 1000.0 / (self._exposure_time_ms + self.readout_time_ms)
         self._frame_count = -1
+        # The simulated sensor's own counter; numbers in _lost "expose" but never reach the host.
+        self._frame_number = 0
+        self._lost = frozenset(lost_frame_numbers)
         self._reference_frame: np.ndarray | None = None
 
         # Track actual frame timing for diagnostics
@@ -235,6 +239,7 @@ class SimulatedCamera(Camera):
             return
         time.sleep(self._start_delay_s)
         self._frame_count = 0
+        self._frame_number = 0
         self._requested_frame_count = frame_count if frame_count is not None else -1
         self._last_grab_frame_time = 0
         self._last_buffer_update = time.monotonic()
@@ -287,6 +292,13 @@ class SimulatedCamera(Camera):
             raise RuntimeError("Reference frame not generated. Call start() first.")
         np.copyto(out, reference_frame, casting="no")
         self._frame_count += 1
+        self._frame_number += 1
+        while self._frame_number in self._lost:
+            self._frame_number += 1
+
+    @property
+    def last_frame_number(self) -> int | None:
+        return self._frame_number if self._frame_count > 0 else None
 
     def stop(self) -> None:
         """Stop the simulated camera."""

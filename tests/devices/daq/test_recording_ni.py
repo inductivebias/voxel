@@ -14,7 +14,7 @@ from nidaqmx.errors import DaqError, DaqReadError
 
 from vxl.devices.daq.hub_ni import NiDaqmx
 from vxl.devices.daq.hub_ni import hub as hub_module
-from vxl.devices.daq.recording import RecorderArm
+from vxl.devices.daq.recording import FreeRunArm, RecorderArm
 from vxl.devices.daq.recording import ni as recording_ni
 from vxl.devices.daq.recording.ni import NiPositionRecorder
 
@@ -121,6 +121,8 @@ class FakeTask:
             data[...] = self.ni.position(index)
         elif channel.kind == "edges":
             data[...] = np.searchsorted(self.ni.exposures.get(channel.ci_count_edges_term, ()), index, side="right")
+        elif self.ni.levels is not None:
+            data[...] = self.ni.levels(index)
         else:
             data[...] = 0
         self.read += samples
@@ -156,6 +158,8 @@ class FakeNi:
         self.acquired = 0
         self.on_commit: Callable[[FakeTask], None] | None = None
         self.on_read: Callable[[FakeTask], None] | None = None
+        # DI line levels, shaped (lines, samples), for the clock task.
+        self.levels: Callable[[np.ndarray], np.ndarray] | None = None
 
     def task(self, name: str) -> FakeTask:
         task = FakeTask(self, name)
@@ -433,4 +437,50 @@ def test_encoder_marker_shares_the_encoder_terminal_filter(monkeypatch, filter_u
             assert marker.ci_count_edges_dig_fltr_min_pulse_width == pytest.approx(filter_us * 1e-6)
     finally:
         recorder.abort()
+    assert _closed_everything(hub, ni, recorder)
+
+
+def test_free_run_pass_tracks_exposures_ttl_line_and_trace_from_aligned_reads(monkeypatch):
+    ni = _scan()
+    request = FreeRunArm(
+        origin=REQUEST.origin,
+        edge_spacing=REQUEST.edge_spacing,
+        speed=REQUEST.speed,
+        plane_spacing=0.1,
+        first_boundary=10.1,
+        n_planes=3,
+        ttl_line="port0/line1",
+        max_frames={"camera_a": 10, "camera_b": 10},
+        expose_out_s={"camera_a": 0.001, "camera_b": 0.001},
+        max_trace_entries=1000,
+    )
+    boundaries = np.searchsorted(ni.position(np.arange(SAMPLES)), request.boundaries)
+
+    def levels(index: np.ndarray) -> np.ndarray:
+        ttl = np.isin(index, np.concatenate([boundaries + 1, boundaries + 2])).astype(np.uint8)
+        return np.stack([np.zeros_like(ttl), ttl])
+
+    ni.levels = levels
+    hub, recorder = _recorder(monkeypatch, ni)
+    with pytest.raises(ValueError, match="not one of the clock lines"):
+        recorder.arm_free_run(request.model_copy(update={"ttl_line": "port0/line7"}))
+    recorder.arm_free_run(request)
+    with pytest.raises(RuntimeError, match="free-run pass"):
+        recorder.finish(timeout_s=1.0)
+    ni.advance(MOTION)
+    recorder.mark_motion()
+    ni.advance(SAMPLES - MOTION)
+    _wait_for(lambda: ni.tasks["clock"].read >= SAMPLES - 20)
+
+    recording = recorder.finish_free_run(timeout_s=1.0)
+
+    assert recording.errors == []
+    assert recording.samples == SAMPLES
+    assert recording.motion_sample == MOTION
+    assert recording.virtual_ttl_s == pytest.approx(boundaries / RATE_HZ)
+    assert recording.ttl_s == pytest.approx((boundaries + 1) / RATE_HZ)
+    for name, terminal in (("camera_a", "/Dev1/PFI2"), ("camera_b", "/Dev1/PFI3")):
+        assert recording.exposure_s[name] == pytest.approx(np.asarray(ni.exposures[terminal]) / RATE_HZ)
+    assert "digital_events" not in recording.readback, "the tracker keeps the TTL line itself"
+    assert recording.readback["sample_rate_hz"] == RATE_HZ
     assert _closed_everything(hub, ni, recorder)

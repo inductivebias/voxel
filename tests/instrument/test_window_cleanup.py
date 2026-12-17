@@ -75,6 +75,7 @@ async def test_teardown_inhibits_lasers_before_window_disarm_and_continues_after
         _all_lasers=list, _stop_signal_generators=stop, _abort_pass=abort, _close_stacks=AsyncMock(return_value=[])
     )
     inst._halt_stack_axes = lambda progress: Instrument._halt_stack_axes(cast("Instrument", inst), progress)
+    inst._release_held_gates = lambda progress: Instrument._release_held_gates(cast("Instrument", inst), progress)
     monkeypatch.setattr("vxl.instrument.core._disable_lasers_and_halt", disable)
     errors = await Instrument._teardown_capture(
         cast("Instrument", inst),

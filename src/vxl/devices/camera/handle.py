@@ -14,6 +14,7 @@ from rigup import DeviceHandle
 from vxl.devices.camera.base import (
     Camera,
     CaptureState,
+    FrameNumbers,
     SensorROI,
     SnapshotFrameInfo,
     StorageStatus,
@@ -164,6 +165,19 @@ class CameraHandle(DeviceHandle[Camera]):
     async def begin_batch(self, num_frames: int, trigger_mode: TriggerMode = TriggerMode.ON) -> None:
         """Arm and start grabbing num_frames frames in the background. Poll capture_state for completion."""
         await self.call("begin_batch", num_frames, trigger_mode)
+
+    async def stop_batch(self) -> None:
+        """End the running batch after the frame in progress; capture_state then reaches DONE."""
+        await self.call("stop_batch")
+
+    async def frame_numbers(self) -> FrameNumbers:
+        """The camera's number for each frame collected in the current stack."""
+        value = await self.call("frame_numbers")
+        return value if isinstance(value, FrameNumbers) else FrameNumbers.model_validate(value)
+
+    async def dropped_frames(self) -> int:
+        """Exposures numbered but never delivered in the current stack."""
+        return int(await self.call("dropped_frames"))
 
     async def captured_frames(self) -> int:
         """Number of frames collected in the current stack."""
