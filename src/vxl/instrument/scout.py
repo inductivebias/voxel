@@ -32,7 +32,7 @@ class ScoutConfig:
     y_step_um: float = 2000.0
     coarse_y_step_um: float = 6000.0
     edge_band_um: float = 5000.0
-    adaptive: bool = True
+    adaptive: bool = False
     z_positions_um: tuple[float, ...] = (16000.0, 16620.4)
     speed_um_s: float = 25000.0
     acceleration_um_s2: float = 30000.0

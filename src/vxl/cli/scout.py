@@ -137,7 +137,7 @@ def run_scout(
     y_step: float = 2000.0,
     coarse_y_step: float = 6000.0,
     edge_band: float = 5000.0,
-    adaptive: bool = True,
+    adaptive: bool = False,
     z_positions: Sequence[float] = (16000.0, 16620.4),
     speed: float = 25000.0,
     acceleration: float = 30000.0,

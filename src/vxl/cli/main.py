@@ -80,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     scout.add_argument("--y-step", type=float, default=2000.0, help="fine Y step (um)")
     scout.add_argument("--coarse-y-step", type=float, default=6000.0, help="Pass 1 coarse Y step (um)")
     scout.add_argument("--edge-band", type=float, default=5000.0, help="narrow-band half-width around edges (um)")
-    scout.add_argument("--no-adaptive", action="store_false", dest="adaptive", help="disable 2-pass narrow-band contouring")
+    scout.add_argument("--adaptive", action="store_true", dest="adaptive", help="enable 2-pass narrow-band contouring")
     scout.add_argument("--z", type=float, nargs="+", default=[16000.0, 16620.4], help="coarse Z plane(s) (um)")
     scout.add_argument("--speed", type=float, default=25000.0, help="X scout speed (um/s)")
     scout.add_argument("--accel", type=float, default=30000.0, help="X scout acceleration (um/s^2)")
