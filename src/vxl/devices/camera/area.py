@@ -650,16 +650,22 @@ class AreaCameraController(CameraController["AreaCamera"], streaming={"fast": 0.
         self._batch += 1
         return self._batch
 
+    _BATCH_LIVE_INTERVAL_S = 1.0 / 20.0  # Cap batch-capture live preview at 20 FPS so 350+ Hz scans don't thrash.
+
     async def _collect_batch(self, num_frames: int, writer: ImageWriter[WriterSettings, Storage]) -> None:
         """Grab ``num_frames`` frames into the writer, then stop the camera, also when the batch fails or is
         cancelled."""
         try:
             valid_bits = await self._run(self._valid_bits)
-            for _ in range(num_frames):
-                frame = await self._capture_into_writer(writer)
-                if frame is None:  # dropped by the writer: nothing for the live view
+            last_live_s = 0.0
+            for i in range(num_frames):
+                now = time.monotonic()
+                want_live = i == 0 or i == num_frames - 1 or (now - last_live_s) >= self._BATCH_LIVE_INTERVAL_S
+                frame = await self._capture_into_writer(writer, lease_for_live=want_live)
+                if frame is None:  # skipped for live throttle or dropped by the writer
                     self._frame_idx += 1
                     continue
+                last_live_s = now
                 try:
                     self._live.submit_frame(
                         frame,
@@ -673,14 +679,16 @@ class AreaCameraController(CameraController["AreaCamera"], streaming={"fast": 0.
         finally:
             await self._run(self.device.stop)
 
-    async def _capture_into_writer(self, writer: ImageWriter[WriterSettings, Storage]) -> FrameLease | None:
+    async def _capture_into_writer(
+        self, writer: ImageWriter[WriterSettings, Storage], *, lease_for_live: bool = True
+    ) -> FrameLease | None:
         """Fill and commit one writer frame as one serialized, cancellation-safe device transaction. ``None`` when
-        the writer dropped the frame."""
+        the writer dropped the frame or ``lease_for_live`` is ``False``."""
 
         def _grab() -> FrameLease | None:
             with writer.new_frame() as frame:
                 self.device.grab_frame(out=frame)
-            return writer.latest_frame()
+            return writer.latest_frame() if lease_for_live else None
 
         task = asyncio.create_task(self._run(_grab))
         try:

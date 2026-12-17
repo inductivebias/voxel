@@ -61,6 +61,7 @@ class ContinuousPass:
 
 
 _VALID_FILTER_STEPS = (0.0, 0.1e-6, 0.5e-6, 1e-6, 2.56e-6, 5.12e-6, 20.48e-6, 100e-6, 200e-6)
+_LOGGED_FILTER_ADJUSTMENTS: set[tuple[float, float]] = set()
 
 
 def _shortened_filter_s(configured: float, limit: float) -> float:
@@ -76,9 +77,16 @@ def _shortened_filter_s(configured: float, limit: float) -> float:
     ceiling = min(configured, limit)
     filter_s = max(v for v in _VALID_FILTER_STEPS if v <= ceiling)
     if filter_s != configured:
-        logger.warning(
-            "Adjusted the %g us encoder filter to %g us for this scan speed", configured * 1e6, filter_s * 1e6
-        )
+        key = (configured, filter_s)
+        if key not in _LOGGED_FILTER_ADJUSTMENTS:
+            _LOGGED_FILTER_ADJUSTMENTS.add(key)
+            logger.warning(
+                "Adjusted the %g us encoder filter to %g us for this scan speed", configured * 1e6, filter_s * 1e6
+            )
+        else:
+            logger.debug(
+                "Adjusted the %g us encoder filter to %g us for this scan speed", configured * 1e6, filter_s * 1e6
+            )
     return filter_s
 
 

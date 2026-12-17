@@ -98,3 +98,22 @@ async def test_reset_stream_changes_capture_identity() -> None:
         gen.close()
 
     assert first.header.source_stream_id != second.header.source_stream_id == source_stream_id
+
+
+async def test_max_fps_throttles_rapid_overview_submissions() -> None:
+    captured: list[LiveFrame] = []
+    gen = _gen(sink=captured.append, device_id="camera-1", max_fps=10.0)
+    try:
+        gen.submit_frame(_frame(w=32, h=24), 0)
+        assert gen._overview_future is not None
+        await gen._overview_future
+        await asyncio.sleep(0)
+        # Immediately submitting again within the 100 ms window should be dropped by max_fps
+        gen.submit_frame(_frame(w=32, h=24), 1)
+        await asyncio.sleep(0)
+    finally:
+        gen.close()
+
+    assert len(captured) == 1
+    assert gen.health.overviews_generated == 1
+    assert gen.health.overview_busy_drops == 1
