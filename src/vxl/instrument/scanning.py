@@ -308,7 +308,8 @@ def plan_free_run_pass(
         dwell_time_s: Planned time to cross one plane.
         frame_rates_hz: Per camera id, its acquisition rate limit at the applied settings: the fastest it can
             free-run, which sets its frame period and its frame bound.
-        ttl_sample_rate_hz: Sample rate of the DI task that records the stage TTL.
+        ttl_sample_rate_hz: Sample rate of the DI task that records the stage TTL; limits speed only when
+            ``scan.ttl_line`` names a DI line.
         scan: The continuous-scan configuration (speed tolerance, lead-in).
         info: What the scan axis exports (edge spacing, acceleration, top speed).
         pacing: The generator's edge source and filter.
@@ -339,8 +340,9 @@ def plan_free_run_pass(
             f"{info.max_speed:g}/s with the {scan.speed_tolerance:.0%} speed tolerance; "
             f"use a dwell of at least {spacing * (1 + scan.speed_tolerance) / info.max_speed * 1e3:g} ms"
         )
-    # The TTL is high for two edges; at the fastest speed that must still span two DI samples.
-    if fastest * _TTL_MIN_SAMPLES > _TTL_HIGH_EDGES * edge * ttl_sample_rate_hz:
+    # The TTL is high for two edges; at the fastest speed a DI line recording it must still see two samples.
+    # Encoder-derived TTLs alone (no `ttl_line`) have no such limit.
+    if scan.ttl_line is not None and fastest * _TTL_MIN_SAMPLES > _TTL_HIGH_EDGES * edge * ttl_sample_rate_hz:
         violations.append(
             f"at {fastest:g}/s the stage TTL is high for {_TTL_HIGH_EDGES * edge / fastest * 1e6:g} us, under "
             f"{_TTL_MIN_SAMPLES} samples of the {ttl_sample_rate_hz:g} Hz DI clock; lengthen the dwell time"

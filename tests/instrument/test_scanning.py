@@ -288,7 +288,7 @@ def test_filter_that_cannot_be_shortened_enough_is_a_violation():
 
 # A 0.1 um encoder edge, as the free-run design's 1.1 um planes need.
 FINE_INFO = ContinuousScanInfo(edge_spacing=0.1, acceleration=20_000.0, max_speed=10_000.0)
-FREE_RUN_SCAN = ContinuousScan(generator="daq", recorder="recorder", mode="free_run")
+FREE_RUN_SCAN = ContinuousScan(generator="daq", recorder="recorder", mode="free_run", ttl_line="port0/line0")
 DI_RATE_HZ = 100_000.0
 
 
@@ -303,6 +303,7 @@ def plan_free_run(
     ttl_sample_rate_hz: float = DI_RATE_HZ,
     runway_s: float | None = None,
     limits: tuple[float, float] = (0.0, 200_000.0),
+    scan: ContinuousScan = FREE_RUN_SCAN,
 ) -> tuple[ContinuousPass | None, list[str]]:
     return plan_free_run_pass(
         start=34_000.0,
@@ -311,7 +312,7 @@ def plan_free_run(
         dwell_time_s=dwell_time_s,
         frame_rates_hz={"camera_1": 1000.0, "camera_2": 1000.0} if frame_rates_hz is None else frame_rates_hz,
         ttl_sample_rate_hz=ttl_sample_rate_hz,
-        scan=FREE_RUN_SCAN,
+        scan=scan,
         info=info,
         pacing=pacing,
         limits=limits,
@@ -488,6 +489,17 @@ def test_plan_free_run_pass_refuses_a_ttl_pulse_exactly_under_two_di_samples(
 
     assert not refused(shortest * (1 + TIGHT))
     assert refused(shortest * (1 - TIGHT))
+
+
+def test_plan_free_run_pass_without_a_ttl_line_ignores_the_di_sample_rate() -> None:
+    virtual_only = FREE_RUN_SCAN.model_copy(update={"ttl_line": None})
+    slow_di = {"ttl_sample_rate_hz": 1.0, "info": FINE_INFO.model_copy(update={"max_speed": 1e12})}
+
+    _, with_line = plan_free_run(**slow_di)
+    _, without_line = plan_free_run(**slow_di, scan=virtual_only)
+
+    assert any("stage TTL is high" in violation for violation in with_line)
+    assert not any("stage TTL is high" in violation for violation in without_line), without_line
 
 
 @given(rate_hz=st.floats(min_value=1.0, max_value=1e5))
