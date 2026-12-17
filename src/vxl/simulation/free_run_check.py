@@ -27,6 +27,8 @@ _POSITIVE = ("plane_spacing_um", "dwell_time_ms", "stage_speed_um_s")
 _CAMERA_COUNTS = ("frames_delivered", "frames_dropped", "frames_untimed")
 _READOUT_ORDERS = ("top_down", "bottom_up", "center_out")
 _CALIBRATION_SOURCES = ("nominal", "measured")
+# Steps against scan_direction up to this fraction of a plane are dither or stop overshoot, not a reversal.
+_REVERSAL_TOLERANCE = 0.25
 _STAGE_KEYS = ("ttl_s", "virtual_ttl_s", "encoder_t_s", "encoder_um")
 # Optional: the DI line's own TTL times, kept when the planes fall back to the encoder-derived TTLs.
 _OPTIONAL_STAGE_KEYS = ("di_ttl_s",)
@@ -226,14 +228,21 @@ def _check_stage_events(events: Mapping[str, np.ndarray], free_run: Mapping[str,
         problems.append("events: 'encoder_um' has non-finite values")
         return
     direction = free_run.get("scan_direction")
-    if direction in {1, -1} and enc_um.size > 1 and (direction * np.diff(enc_um) < 0).any():
-        problems.append("events: 'encoder_um' moves against scan_direction (the stage reversed)")
+    spacing = free_run.get("plane_spacing_um")
+    if direction in {1, -1} and enc_um.size > 1 and isinstance(spacing, int | float) and _is_number(spacing):
+        # Dither at rest and overshoot at the stop step back by a few counts; only a real reversal is a problem.
+        along = direction * enc_um
+        reversal = float(np.max(np.maximum.accumulate(along) - along))
+        if reversal > _REVERSAL_TOLERANCE * spacing:
+            problems.append(
+                f"events: 'encoder_um' moves {reversal:g} um against scan_direction, more than "
+                f"{_REVERSAL_TOLERANCE:g} of a plane (the stage reversed)"
+            )
     if not ttl_ok or ttl is None:
         return
     if ttl[0] < enc_t[0] or ttl[-1] > enc_t[-1]:
         problems.append("events: the encoder trace does not cover the TTL range")
         return
-    spacing = free_run.get("plane_spacing_um")
     if isinstance(spacing, int | float) and _is_number(spacing) and direction in {1, -1}:
         travel = direction * np.diff(np.interp(ttl, enc_t, enc_um))
         bad = np.abs(travel - spacing) > _TTL_SPACING_TOLERANCE * spacing

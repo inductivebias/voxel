@@ -153,3 +153,15 @@ def test_validate_free_run_pass_malformed_pass_reports_the_problem(name: str, ge
     problems = validate_free_run_pass(path)
 
     assert any(expected in problem for problem in problems), problems
+
+
+def test_validate_free_run_pass_accepts_stop_overshoot_settling_back(generated_pass: Path, tmp_path: Path):
+    path = tmp_path / "pass"
+    shutil.copytree(generated_pass, path)
+
+    def settle_back(events: dict[str, np.ndarray]) -> None:
+        events["encoder_um"][-1] -= 0.05  # two 25 nm counts after the last TTL
+
+    _edit_events(settle_back)(path)
+
+    assert validate_free_run_pass(path) == []
