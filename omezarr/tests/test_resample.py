@@ -19,6 +19,7 @@ from ome_zarr_writer.resample import (
     row_light_intervals,
     stage_basis,
     stage_frame_mapping,
+    time_model,
 )
 
 
@@ -367,3 +368,66 @@ def test_resample_untimed_frames_are_skipped_and_their_planes_average_the_frames
     assert resampler.frames_skipped == tuple(lost)
     np.testing.assert_array_equal(c1, expected)
     np.testing.assert_array_equal(resampler.coverage, expected_coverage)
+
+
+def _quantized_trace(t: np.ndarray, position: np.ndarray, edge: float) -> tuple[np.ndarray, np.ndarray]:
+    """A recorder's change-point trace of `position` quantized to `edge`: first sample and every count change."""
+    counts = np.floor(position / edge + 1e-9)
+    keep = np.union1d(np.flatnonzero(np.r_[True, np.diff(counts) != 0]), [counts.size - 1])
+    return t[keep], counts[keep] * edge
+
+
+def _ttls_from(t: np.ndarray, position: np.ndarray, boundaries: np.ndarray) -> np.ndarray:
+    return t[np.searchsorted(position, boundaries, side="left")]
+
+
+def test_time_model_places_rows_through_a_stall_inside_one_plane():
+    # 0.8 of plane 0 in the first 0.1 s, a stall to 0.9 s, the last 0.2 by 1 s; then constant speed.
+    t = np.linspace(0.0, 2.0, 200_001)
+    position = np.interp(t, [0.0, 0.1, 0.9, 1.0, 2.0], [0.0, 0.8, 0.8, 1.0, 2.0])
+    ttl = np.array([0.0, 1.0, 2.0])
+    enc_t, enc_um = _quantized_trace(t, position, edge=0.001)
+
+    traced = time_model(ttl, enc_t, enc_um)
+    linear = time_model(ttl)
+
+    assert traced.name == "encoder_trace"
+    assert plane_coordinate(0.5, traced) == pytest.approx(0.8, abs=2e-3), "mid-stall rows sit where the stage was"
+    assert plane_coordinate(0.5, linear) == pytest.approx(0.5), "linear timing misplaces them by 0.3 plane"
+    assert plane_coordinate(ttl, traced).tolist() == [0.0, 1.0, 2.0], "TTLs stay on plane boundaries"
+
+
+@settings(max_examples=50, deadline=None)
+@given(
+    factors=st.lists(st.floats(min_value=0.0, max_value=4.0), min_size=8, max_size=40),
+    counts_per_plane=st.integers(min_value=8, max_value=80),
+)
+def test_time_model_follows_the_encoder_within_quantization(factors: list[float], counts_per_plane: int):
+    edge = 1.0 / counts_per_plane
+    t = np.linspace(0.0, 1.0, 20_001)
+    # Speed varies piecewise, stalls included; the stage travels 3.5 planes, so 4 TTLs fall inside.
+    speed = np.repeat(np.asarray(factors) + 0.05, -(-t.size // len(factors)))[: t.size]
+    position = np.cumsum(speed)
+    position = 3.5 * (position - position[0]) / (position[-1] - position[0])
+    ttl = _ttls_from(t, position, np.arange(4) * 1.0)
+    enc_t, enc_um = _quantized_trace(t, position, edge)
+
+    model = time_model(ttl, enc_t, enc_um)
+    inside = (t > ttl[0]) & (t < ttl[-1])
+    z = plane_coordinate(t[inside], model)
+    k = np.searchsorted(ttl, t[inside], side="right") - 1
+    at_ttl = np.interp(ttl, t, position)
+    truth = k + (position[inside] - at_ttl[k]) / (at_ttl[k + 1] - at_ttl[k])
+
+    assert model.name == "encoder_trace"
+    assert np.all(np.diff(z) >= 0), "Z' never runs backwards"
+    assert np.max(np.abs(z - truth)) <= 3.0 / counts_per_plane, "within a few encoder counts of the true position"
+
+
+def test_time_model_without_a_covering_trace_is_linear_between_ttls():
+    ttl = np.array([0.0, 1.0, 2.0])
+
+    short = time_model(ttl, np.array([0.5, 1.5]), np.array([0.5, 1.5]))
+
+    assert short.name == "ttl_piecewise_linear"
+    assert plane_coordinate(0.25, short) == pytest.approx(0.25)

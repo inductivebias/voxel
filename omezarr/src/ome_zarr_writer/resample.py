@@ -4,8 +4,9 @@ A free-run pass stores S1: one image per camera frame (z = delivered frame index
 one clock for every stage TTL and every frame's exposure start and end. TTL k starts plane k, the
 interval ``[ttl_s[k], ttl_s[k + 1])``. This module builds C1, one image per plane:
 
-- `plane_coordinate` maps a time to Z', the fractional plane coordinate, assuming constant speed
-  between consecutive TTLs.
+- `time_model` maps a time to Z', the fractional plane coordinate, with TTL k at Z' = k. Between
+  TTLs it follows the encoder trace when one covers the pass, and otherwise assumes constant speed;
+  `plane_coordinate` evaluates it.
 - `row_delays` and `row_light_intervals` give each sensor row's light interval from the frame's
   exposure start and end, the delay to light collection, the line time, and the readout order.
 - `overlap_weights` splits a row's light interval across planes in proportion to the time spent in
@@ -58,36 +59,138 @@ def _check_ttl(ttl_s: ArrayLike) -> np.ndarray:
     return ttl
 
 
-@njit(cache=True, inline="always")
-def _plane_coordinate(t: float, ttl: np.ndarray) -> float:
-    # The first and last TTL intervals extend linearly past the ends of the record.
-    k = min(max(np.searchsorted(ttl, t, side="right") - 1, 0), ttl.shape[0] - 2)
-    return k + (t - ttl[k]) / (ttl[k + 1] - ttl[k])
+@dataclass(frozen=True)
+class TimeModel:
+    """Z' as a function of time: piecewise linear through `knots`, with TTL k at Z' = k exactly.
+
+    `knots` is `(2, n)`: times (strictly increasing) and their Z' (non-decreasing), starting at TTL 0
+    and ending at the last TTL. Times outside the record extrapolate the first or last TTL interval's
+    mean speed. `name` records which model built the knots.
+    """
+
+    ttl_s: np.ndarray
+    knots: np.ndarray
+    name: Literal["ttl_piecewise_linear", "encoder_trace"]
+
+    @property
+    def n_planes(self) -> int:
+        return self.ttl_s.size - 1
+
+
+def time_model(
+    ttl_s: ArrayLike,
+    encoder_t_s: ArrayLike | None = None,
+    encoder_position: ArrayLike | None = None,
+    *,
+    direction: Literal[1, -1] = 1,
+) -> TimeModel:
+    """Build the time model for TTLs `ttl_s`, refined by an encoder trace when one covers them.
+
+    The trace (`encoder_t_s`, `encoder_position`) may hold every sample or only the samples where the
+    position changed. Within each TTL interval, Z' follows the fraction of that interval's travel the
+    encoder had covered, so a stall or surge inside one plane moves rows to where the stage really
+    was. Travel is taken from the running peak along `direction`, so dither and settling never move
+    Z' backwards. Without a trace that spans every TTL, Z' is linear in time between TTLs.
+    """
+    ttl = _check_ttl(ttl_s)
+    linear = TimeModel(ttl, np.stack([ttl, np.arange(ttl.size, dtype=np.float64)]), "ttl_piecewise_linear")
+    if encoder_t_s is None or encoder_position is None:
+        return linear
+    enc_t = np.asarray(encoder_t_s, dtype=np.float64)
+    enc_p = np.asarray(encoder_position, dtype=np.float64)
+    if enc_t.ndim != 1 or enc_t.shape != enc_p.shape or enc_t.size < 2 or enc_t[0] > ttl[0] or enc_t[-1] < ttl[-1]:
+        return linear
+    if not (np.all(np.isfinite(enc_t)) and np.all(np.isfinite(enc_p)) and np.all(np.diff(enc_t) > 0)):
+        return linear
+    along = np.maximum.accumulate(direction * enc_p)
+    # The time each new position was first reached; linear between them is the motion's best estimate.
+    first = np.flatnonzero(np.r_[True, np.diff(along) > 0])
+    reach_t, reach_p = enc_t[first], along[first]
+    at_ttl = np.interp(ttl, reach_t, reach_p)
+    travel = np.diff(at_ttl)
+    if np.any(travel <= 0):
+        return linear
+    inside = (reach_t > ttl[0]) & (reach_t < ttl[-1])
+    inner_t = reach_t[inside]
+    k = np.searchsorted(ttl, inner_t, side="right") - 1
+    inner_z = k + (reach_p[inside] - at_ttl[k]) / travel[k]
+    inner_z = np.clip(inner_z, k, k + 1)
+    keep = ~np.isin(inner_t, ttl)
+    times = np.concatenate([ttl, inner_t[keep]])
+    zs = np.concatenate([np.arange(ttl.size, dtype=np.float64), inner_z[keep]])
+    order = np.argsort(times, kind="stable")
+    knots = np.ascontiguousarray(np.stack([times[order], np.maximum.accumulate(zs[order])]))
+    return TimeModel(ttl, knots, "encoder_trace")
+
+
+def _as_model(ttl_or_model: "ArrayLike | TimeModel") -> TimeModel:
+    return ttl_or_model if isinstance(ttl_or_model, TimeModel) else time_model(ttl_or_model)
 
 
 @njit(cache=True, inline="always")
-def _plane_time(z: float, ttl: np.ndarray) -> float:
-    k = min(max(math.floor(z), 0), ttl.shape[0] - 2)
-    return ttl[k] + (z - k) * (ttl[k + 1] - ttl[k])
+def _n_planes(knots: np.ndarray) -> int:
+    return round(knots[1, knots.shape[1] - 1])
+
+
+@njit(cache=True, inline="always")
+def _end_spans(knots: np.ndarray) -> tuple[float, float]:
+    """Durations of the first and last TTL intervals, which set the speed outside the record."""
+    times, zs = knots[0], knots[1]
+    n = times.shape[0]
+    j1 = np.searchsorted(zs, 1.0, side="left")
+    jl = np.searchsorted(zs, zs[n - 1] - 1.0, side="left")
+    return times[j1] - times[0], times[n - 1] - times[jl]
+
+
+@njit(cache=True, inline="always")
+def _plane_coordinate(t: float, knots: np.ndarray) -> float:
+    times, zs = knots[0], knots[1]
+    n = times.shape[0]
+    if t < times[0]:
+        first, _ = _end_spans(knots)
+        return (t - times[0]) / first
+    if t >= times[n - 1]:
+        _, last = _end_spans(knots)
+        return zs[n - 1] + (t - times[n - 1]) / last
+    i = np.searchsorted(times, t, side="right") - 1
+    return zs[i] + (t - times[i]) / (times[i + 1] - times[i]) * (zs[i + 1] - zs[i])
+
+
+@njit(cache=True, inline="always")
+def _plane_time(z: float, knots: np.ndarray) -> float:
+    times, zs = knots[0], knots[1]
+    n = times.shape[0]
+    if z <= 0.0:
+        first, _ = _end_spans(knots)
+        return times[0] + z * first
+    if z >= zs[n - 1]:
+        _, last = _end_spans(knots)
+        return times[n - 1] + (z - zs[n - 1]) * last
+    i = np.searchsorted(zs, z, side="right") - 1
+    dz = zs[i + 1] - zs[i]
+    if dz <= 0.0:
+        return times[i]
+    return times[i] + (z - zs[i]) / dz * (times[i + 1] - times[i])
 
 
 @njit(cache=True)
-def _plane_coordinates(t: np.ndarray, ttl: np.ndarray) -> np.ndarray:
+def _plane_coordinates(t: np.ndarray, knots: np.ndarray) -> np.ndarray:
     out = np.empty(t.shape[0])
     for i in range(t.shape[0]):
-        out[i] = _plane_coordinate(t[i], ttl)
+        out[i] = _plane_coordinate(t[i], knots)
     return out
 
 
-def plane_coordinate(t: ArrayLike, ttl_s: ArrayLike) -> np.ndarray:
-    """Z' at times `t`: `k + (t - ttl_s[k]) / (ttl_s[k + 1] - ttl_s[k])` for `ttl_s[k] <= t < ttl_s[k + 1]`.
+def plane_coordinate(t: ArrayLike, ttl_s: "ArrayLike | TimeModel") -> np.ndarray:
+    """Z' at times `t` under a time model, or under linear-between-TTLs timing for TTL times `ttl_s`.
 
-    Times before the first or after the last TTL extrapolate the first or last interval's speed.
-    NaN times give NaN.
+    Linear timing gives `k + (t - ttl_s[k]) / (ttl_s[k + 1] - ttl_s[k])` for
+    `ttl_s[k] <= t < ttl_s[k + 1]`. Times before the first or after the last TTL extrapolate the first or
+    last interval's speed. NaN times give NaN.
     """
-    ttl = _check_ttl(ttl_s)
+    model = _as_model(ttl_s)
     times = np.asarray(t, dtype=np.float64)
-    return _plane_coordinates(times.ravel(), ttl).reshape(times.shape)
+    return _plane_coordinates(times.ravel(), model.knots).reshape(times.shape)
 
 
 def row_delays(n_rows: int, line_time_s: float, readout_order: ReadoutOrder) -> np.ndarray:
@@ -131,7 +234,7 @@ def _pieces(
     z0: float,
     z1: float,
     offset: float,
-    ttl: np.ndarray,
+    knots: np.ndarray,
     planes: np.ndarray,
     weights: np.ndarray,
     centers: np.ndarray,
@@ -146,7 +249,7 @@ def _pieces(
     """
     if not (t1 > t0):
         return 0
-    n_planes = ttl.shape[0] - 1
+    n_planes = _n_planes(knots)
     lo_z = max(z0, 0.0)
     hi_z = min(z1, float(n_planes))
     count = 0
@@ -157,8 +260,8 @@ def _pieces(
         if hi > lo:
             # Use the recorded edge times where the piece ends at the interval's ends, so light
             # collected inside one plane gets weight exactly 1.
-            t_lo = t0 if lo == z0 else _plane_time(lo, ttl)
-            t_hi = t1 if hi == z1 else _plane_time(hi, ttl)
+            t_lo = t0 if lo == z0 else _plane_time(lo, knots)
+            t_hi = t1 if hi == z1 else _plane_time(hi, knots)
             if count >= planes.shape[0]:
                 raise ValueError("Light interval spans more planes than the piece buffer holds")
             planes[count] = k
@@ -169,9 +272,9 @@ def _pieces(
     return count
 
 
-def _max_pieces(t0: np.ndarray, t1: np.ndarray, ttl: np.ndarray) -> int:
-    z0 = plane_coordinate(t0, ttl)
-    z1 = plane_coordinate(t1, ttl)
+def _max_pieces(t0: np.ndarray, t1: np.ndarray, knots: np.ndarray) -> int:
+    z0 = _plane_coordinates(np.ascontiguousarray(t0, dtype=np.float64), knots)
+    z1 = _plane_coordinates(np.ascontiguousarray(t1, dtype=np.float64), knots)
     # One more than the span: a pixel's offset can move the interval's ends across one more boundary.
     spans = np.ceil(z1) - np.floor(z0) + 1
     finite = spans[np.isfinite(spans)]
@@ -180,31 +283,31 @@ def _max_pieces(t0: np.ndarray, t1: np.ndarray, ttl: np.ndarray) -> int:
 
 @njit(cache=True)
 def _overlap_table(
-    t0: np.ndarray, t1: np.ndarray, ttl: np.ndarray, planes: np.ndarray, weights: np.ndarray, centers: np.ndarray
+    t0: np.ndarray, t1: np.ndarray, knots: np.ndarray, planes: np.ndarray, weights: np.ndarray, centers: np.ndarray
 ) -> None:
     for r in range(t0.shape[0]):
-        z0 = _plane_coordinate(t0[r], ttl)
-        z1 = _plane_coordinate(t1[r], ttl)
-        _pieces(t0[r], t1[r], z0, z1, 0.0, ttl, planes[r], weights[r], centers[r])
+        z0 = _plane_coordinate(t0[r], knots)
+        z1 = _plane_coordinate(t1[r], knots)
+        _pieces(t0[r], t1[r], z0, z1, 0.0, knots, planes[r], weights[r], centers[r])
 
 
-def overlap_weights(t0: ArrayLike, t1: ArrayLike, ttl_s: ArrayLike) -> tuple[np.ndarray, np.ndarray]:
+def overlap_weights(t0: ArrayLike, t1: ArrayLike, ttl_s: "ArrayLike | TimeModel") -> tuple[np.ndarray, np.ndarray]:
     """Weight table splitting each light interval `[t0[r], t1[r]]` across planes.
 
     Returns:
         `(planes, weights)`, both shaped `(rows, max_pieces)`: row r gives `weights[r, j]` of its
         light to plane `planes[r, j]`. Unused entries have plane -1 and weight 0.
     """
-    ttl = _check_ttl(ttl_s)
+    knots = _as_model(ttl_s).knots
     start = np.atleast_1d(np.asarray(t0, dtype=np.float64))
     end = np.atleast_1d(np.asarray(t1, dtype=np.float64))
     if start.shape != end.shape or start.ndim != 1:
         raise ValueError(f"t0 and t1 must be matching 1D arrays, got {start.shape} and {end.shape}")
-    width = _max_pieces(start, end, ttl)
+    width = _max_pieces(start, end, knots)
     planes = np.full((start.size, width), -1, dtype=np.int64)
     weights = np.zeros((start.size, width))
     centers = np.zeros((start.size, width))
-    _overlap_table(start, end, ttl, planes, weights, centers)
+    _overlap_table(start, end, knots, planes, weights, centers)
     used = max(int(np.count_nonzero(planes >= 0, axis=1).max(initial=0)), 1)
     return planes[:, :used], weights[:, :used]
 
@@ -377,7 +480,7 @@ def _splat_uniform_rows(
     frame: np.ndarray,
     t0: np.ndarray,
     t1: np.ndarray,
-    ttl: np.ndarray,
+    knots: np.ndarray,
     m: np.ndarray,
     slot_shift: int,
     total: np.ndarray,
@@ -402,9 +505,9 @@ def _splat_uniform_rows(
         for y in range(height):
             if row_u_hi[y] < u_lo or row_u_lo[y] >= u_hi:
                 continue
-            z0 = _plane_coordinate(t0[y], ttl)
-            z1 = _plane_coordinate(t1[y], ttl)
-            count = _pieces(t0[y], t1[y], z0, z1, m[0, 0] * y + m[0, 3], ttl, planes, weights, centers)
+            z0 = _plane_coordinate(t0[y], knots)
+            z1 = _plane_coordinate(t1[y], knots)
+            count = _pieces(t0[y], t1[y], z0, z1, m[0, 0] * y + m[0, 3], knots, planes, weights, centers)
             for i in range(count):
                 k = planes[i]
                 d = centers[i] - (k + 0.5)
@@ -431,7 +534,7 @@ def _splat_pixels(
     frame: np.ndarray,
     t0: np.ndarray,
     t1: np.ndarray,
-    ttl: np.ndarray,
+    knots: np.ndarray,
     m: np.ndarray,
     g: np.ndarray,
     total: np.ndarray,
@@ -443,7 +546,7 @@ def _splat_pixels(
     """Splat pixel by pixel, for pixels whose offset along the motion varies along the row."""
     height, width = frame.shape
     n_slots, out_h, out_w = total.shape
-    n_planes = ttl.shape[0] - 1
+    n_planes = _n_planes(knots)
     g0, g1, g2 = g[0], g[1], g[2]
     for b in prange(bands.shape[0] - 1):
         u_lo = bands[b]
@@ -451,8 +554,8 @@ def _splat_pixels(
         for y in range(height):
             if row_u_hi[y] < u_lo or row_u_lo[y] >= u_hi or not (t1[y] > t0[y]):
                 continue
-            z0 = _plane_coordinate(t0[y], ttl)
-            z1 = _plane_coordinate(t1[y], ttl)
+            z0 = _plane_coordinate(t0[y], knots)
+            z1 = _plane_coordinate(t1[y], knots)
             lo_z = max(z0, 0.0)
             hi_z = min(z1, float(n_planes))
             inv_duration = 1.0 / (t1[y] - t0[y])
@@ -464,17 +567,8 @@ def _splat_pixels(
                     lo = max(lo_z, k - offset)
                     hi = min(hi_z, k + 1 - offset)
                     if hi > lo:
-                        # `_plane_time`, inlined; lo and hi lie in plane k - 1, k or k + 1 of the record.
-                        if lo == z0:
-                            t_lo = t0[y]
-                        else:
-                            kl = min(max(math.floor(lo), 0), n_planes - 1)
-                            t_lo = ttl[kl] + (lo - kl) * (ttl[kl + 1] - ttl[kl])
-                        if hi == z1:
-                            t_hi = t1[y]
-                        else:
-                            kh = min(max(math.floor(hi), 0), n_planes - 1)
-                            t_hi = ttl[kh] + (hi - kh) * (ttl[kh + 1] - ttl[kh])
+                        t_lo = t0[y] if lo == z0 else _plane_time(lo, knots)
+                        t_hi = t1[y] if hi == z1 else _plane_time(hi, knots)
                         w = (t_hi - t_lo) * inv_duration
                         d = 0.5 * (lo + hi) + offset - (k + 0.5)
                         iu, wu0, wu1 = two_tap(m[1, 0] * y + m[1, 1] * x + m[1, 2] * d + m[1, 3])
@@ -539,7 +633,7 @@ class PlaneAccumulator:
 
     def __init__(
         self,
-        ttl_s: ArrayLike,
+        ttl_s: "ArrayLike | TimeModel",
         mapping: OutputMapping,
         *,
         light_range: tuple[np.ndarray, np.ndarray],
@@ -548,16 +642,17 @@ class PlaneAccumulator:
     ) -> None:
         """
         Args:
-            ttl_s: TTL times defining the planes.
+            ttl_s: The time model, or TTL times defining the planes with linear timing between them.
             mapping: where pixels land in C1.
             light_range: Z' of each frame's first and last light, in the order frames will be added;
                 these size the slot ring.
             dtype: C1 data type; integer types are rounded to nearest.
             cval: value for voxels no light reached.
         """
-        self._ttl = _check_ttl(ttl_s)
+        model = _as_model(ttl_s)
+        self._ttl, self._knots = model.ttl_s, model.knots
         self.mapping = mapping
-        self.n_planes = self._ttl.size - 1
+        self.n_planes = model.n_planes
         self._m = np.ascontiguousarray(mapping.matrix, dtype=np.float64)
         self._g = mapping.skew
         n_out, out_h, out_w = mapping.out_shape
@@ -614,7 +709,10 @@ class PlaneAccumulator:
         """Accumulate one frame whose row r collected light over `[t0[r], t1[r]]`."""
         if frame.shape != self.mapping.in_shape or t0.shape != (frame.shape[0],) or t1.shape != t0.shape:
             raise ValueError(f"frame {frame.shape} and row times {t0.shape}, {t1.shape} do not match the mapping")
-        first, last = self._slot_range(plane_coordinate(np.min(t0), self._ttl), plane_coordinate(np.max(t1), self._ttl))
+        # 0-d arrays, as `_slot_range` takes and the error message formats.
+        z_first = _plane_coordinates(np.array([np.min(t0)]), self._knots).reshape(())
+        z_last = _plane_coordinates(np.array([np.max(t1)]), self._knots).reshape(())
+        first, last = self._slot_range(z_first, z_last)
         if first < self._next_slot or last >= self._next_slot + self.n_slots:
             raise ValueError(
                 f"Frame reaches slots {first:.0f}..{last:.0f}, outside the open slots "
@@ -622,15 +720,15 @@ class PlaneAccumulator:
             )
         row_u_lo, row_u_hi = self._row_u
         if self._uniform_rows:
-            max_pieces = _max_pieces(t0, t1, self._ttl)
+            max_pieces = _max_pieces(t0, t1, self._knots)
             slot_shift = _skew_shift(self._g[0], self._g[1], self._g[2], 0, 0)
             _splat_uniform_rows(
-                frame, t0, t1, self._ttl, self._m, slot_shift, self._total, self._weight,
+                frame, t0, t1, self._knots, self._m, slot_shift, self._total, self._weight,
                 self._bands, row_u_lo, row_u_hi, max_pieces,
             )  # fmt: skip
         else:
             _splat_pixels(
-                frame, t0, t1, self._ttl, self._m, self._g, self._total, self._weight,
+                frame, t0, t1, self._knots, self._m, self._g, self._total, self._weight,
                 self._bands, row_u_lo, row_u_hi,
             )  # fmt: skip
         _accumulate_coverage(self.coverage, t0, t1, self._ttl)
@@ -696,7 +794,7 @@ class FrameTiming:
             raise ValueError("Timed frame starts must be strictly increasing")
         return timed
 
-    def light_range(self, n_rows: int, ttl_s: ArrayLike) -> tuple[np.ndarray, np.ndarray]:
+    def light_range(self, n_rows: int, ttl_s: "ArrayLike | TimeModel") -> tuple[np.ndarray, np.ndarray]:
         """Z' of each timed frame's first and last light, for `PlaneAccumulator`."""
         delays = row_delays(n_rows, self.line_time_s, self.readout_order)
         timed = self.timed()
@@ -715,21 +813,21 @@ class FrameResampler:
 
     def __init__(
         self,
-        ttl_s: ArrayLike,
+        ttl_s: "ArrayLike | TimeModel",
         timing: FrameTiming,
         mapping: OutputMapping,
         *,
         dtype: np.dtype | type = np.float32,
         cval: float = 0.0,
     ) -> None:
-        self._ttl = _check_ttl(ttl_s)
+        self._model = _as_model(ttl_s)
         self._timing = timing
         self.timed = timing.timed()
         self._delays = row_delays(mapping.in_shape[0], timing.line_time_s, timing.readout_order)
-        z_first, z_last = timing.light_range(mapping.in_shape[0], self._ttl)
+        z_first, z_last = timing.light_range(mapping.in_shape[0], self._model)
         # The earliest light any later frame collects bounds what may close before each frame.
         self._z_next = np.minimum.accumulate(z_first[::-1])[::-1]
-        self.accumulator = PlaneAccumulator(self._ttl, mapping, light_range=(z_first, z_last), dtype=dtype, cval=cval)
+        self.accumulator = PlaneAccumulator(self._model, mapping, light_range=(z_first, z_last), dtype=dtype, cval=cval)
 
     @property
     def frames_skipped(self) -> tuple[int, ...]:
@@ -852,7 +950,7 @@ def resample_dataset(
     source: Path | S3Path,
     storage: Storage,
     *,
-    ttl_s: ArrayLike,
+    ttl_s: "ArrayLike | TimeModel",
     timing: FrameTiming,
     plane_spacing: float,
     output_frame: OutputFrame = "stage",
@@ -865,6 +963,7 @@ def resample_dataset(
 ) -> ResampleResult:
     """Stream S1 frames from `source` onto the TTL planes and write C1 to `storage`.
 
+    `ttl_s` is the time model (see `time_model`), or TTL times with linear timing between them.
     C1 plane k is the weighted mean of the light collected while the sample was in plane k, with
     z voxel size `plane_spacing` and plane centres at the TTL interval midpoints. TTL 0 is taken to
     sit at the source's z origin. The sheet geometry is the source's shear affine, or
@@ -875,7 +974,7 @@ def resample_dataset(
     """
     if not (math.isfinite(plane_spacing) and plane_spacing > 0.0):
         raise ValueError(f"plane_spacing must be positive, got {plane_spacing}")
-    ttl = _check_ttl(ttl_s)
+    model = _as_model(ttl_s)
     meta = OmeZarrDataset.read_metadata(source)
     shape = meta.volume_shape
     n_frames = timing.frame_start_s.size
@@ -887,13 +986,13 @@ def resample_dataset(
     mapping, voxel, origin, shear_xz, shear_yz = _output_geometry(
         geometry,
         shape,
-        ttl.size - 1,
+        model.n_planes,
         output_frame=output_frame,
         plane_spacing=plane_spacing,
         voxel_size_yx=voxel_size_yx,
     )
 
-    resampler = FrameResampler(ttl, timing, mapping, dtype=meta.dtype.dtype, cval=cval)
+    resampler = FrameResampler(model, timing, mapping, dtype=meta.dtype.dtype, cval=cval)
 
     multiscales = meta.group.attributes.ome.multiscales
     omero = meta.group.attributes.ome.omero

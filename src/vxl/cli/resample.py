@@ -20,7 +20,15 @@ from typing import Any, TextIO
 
 import numpy as np
 from ome_zarr_writer import Local
-from ome_zarr_writer.resample import READOUT_ORDERS, FrameTiming, OutputFrame, ReadoutOrder, resample_dataset
+from ome_zarr_writer.resample import (
+    READOUT_ORDERS,
+    FrameTiming,
+    OutputFrame,
+    ReadoutOrder,
+    TimeModel,
+    resample_dataset,
+    time_model,
+)
 
 _DEFAULT_OUTPUT = "resampled"
 
@@ -49,8 +57,12 @@ class FreeRunPass:
 
     directory: Path
     free_run: Mapping[str, Any]
-    ttl_s: np.ndarray
+    time_model: TimeModel
     cameras: dict[str, CameraEvents]
+
+    @property
+    def ttl_s(self) -> np.ndarray:
+        return self.time_model.ttl_s
 
     @property
     def plane_spacing_um(self) -> float:
@@ -125,11 +137,20 @@ def load_free_run_pass(directory: Path) -> FreeRunPass:
             readout_order=_readout_order(calibration.get("readout_order", "top_down"), camera_id),
             calibration_source=str(calibration.get("source", "nominal")),
         )
-    return FreeRunPass(directory=directory, free_run=free_run, ttl_s=ttl_s, cameras=cameras)
+    model = time_model(ttl_s, arrays.get("encoder_t_s"), arrays.get("encoder_um"), direction=1)
+    return FreeRunPass(directory=directory, free_run=free_run, time_model=model, cameras=cameras)
 
 
 def _planes_with_gaps(coverage: np.ndarray) -> list[int]:
     return [int(k) for k in np.flatnonzero(np.any(coverage <= 0.0, axis=1))]
+
+
+def _planes_shorter_than_exposure(ttl_s: np.ndarray, camera: CameraEvents) -> list[int]:
+    """Planes crossed faster than one exposure: every frame that sees them also sees a neighbour."""
+    exposures = camera.frame_end_s - camera.frame_start_s
+    if not np.isfinite(exposures).any():
+        return []
+    return [int(k) for k in np.flatnonzero(np.diff(ttl_s) < np.nanmedian(exposures))]
 
 
 def resample_pass(
@@ -169,7 +190,7 @@ def resample_pass(
         result = resample_dataset(
             source,
             Local(target=out_dir / camera.channel),
-            ttl_s=scan.ttl_s,
+            ttl_s=scan.time_model,
             timing=timing,
             plane_spacing=scan.plane_spacing_um,
             output_frame=frame,
@@ -179,13 +200,14 @@ def resample_pass(
         )
         target = Path(result.target)
         gaps = _planes_with_gaps(result.coverage)
+        short = _planes_shorter_than_exposure(scan.ttl_s, camera)
         np.savez(out_dir / f"{camera.channel}.coverage.npz", coverage=result.coverage.astype(np.float32))
         record = {
             "source": str(source),
             "scan_json": str(directory / "scan.json"),
             "camera_id": camera_id,
             "channel": camera.channel,
-            "time_model": "ttl_piecewise_linear",
+            "time_model": scan.time_model.name,
             "plane_spacing_um": scan.plane_spacing_um,
             "n_planes": int(result.coverage.shape[0]),
             "output_frame": frame,
@@ -206,6 +228,7 @@ def resample_pass(
             "frames_dropped": camera.frames_dropped,
             "dropped_frame_numbers": [int(n) for n in camera.dropped_frame_number],
             "planes_with_gaps": gaps,
+            "planes_shorter_than_exposure": short,
             "open_slots": result.open_slots,
             "open_planes": result.open_planes,
         }
@@ -220,6 +243,11 @@ def resample_pass(
             stdout.write(f"  {camera.frames_dropped} frame(s) dropped by the camera; their planes average the rest\n")
         if gaps:
             stdout.write(f"  {len(gaps)} plane(s) have rows with no coverage (first: {gaps[0]})\n")
+        if short:
+            stdout.write(
+                f"  {len(short)} plane(s) crossed in less than one exposure blur into their neighbours "
+                f"(first: {short[0]})\n"
+            )
         targets.append(target)
     return targets
 
