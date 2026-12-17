@@ -58,6 +58,19 @@ def held_gate_signals(signals: Signals, *, gates: Collection[str], keep: Collect
     return Signals.model_validate({**signals.model_dump(mode="json"), "waveforms": waveforms})
 
 
+def frozen_sweeps(signals: Signals, *, gates: Collection[str], cameras: Collection[str]) -> list[str]:
+    """Ports that sweep in ``signals`` but that a free-run pass would hold at rest, such as galvos or lenses.
+
+    Laser gates are held high and camera triggers are idle by design; any other port that varies over the
+    cycle would silently stop moving.
+    """
+    return sorted(
+        port
+        for port, array in signals.arrays().items()
+        if port not in gates and port not in cameras and float(np.ptp(array)) > 0
+    )
+
+
 def rest_signals(signals: Signals) -> Signals:
     """``signals`` with every port held at its rest level, to return held lines to rest."""
     arrays = signals.arrays()

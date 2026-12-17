@@ -76,6 +76,7 @@ from .free_run import (
     FreeRunOutputs,
     FreeRunPassInfo,
     free_run_outputs,
+    frozen_sweeps,
     held_gate_signals,
     rest_signals,
     write_events,
@@ -1549,12 +1550,10 @@ class Instrument:
 
         generator = self._hal.signal_generators.get(scan.generator)
         pacing = None if generator is None else await generator.get_edge_pacing()
-        # Free-run cameras need the encoder divider only to produce a DI stage TTL; a leading
-        # camera's Expose Out triggers the generator instead.
-        divides_encoder = scan.mode == "triggered" or (scan.ttl_line is not None and scan.camera_sync == "independent")
         if generator is None:
             violation("generator", f"'{scan.generator}' is not a signal generator.", (*loc, "generator"))
-        elif pacing is None and divides_encoder:
+        elif pacing is None:
+            # Free-run passes need it too: the planner places plane boundaries on divided encoder edges.
             violation("edge_pacing", f"Signal generator '{scan.generator}' has no edge source.", (*loc, "generator"))
         recorder = self._hal.recorders.get(scan.recorder)
         markers: dict[str, str] = {}
@@ -2946,6 +2945,13 @@ class Instrument:
             violations.append(f"line scan profile must sync exactly generator '{scan.generator}'")
         elif self._has_stage_waveforms(profile.sync[scan.generator]):
             violations.append("line scan profiles must not contain stage-step waveforms")
+        elif frozen := frozen_sweeps(
+            profile.sync[scan.generator], gates=set(profile.lasers), cameras=set(self._hal.cameras)
+        ):
+            violations.append(
+                f"free-run holds every output but the laser gates still, so {', '.join(frozen)} would stop sweeping; "
+                "use a profile without those waveforms"
+            )
         if violations or ttl_rate is None:
             return None, violations
         info, pacing, limits = await self._scan_capabilities(volume, scan)

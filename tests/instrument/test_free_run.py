@@ -8,7 +8,14 @@ import pytest
 from vxl.devices.camera import FrameNumbers
 from vxl.devices.daq.clocked import Signals
 from vxl.devices.daq.recording import FreeRunRecording
-from vxl.instrument.free_run import FreeRunPassInfo, free_run_outputs, held_gate_signals, rest_signals, write_events
+from vxl.instrument.free_run import (
+    FreeRunPassInfo,
+    free_run_outputs,
+    frozen_sweeps,
+    held_gate_signals,
+    rest_signals,
+    write_events,
+)
 
 SIGNALS = Signals.model_validate(
     {
@@ -44,6 +51,20 @@ def test_held_gate_signals_hold_gates_high_keep_followers_and_rest_the_rest():
     assert np.array_equal(arrays["camera_2"], SIGNALS.arrays()["camera_2"]), "a follower keeps its trigger"
     timing = (held.sample_rate, held.duration, held.rest_time)
     assert timing == (SIGNALS.sample_rate, SIGNALS.duration, SIGNALS.rest_time)
+
+
+def test_frozen_sweeps_names_ports_that_would_stop_moving():
+    galvo = {"type": "sine", "voltage": {"min": -1, "max": 1}, "window": {"min": 0, "max": 1}, "cycles": 2}
+    still = {"type": "pulse", "voltage": {"min": 0, "max": 2}, "window": {"min": 0, "max": 1}, "rest_voltage": 2}
+    signals = Signals.model_validate(
+        {
+            **SIGNALS.model_dump(mode="json"),
+            "waveforms": {**SIGNALS.model_dump(mode="json")["waveforms"], "galvo": galvo, "lens": still},
+        }
+    )
+
+    assert frozen_sweeps(signals, gates={"laser_488"}, cameras={"camera_1", "camera_2"}) == ["galvo"]
+    assert frozen_sweeps(SIGNALS, gates={"laser_488"}, cameras={"camera_1", "camera_2"}) == []
 
 
 def test_rest_signals_hold_every_line_at_its_rest_level():

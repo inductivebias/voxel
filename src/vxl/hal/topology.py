@@ -292,7 +292,7 @@ class HardwareTopology(RigConfig, frozen=True):
         if (scan := self.continuous_scan) is None:
             return []
         devices = self.device_uids
-        return [
+        violations = [
             Violation(
                 code="hal.continuous_scan.device_missing",
                 msg=f"Continuous scan {role} '{uid}' is not a configured device.",
@@ -301,6 +301,19 @@ class HardwareTopology(RigConfig, frozen=True):
             for role, uid in (("generator", scan.generator), ("recorder", scan.recorder))
             if uid not in devices
         ]
+        if scan.mode == "free_run" and scan.camera_sync == "camera_1_leads":
+            # An input-triggered generator cannot play a rest cycle after the pass, so the laser gate lines would
+            # stay at their held-high level with only the lasers' software disable between them and emission.
+            # Allow this once the rest levels can be written with a static output task.
+            violations.append(
+                Violation(
+                    code="hal.continuous_scan.camera_sync",
+                    msg="camera_1_leads is not available yet: after the pass the laser gate lines cannot be "
+                    "returned to rest.",
+                    loc=(*loc, "continuous_scan", "camera_sync"),
+                )
+            )
+        return violations
 
     def _stage_violations(self, loc: ViolationLoc) -> list[Violation]:
         devices = self.device_uids
