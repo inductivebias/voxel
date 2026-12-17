@@ -179,7 +179,10 @@ async def _nominal_calibration(camera: CameraHandle) -> dict[str, Any]:
     line_time_s = 0.0
     with suppress(Exception):
         readout_ms = await camera.props.get_value("readout_time_ms")
-        size = await camera.props.get_value("frame_size_px")
+        try:
+            size = await camera.props.get_value("output_frame_size_px")
+        except Exception:
+            size = await camera.props.get_value("frame_size_px")
         rows = size["y"] if isinstance(size, Mapping) else size.y
         if readout_ms is not None and rows:
             line_time_s = float(readout_ms) / 1000 / int(rows)
@@ -2153,26 +2156,38 @@ class Instrument:
                 height=tile_height,
                 traversal=task.traversal,
             )
+            y_directions: dict[int, Literal[1, -1]] = {}
             if task.scan is not None and task.scan.y_stack is not None:
                 positions = [Point2D(x=task.xy.points[0].x, y=y) for y in task.scan.y_stack.positions]
+                if task.scan.y_stack.serpentine:
+                    y_directions = {i: (-1 if i % 2 else 1) for i in range(len(positions))}
             resolved = [
                 (
                     point,
                     resolve_z(task.z, point),
                     state.resolve_routes(self._hal.topology, x=point.x, y=point.y),
+                    y_directions.get(idx, 1),
                 )
-                for point in positions
+                for idx, point in enumerate(positions)
             ]
             if task.scan is not None and task.scan.z_stack is not None:
                 resolved = [
-                    (point, ZRange(start=plane, end=plane), routes)
+                    (point, ZRange(start=plane, end=plane), routes, direction)
                     for plane in task.scan.z_stack.positions
-                    for point, _hold, routes in resolved
+                    for point, _hold, routes, direction in resolved
                 ]
             if task.iteration is IterationOrder.POSITION_MAJOR:
-                ordered = ((point, z, routes, profile) for point, z, routes in resolved for profile in task.profiles)
+                ordered = (
+                    (point, z, routes, direction, profile)
+                    for point, z, routes, direction in resolved
+                    for profile in task.profiles
+                )
             else:
-                ordered = ((point, z, routes, profile) for profile in task.profiles for point, z, routes in resolved)
+                ordered = (
+                    (point, z, routes, direction, profile)
+                    for profile in task.profiles
+                    for point, z, routes, direction in resolved
+                )
             planned_volumes.extend(
                 PlannedVolume(
                     task=task.id,
@@ -2182,12 +2197,13 @@ class Instrument:
                     z_start=z.start,
                     z_step=task.scan.spacing if task.scan else state.imaging.profiles[profile].z_step,
                     scan=task.scan,
+                    scan_direction=direction,
                     z_end=z.end,
                     routes=routes,
                     acquire_dark_frames=task.acquire_dark_frames,
                     dark_frame_count=task.dark_frame_count,
                 )
-                for point, z, routes, profile in ordered
+                for point, z, routes, direction, profile in ordered
             )
         return planned_volumes
 
@@ -2963,7 +2979,7 @@ class Instrument:
             return None, violations
         info, pacing, limits = await self._scan_capabilities(volume, scan)
         planned, violations = plan_free_run_pass(
-            start=volume.scan.start,
+            start=volume.scan.end if volume.scan_direction == -1 else volume.scan.start,
             spacing=volume.scan.spacing,
             planes=volume.frames_total,
             dwell_time_s=volume.scan.dwell_time_ms / 1000,
@@ -2974,6 +2990,7 @@ class Instrument:
             pacing=pacing,
             limits=limits,
             runway_s=volume.scan.runway_s,
+            direction=volume.scan_direction,
         )
         if planned is not None and planned.free_run is not None:
             for warning in planned.free_run.warnings:
@@ -3299,8 +3316,12 @@ class Instrument:
             camera_id: float(await camera.props.get_value("exposure_time_ms")) / 1000
             for camera_id, camera in cameras.items()
         }
-        start = volume.scan.start if volume.scan is not None else volume.z_start
         direction: Literal[1, -1] = 1 if planned.end >= planned.start else -1
+        start = (
+            (volume.scan.end if direction == -1 else volume.scan.start)
+            if volume.scan is not None
+            else volume.z_start
+        )
 
         progress.prepared = True
         prepared = await axis.prepare_continuous_scan(planned.start, planned.speed)

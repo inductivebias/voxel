@@ -90,6 +90,7 @@ class YScanRows(RecordModel):
     start: float = Field(allow_inf_nan=False)
     end: float = Field(allow_inf_nan=False)
     step: float = Field(default=500, gt=0, allow_inf_nan=False)
+    serpentine: bool = False
 
     @model_validator(mode="after")
     def _check_range(self) -> Self:
@@ -197,6 +198,7 @@ class PlannedVolume(RecordModel):
     z_end: float = Field(allow_inf_nan=False)
     routes: dict[str, str] = Field(default_factory=dict)
     scan: LineScan | None = None
+    scan_direction: Literal[1, -1] = 1
     acquire_dark_frames: bool = False
     dark_frame_count: int = Field(default=256, ge=1, le=4096)
 

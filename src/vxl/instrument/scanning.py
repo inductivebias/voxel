@@ -14,6 +14,7 @@ import logging
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Literal
 
 from pydantic import ValidationError
 
@@ -294,6 +295,7 @@ def plan_free_run_pass(
     pacing: EdgePacing,
     limits: tuple[float, float],
     runway_s: float | None = None,
+    direction: Literal[1, -1] = 1,
 ) -> tuple[ContinuousPass | None, list[str]]:
     """Plan a free-run pass whose stage TTLs bound ``planes`` planes ``spacing`` apart from ``start``.
 
@@ -351,35 +353,49 @@ def plan_free_run_pass(
     violations.extend(filter_errors)
 
     window_length = planes * spacing
-    window, window_errors = _window_plan(pacing, info, start, window_length)
+    low = start - window_length if direction == -1 else start
+    window, window_errors = _window_plan(pacing, info, low, window_length)
+    if window is not None and direction == -1:
+        window = (window[1], window[0])
     violations.extend(window_errors)
 
     # A frame that starts just before the last TTL must finish before the stage may decelerate.
     longest_frame_s = max(1 / rate for rate in frame_rates_hz.values())
     ramp = _ramp(speed, info)
     initial_delay = max(scan.lead_in_edges, math.ceil(ramp / edge) + 2)
-    pass_start = start - (initial_delay - 1) * edge
-    window_end = start + window_length
-    last_ttl_end = (
-        start
-        + ((2 if window else 1) + planes * divider + _TRAILING_EDGES) * edge
+    pass_start_0 = -(initial_delay - 1) * edge
+    window_end_0 = window_length
+    last_ttl_end_0 = (
+        ((2 if window else 1) + planes * divider + _TRAILING_EDGES) * edge
         + speed * (longest_frame_s + _LEAD_OUT_S)
     )
-    pass_end = max(last_ttl_end, window_end + speed * _LEAD_OUT_S) + ramp
+    pass_end_0 = max(last_ttl_end_0, window_end_0 + speed * _LEAD_OUT_S) + ramp
     if runway_s is not None:
-        pass_start, pass_end, initial_delay, runway_errors = _apply_runway(
+        pass_start_0, pass_end_0, initial_delay, runway_errors = _apply_runway(
             runway_s,
             speed=speed,
             edge=edge,
             round_up=True,
-            z_start=start,
-            window_end=window_end,
-            start=pass_start,
-            end=pass_end,
+            z_start=0.0,
+            window_end=window_end_0,
+            start=pass_start_0,
+            end=pass_end_0,
         )
         violations.extend(runway_errors)
     initial_delay = 2 if window is not None else initial_delay
-    violations.extend(_range_violations(pass_start, pass_end, limits))
+    before = -pass_start_0
+    after = pass_end_0 - window_length
+    if direction == 1:
+        pass_start = start - before
+        pass_end = start + window_length + after
+        first_ttl = (start if window else pass_start) + (initial_delay - 1) * edge
+        first_exposure = (first_ttl, first_ttl + edge)
+    else:
+        pass_start = start + before
+        pass_end = start - window_length - after
+        first_ttl = (start if window else pass_start) - (initial_delay - 1) * edge
+        first_exposure = (first_ttl - edge, first_ttl)
+    violations.extend(_range_violations(min(pass_start, pass_end), max(pass_start, pass_end), limits))
     division, division_errors = _division(
         cycles=planes + 1,
         divider=divider,
@@ -392,8 +408,7 @@ def plan_free_run_pass(
 
     if violations or division is None:
         return None, violations
-    timeout_s = _MIN_TIMEOUT_S + 2 * (pass_end - pass_start) / speed
-    first_ttl = (start if window else pass_start) + (initial_delay - 1) * edge
+    timeout_s = _MIN_TIMEOUT_S + 2 * abs(pass_end - pass_start) / speed
     return (
         ContinuousPass(
             start=pass_start,
@@ -401,7 +416,7 @@ def plan_free_run_pass(
             speed=speed,
             division=division,
             window=window,
-            first_exposure=(first_ttl, first_ttl + edge),
+            first_exposure=first_exposure,
             timeout_s=timeout_s,
             free_run=FreeRunPlan(
                 plane_spacing=spacing,

@@ -101,8 +101,8 @@ def load_free_run_pass(directory: Path) -> FreeRunPass:
         raise ValueError(f"{directory / 'scan.json'} is not a free-run pass (mode={record.get('mode')!r})")
     free_run = _required(record, "free_run", "scan.json")
     direction = free_run.get("scan_direction", 1)
-    if direction != 1:
-        raise ValueError(f"Only positive scans are supported, got scan_direction={direction}")
+    if direction not in (1, -1):
+        raise ValueError(f"Invalid scan_direction={direction}; expected 1 or -1")
     events_path = directory / _required(free_run, "events_file", "free_run")
     with np.load(events_path) as events:
         arrays = {key: np.asarray(events[key]) for key in events.files}
@@ -137,7 +137,7 @@ def load_free_run_pass(directory: Path) -> FreeRunPass:
             readout_order=_readout_order(calibration.get("readout_order", "top_down"), camera_id),
             calibration_source=str(calibration.get("source", "nominal")),
         )
-    model = time_model(ttl_s, arrays.get("encoder_t_s"), arrays.get("encoder_um"), direction=1)
+    model = time_model(ttl_s, arrays.get("encoder_t_s"), arrays.get("encoder_um"), direction=direction)
     return FreeRunPass(directory=directory, free_run=free_run, time_model=model, cameras=cameras)
 
 

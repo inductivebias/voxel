@@ -744,18 +744,27 @@ class ZaberContinuousScanner(ContinuousScanner):
                 raise RuntimeError("Prepare the scan before arming its window")
             if self._window_output is None or self._window_triggers is None:
                 raise RuntimeError("No Zaber window output configured")
-            if not all(math.isfinite(v) for v in (start, end)) or start >= end:
-                raise ValueError("Window must have finite increasing bounds")
-            if self._state()["encoder_position"] >= start:
-                raise RuntimeError("Stage must be below the window before arming")
-            self._check_within_limits("window start", start)
-            self._check_within_limits("window end", end)
-            self._disarm_window()
-            try:
+            if not all(math.isfinite(v) for v in (start, end)) or start == end:
+                raise ValueError("Window must have finite distinct bounds")
+            pos = self._state()["encoder_position"]
+            if start < end:
+                if pos >= start:
+                    raise RuntimeError("Stage must be below the window before arming")
                 conditions = (
                     (start, TriggerCondition.GE, 1),
                     (end, TriggerCondition.GE, 0),
                 )
+            else:
+                if pos <= start:
+                    raise RuntimeError("Stage must be above the window before arming")
+                conditions = (
+                    (start, TriggerCondition.LE, 1),
+                    (end, TriggerCondition.LE, 0),
+                )
+            self._check_within_limits("window start", start)
+            self._check_within_limits("window end", end)
+            self._disarm_window()
+            try:
                 for number, (position, condition, value) in zip(self._window_triggers[:2], conditions, strict=True):
                     trigger = self._device.triggers.get_trigger(number)
                     trigger.fire_when_setting(
