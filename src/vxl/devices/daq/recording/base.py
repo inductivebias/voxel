@@ -18,6 +18,8 @@ from pydantic import BaseModel, Field, TypeAdapter, model_validator
 from rigup import Device, DeviceController, DeviceHandle, describe
 from vxl.devices.base import DeviceType
 
+from .free_run import FreeRunArm, FreeRunRecording
+
 RecorderState = Literal["idle", "recording"]
 _MARKERS_ADAPTER = TypeAdapter(dict[str, str])
 # Backward travel tolerated between the motion start and the last exposure. This only
@@ -311,6 +313,10 @@ class PositionRecorderController(DeviceController["PositionRecorder"]):
     async def arm(self, request: RecorderArm) -> None:
         await self._run_sync(self.device.arm, request)
 
+    @describe(label="Arm Free Run", desc="Start recording every exposure, the encoder trace and the stage TTLs")
+    async def arm_free_run(self, request: FreeRunArm) -> None:
+        await self._run_sync(self.device.arm_free_run, request)
+
     @describe(label="Mark Motion", desc="Mark the current sample as the start of motion")
     async def mark_motion(self) -> None:
         await self._run_sync(self.device.mark_motion)
@@ -318,6 +324,10 @@ class PositionRecorderController(DeviceController["PositionRecorder"]):
     @describe(label="Finish", desc="Stop recording and return the encoder position at every exposure")
     async def finish(self, timeout_s: float) -> RecordedPass:
         return await self._run_sync(self.device.finish, timeout_s)
+
+    @describe(label="Finish Free Run", desc="Stop recording and return every event of the free-run pass")
+    async def finish_free_run(self, timeout_s: float) -> FreeRunRecording:
+        return await self._run_sync(self.device.finish_free_run, timeout_s)
 
     @describe(label="Abort", desc="Stop recording and discard the pass")
     async def abort(self) -> None:
@@ -330,6 +340,9 @@ class PositionRecorder(Device):
     One pass at a time: ``arm`` starts recording, ``mark_motion`` marks the sample at
     which the stage was commanded to move, and ``finish`` returns the encoder position at
     every marker's exposures. Positions must increase through the pass.
+
+    A free-run pass is armed with ``arm_free_run`` and ended with ``finish_free_run``; it
+    keeps every exposure edge, the encoder trace, and the stage TTLs (see ``free_run``).
     """
 
     __DEVICE_TYPE__: ClassVar[str] = DeviceType.POSITION_RECORDER
@@ -362,12 +375,22 @@ class PositionRecorder(Device):
 
     @property
     @abstractmethod
+    @describe(label="Sample Rate", units="Hz", desc="Rate of the shared sample clock every input is read on")
+    def sample_rate_hz(self) -> float:
+        """The recorder's sample clock rate; event times resolve to one period of it."""
+
+    @property
+    @abstractmethod
     def is_recording(self) -> bool:
         """True from a successful ``arm`` until ``finish`` or ``abort`` releases the hardware."""
 
     @abstractmethod
     def arm(self, request: RecorderArm) -> None:
         """Reserve the inputs and start recording at the encoder position ``request.origin``."""
+
+    @abstractmethod
+    def arm_free_run(self, request: FreeRunArm) -> None:
+        """Reserve the inputs and start a free-run recording at the encoder position ``request.origin``."""
 
     @abstractmethod
     def mark_motion(self) -> None:
@@ -386,6 +409,19 @@ class PositionRecorder(Device):
         """
 
     @abstractmethod
+    def finish_free_run(self, timeout_s: float) -> FreeRunRecording:
+        """Stop a free-run recording, release the hardware, and return everything it kept.
+
+        Violations are reported in the result, not raised.
+
+        Args:
+            timeout_s: Longest to wait for a read already in progress to finish.
+
+        Raises:
+            RuntimeError: If recording itself failed, or the armed pass is not a free-run pass.
+        """
+
+    @abstractmethod
     def abort(self) -> None:
         """Stop recording, release the hardware, and discard the pass. Idempotent."""
 
@@ -397,8 +433,15 @@ class PositionRecorderHandle(DeviceHandle["PositionRecorder"]):
     async def arm(self, request: RecorderArm) -> None:
         await self.call("arm", request)
 
+    async def arm_free_run(self, request: FreeRunArm) -> None:
+        await self.call("arm_free_run", request)
+
     async def mark_motion(self) -> None:
         await self.call("mark_motion")
+
+    async def finish_free_run(self, timeout_s: float) -> FreeRunRecording:
+        value = await self.call("finish_free_run", timeout_s)
+        return value if isinstance(value, FreeRunRecording) else FreeRunRecording.model_validate(value)
 
     async def finish(self, timeout_s: float) -> RecordedPass:
         value = await self.call("finish", timeout_s)
@@ -418,6 +461,9 @@ class PositionRecorderHandle(DeviceHandle["PositionRecorder"]):
 
     async def get_filter_s(self) -> float:
         return float(await self.props.get_value("filter_s"))
+
+    async def get_sample_rate_hz(self) -> float:
+        return float(await self.props.get_value("sample_rate_hz"))
 
 
 __all__ = [
