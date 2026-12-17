@@ -77,9 +77,13 @@ def build_parser() -> argparse.ArgumentParser:
     scout.add_argument("--profile", dest="profile_id", help="imaging profile id (default: first profile)")
     scout.add_argument("--x", type=float, nargs=2, default=[20000.0, 130000.0], metavar=("START", "END"), help="X range (um)")
     scout.add_argument("--y", type=float, nargs=2, default=[20000.0, 82000.0], metavar=("START", "END"), help="Y range (um)")
-    scout.add_argument("--y-step", type=float, default=3000.0, help="coarse Y step (um)")
+    scout.add_argument("--y-step", type=float, default=2000.0, help="fine Y step (um)")
+    scout.add_argument("--coarse-y-step", type=float, default=6000.0, help="Pass 1 coarse Y step (um)")
+    scout.add_argument("--edge-band", type=float, default=5000.0, help="narrow-band half-width around edges (um)")
+    scout.add_argument("--no-adaptive", action="store_false", dest="adaptive", help="disable 2-pass narrow-band contouring")
     scout.add_argument("--z", type=float, nargs="+", default=[16000.0, 16620.4], help="coarse Z plane(s) (um)")
-    scout.add_argument("--speed", type=float, default=16667.0, help="X scout speed (um/s)")
+    scout.add_argument("--speed", type=float, default=25000.0, help="X scout speed (um/s)")
+    scout.add_argument("--accel", type=float, default=30000.0, help="X scout acceleration (um/s^2)")
     scout.add_argument("--snr", type=float, default=8.0, help="tissue SNR threshold")
     scout.add_argument("--min-delta", type=float, default=5.0, help="minimum p99 - bg counts")
     scout.add_argument("--min-run", type=int, default=3, help="minimum consecutive tissue samples in X")
@@ -174,8 +178,12 @@ def run(
             x_range=(args.x[0], args.x[1]),
             y_range=(args.y[0], args.y[1]),
             y_step=args.y_step,
+            coarse_y_step=args.coarse_y_step,
+            edge_band=args.edge_band,
+            adaptive=args.adaptive,
             z_positions=args.z,
             speed=args.speed,
+            acceleration=args.accel,
             snr=args.snr,
             min_delta=args.min_delta,
             min_run=args.min_run,

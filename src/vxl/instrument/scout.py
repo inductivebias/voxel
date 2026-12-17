@@ -1,4 +1,4 @@
-"""Continuous no-Zarr scout runner that keeps laser and camera streaming across serpentine XY/Z sweeps."""
+"""Continuous no-Zarr scout runner with adaptive narrow-band contour refinement."""
 
 import asyncio
 import json
@@ -25,13 +25,17 @@ from vxl.preview.protocol import PreviewFrame
 
 @dataclass(frozen=True)
 class ScoutConfig:
-    """Parameters for a continuous serpentine scout sweep."""
+    """Parameters for a continuous serpentine / adaptive narrow-band scout sweep."""
 
     x_range_um: tuple[float, float] = (20000.0, 130000.0)
     y_range_um: tuple[float, float] = (20000.0, 82000.0)
-    y_step_um: float = 3000.0
+    y_step_um: float = 2000.0
+    coarse_y_step_um: float = 6000.0
+    edge_band_um: float = 5000.0
+    adaptive: bool = True
     z_positions_um: tuple[float, ...] = (16000.0, 16620.4)
-    speed_um_s: float = 16667.0
+    speed_um_s: float = 25000.0
+    acceleration_um_s2: float = 30000.0
     ramp_margin_um: float = 8000.0
     snr_threshold: float = 8.0
     min_delta: float = 5.0
@@ -41,11 +45,23 @@ class ScoutConfig:
 RowCallback = Callable[[int, int, float, float, list[ScoutSample]], None]
 
 
-async def _set_axis_speed(axis: Any, speed: float) -> None:
+async def _set_axis_motion(axis: Any, *, speed: float, acceleration: float | None = None) -> None:
     if hasattr(axis, "props"):
-        await axis.props.set(speed=speed)
+        updates: dict[str, Any] = {"speed": speed}
+        if acceleration is not None:
+            updates["acceleration"] = acceleration
+        await axis.props.set(**updates)
     else:
         await axis.set_speed(speed)
+
+
+async def _get_axis_accel(axis: Any) -> float | None:
+    if hasattr(axis, "props"):
+        try:
+            return await axis.props.get_value("acceleration")
+        except Exception:
+            return None
+    return None
 
 
 def write_overview_omezarr(
@@ -63,11 +79,7 @@ def write_overview_omezarr(
     n_z = len(cfg.z_positions_um)
     n_y = int(np.floor((y_hi - y_lo) / cfg.y_step_um + 1e-9)) + 1
     n_x = max(1, int(math.ceil((x_hi - x_lo) / x_step_um)))
-    z_step = (
-        abs(cfg.z_positions_um[1] - cfg.z_positions_um[0])
-        if n_z > 1
-        else 624.0
-    )
+    z_step = abs(cfg.z_positions_um[1] - cfg.z_positions_um[0]) if n_z > 1 else 624.0
 
     grid = np.zeros((1, n_z, n_y, n_x), dtype=np.uint8)
     z_map = {z: i for i, z in enumerate(cfg.z_positions_um)}
@@ -156,21 +168,17 @@ async def run_continuous_scout(
     cfg: ScoutConfig,
     on_row: RowCallback | None = None,
 ) -> tuple[list[ScoutSample], TissueEnvelope]:
-    """Sweep serpentine X rows at ``cfg.z_positions_um`` with laser and preview active continuously.
-
-    Returns all ``ScoutSample``s collected and the resulting ``TissueEnvelope``.
-    """
+    """Sweep serpentine or 2-pass adaptive narrow-band X rows with laser and preview continuously on."""
     x_lo, x_hi = cfg.x_range_um
     y_lo, y_hi = cfg.y_range_um
     n_y = int(np.floor((y_hi - y_lo) / cfg.y_step_um + 1e-9)) + 1
-    y_rows = [y_lo + i * cfg.y_step_um for i in range(n_y)]
-    total_strips = len(cfg.z_positions_um) * len(y_rows)
+    fine_ys = [y_lo + i * cfg.y_step_um for i in range(n_y)]
 
-    # Clamp pass endpoints to stage limits so ramp_margin_um never exceeds travel range.
     lower_x = await stage.x.get_lower_limit()
     upper_x = await stage.x.get_upper_limit()
-    pass_lo = max(lower_x, x_lo - cfg.ramp_margin_um)
-    pass_hi = min(upper_x, x_hi + cfg.ramp_margin_um)
+
+    def _clamped_pass(a: float, b: float) -> tuple[float, float]:
+        return max(lower_x, a - cfg.ramp_margin_um), min(upper_x, b + cfg.ramp_margin_um)
 
     samples: list[ScoutSample] = []
     active_row: dict[str, Any] | None = None
@@ -186,6 +194,7 @@ async def run_continuous_scout(
         row_frames.append((time.monotonic(), arr))
 
     prev_speed = await stage.x.get_speed()
+    prev_accel = await _get_axis_accel(stage.x)
     await camera.start_preview(TriggerMode.OFF)
     if hasattr(camera, "subscribe"):
         unsubscribe = camera.subscribe("preview", _on_frame)
@@ -199,38 +208,95 @@ async def run_continuous_scout(
         else:
             await laser.enable_output()
 
+    sweep_count = 0
+
+    async def _sweep_span(y_um: float, z_um: float, sx: float, ex: float, total_est: int) -> list[ScoutSample]:
+        nonlocal sweep_count, active_row
+        px0, px1 = _clamped_pass(sx, ex)
+        # Start from whichever end is closer to current X so short edge bands don't waste retrace time.
+        cur_x = await stage.x.get_position() if hasattr(stage.x, "get_position") else px0
+        start_x, end_x = (px0, px1) if abs(cur_x - px0) <= abs(cur_x - px1) else (px1, px0)
+        await stage.y.move_abs(y_um, wait=True)
+        await stage.x.move_abs(start_x, wait=True)
+        row_frames.clear()
+        t0 = time.monotonic()
+        active_row = {"y": y_um, "z": z_um}
+        await stage.x.move_abs(end_x, wait=True)
+        t1 = time.monotonic()
+        active_row = None
+
+        row_samples: list[ScoutSample] = []
+        span_t = max(t1 - t0, 1e-6)
+        for tf, arr in row_frames:
+            frac = max(0.0, min(1.0, (tf - t0) / span_t))
+            x_um = start_x + frac * (end_x - start_x)
+            if x_lo <= x_um <= x_hi:
+                row_samples.append(summarize_scout_frame(arr, x_um=x_um, y_um=y_um, z_um=z_um))
+        samples.extend(row_samples)
+        sweep_count += 1
+        if on_row is not None:
+            on_row(sweep_count, total_est, y_um, z_um, row_samples)
+        return row_samples
+
     try:
-        # Move to starting corner before setting scout speed.
+        pass_lo, _ = _clamped_pass(x_lo, x_hi)
         await stage.z.move_abs(cfg.z_positions_um[0], wait=True)
-        await stage.y.move_abs(y_rows[0], wait=True)
+        await stage.y.move_abs(fine_ys[0], wait=True)
         await stage.x.move_abs(pass_lo, wait=True)
-        await _set_axis_speed(stage.x, cfg.speed_um_s)
+        await _set_axis_motion(stage.x, speed=cfg.speed_um_s, acceleration=cfg.acceleration_um_s2)
 
-        strip_idx = 0
-        for z_um in cfg.z_positions_um:
-            await stage.z.move_abs(z_um, wait=True)
-            for y_um in y_rows:
-                await stage.y.move_abs(y_um, wait=True)
-                forward = strip_idx % 2 == 0
-                start_x, end_x = (pass_lo, pass_hi) if forward else (pass_hi, pass_lo)
-                row_frames.clear()
-                t0 = time.monotonic()
-                active_row = {"y": y_um, "z": z_um}
-                await stage.x.move_abs(end_x, wait=True)
-                t1 = time.monotonic()
-                active_row = None
+        if not cfg.adaptive:
+            total = len(cfg.z_positions_um) * len(fine_ys)
+            for z_um in cfg.z_positions_um:
+                await stage.z.move_abs(z_um, wait=True)
+                for y_um in fine_ys:
+                    await _sweep_span(y_um, z_um, x_lo, x_hi, total)
+        else:
+            # Pass 1: coarse Z0 hit-finder
+            n_coarse = int(np.floor((y_hi - y_lo) / cfg.coarse_y_step_um + 1e-9)) + 1
+            coarse_ys = [y_lo + i * cfg.coarse_y_step_um for i in range(n_coarse)]
+            z0 = cfg.z_positions_um[0]
+            await stage.z.move_abs(z0, wait=True)
+            coarse_hits: dict[float, tuple[float, float]] = {}
+            for y_um in coarse_ys:
+                rs = await _sweep_span(y_um, z0, x_lo, x_hi, len(coarse_ys))
+                hits = detect_tissue_samples(
+                    rs,
+                    snr_threshold=cfg.snr_threshold,
+                    min_delta=cfg.min_delta,
+                    min_run_length=cfg.min_run_length,
+                )
+                if hits:
+                    coarse_hits[y_um] = (min(s.x_um for s in hits), max(s.x_um for s in hits))
 
-                row_samples: list[ScoutSample] = []
-                span_t = max(t1 - t0, 1e-6)
-                for tf, arr in row_frames:
-                    frac = max(0.0, min(1.0, (tf - t0) / span_t))
-                    x_um = start_x + frac * (end_x - start_x)
-                    if x_lo <= x_um <= x_hi:
-                        row_samples.append(summarize_scout_frame(arr, x_um=x_um, y_um=y_um, z_um=z_um))
-                samples.extend(row_samples)
-                if on_row is not None:
-                    on_row(strip_idx + 1, total_strips, y_um, z_um, row_samples)
-                strip_idx += 1
+            if coarse_hits:
+                hit_ys = sorted(coarse_hits)
+                y_min_hit = max(y_lo, hit_ys[0] - cfg.coarse_y_step_um)
+                y_max_hit = min(y_hi, hit_ys[-1] + cfg.coarse_y_step_um)
+                # Pass 2: narrow-band edge-tracking on intermediate fine Y rows
+                coarse_set = {round(y, 3) for y in coarse_ys}
+                refine_ys = [
+                    y for y in fine_ys if y_min_hit - 1e-3 <= y <= y_max_hit + 1e-3 and round(y, 3) not in coarse_set
+                ]
+                est_total = sweep_count + len(refine_ys) + len(cfg.z_positions_um[1:]) * len(hit_ys)
+                xs_l = [coarse_hits[y][0] for y in hit_ys]
+                xs_r = [coarse_hits[y][1] for y in hit_ys]
+                for y_um in refine_ys:
+                    xl = float(np.interp(y_um, hit_ys, xs_l))
+                    xr = float(np.interp(y_um, hit_ys, xs_r))
+                    if xr - xl <= 2.5 * cfg.edge_band_um:
+                        await _sweep_span(y_um, z0, max(x_lo, xl - cfg.edge_band_um), min(x_hi, xr + cfg.edge_band_um), est_total)
+                    else:
+                        await _sweep_span(y_um, z0, max(x_lo, xl - cfg.edge_band_um), min(x_hi, xl + cfg.edge_band_um), est_total)
+                        await _sweep_span(y_um, z0, max(x_lo, xr - cfg.edge_band_um), min(x_hi, xr + cfg.edge_band_um), est_total)
+
+                # Z1+ passes: only sweep the tissue Y rows clipped to [min(xl), max(xr)] + band
+                gx_lo = max(x_lo, min(xs_l) - cfg.edge_band_um)
+                gx_hi = min(x_hi, max(xs_r) + cfg.edge_band_um)
+                for z_um in cfg.z_positions_um[1:]:
+                    await stage.z.move_abs(z_um, wait=True)
+                    for y_um in hit_ys:
+                        await _sweep_span(y_um, z_um, gx_lo, gx_hi, est_total)
     finally:
         active_row = None
         if unsubscribe is not None:
@@ -244,7 +310,7 @@ async def run_continuous_scout(
         )
         await camera.stop_preview()
         if prev_speed is not None:
-            await _set_axis_speed(stage.x, prev_speed)
+            await _set_axis_motion(stage.x, speed=prev_speed, acceleration=prev_accel)
 
     detected = detect_tissue_samples(
         samples,

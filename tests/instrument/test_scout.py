@@ -34,6 +34,9 @@ class _FakeAxis:
         self.speed = speed
         self.moves: list[float] = []
 
+    async def get_position(self) -> float:
+        return self.pos
+
     async def get_lower_limit(self) -> float:
         return self.lo
 
@@ -112,6 +115,7 @@ async def test_run_continuous_scout_serpentine_no_restart(tmp_path: Path) -> Non
         y_step_um=3000.0,
         z_positions_um=(16000.0,),
         speed_um_s=16667.0,
+        adaptive=False,
         ramp_margin_um=0.0,
         min_run_length=2,
     )
