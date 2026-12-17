@@ -110,10 +110,13 @@ class LiveGenerator:
         *,
         viewport: LiveViewport | None = None,
         target_width: int = OVERVIEW_WIDTH,
+        max_fps: float | None = None,
     ) -> None:
         self._camera_id = device_id
         self._sink = sink
         self._target_width: int = target_width
+        self._min_interval_s: float = 1.0 / max_fps if max_fps and max_fps > 0 else 0.0
+        self._last_overview_s: float = 0.0
         self._viewport = viewport or LiveViewport()
         self._log = logging.getLogger(f"{self._camera_id}.LiveGenerator")
 
@@ -162,7 +165,10 @@ class LiveGenerator:
         )
 
         self.health.record_frame()
-        if self._overview_future is None or self._overview_future.done():
+        now = time.monotonic()
+        within_rate_limit = self._min_interval_s <= 0.0 or (now - self._last_overview_s) >= self._min_interval_s
+        if within_rate_limit and (self._overview_future is None or self._overview_future.done()):
+            self._last_overview_s = now
             gen_start = time.perf_counter()
             work_epoch = self._work_epoch
             loop = asyncio.get_running_loop()
