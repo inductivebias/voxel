@@ -61,7 +61,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--frame", choices=["stage", "camera"], dest="output_frame", help="C1 frame (default: the pass's output_frame)"
     )
     resample.add_argument(
-        "--angle-deg", type=float, dest="sheet_angle_deg", help="sheet angle to the motion (default: S1 shear affine)"
+        "--angle-deg",
+        type=float,
+        dest="sheet_angle_deg",
+        help="sheet angle to the motion; keeps the S1 shear's direction (default: S1 shear affine)",
     )
     resample.add_argument(
         "--voxel-size", type=float, nargs=2, metavar=("Y", "X"), help="stage-frame C1 row and column size (um)"

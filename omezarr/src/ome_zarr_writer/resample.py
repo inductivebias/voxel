@@ -966,9 +966,10 @@ def resample_dataset(
     `ttl_s` is the time model (see `time_model`), or TTL times with linear timing between them.
     C1 plane k is the weighted mean of the light collected while the sample was in plane k, with
     z voxel size `plane_spacing` and plane centres at the TTL interval midpoints. TTL 0 is taken to
-    sit at the source's z origin. The sheet geometry is the source's shear affine, or
-    `shear_xz = cos(sheet_angle_deg)` when given. In the `"camera"` frame C1 keeps the source's
-    pixel grid and shear affine; in the `"stage"` frame C1 is unsheared, with voxel size
+    sit at the source's z origin. The sheet geometry is the source's shear affine; `sheet_angle_deg`,
+    when given, sets `|shear_xz| = cos(sheet_angle_deg)` and keeps the source's sign and yz shear.
+    In the `"camera"` frame C1 keeps the source's pixel grid and shear affine; in the `"stage"` frame
+    C1 is unsheared, with voxel size
     `(plane_spacing, *voxel_size_yx)` (default: the camera's sampling along each stage axis).
     Frames without a usable time are skipped and returned in `frames_skipped`.
     """
@@ -982,7 +983,9 @@ def resample_dataset(
         raise ValueError(f"Timing lists {n_frames} frames but {source} holds {shape.z}")
     geometry = SourceGeometry.read(meta)
     if sheet_angle_deg is not None:
-        geometry = SourceGeometry(geometry.voxel_size, geometry.origin, shear_xz_from_angle(sheet_angle_deg), 0.0)
+        # The angle replaces the tilt's size; its direction (the sign of the source's shear) and any yz shear stay.
+        shear_xz = math.copysign(shear_xz_from_angle(sheet_angle_deg), geometry.shear_xz or 1.0)
+        geometry = SourceGeometry(geometry.voxel_size, geometry.origin, shear_xz, geometry.shear_yz)
     mapping, voxel, origin, shear_xz, shear_yz = _output_geometry(
         geometry,
         shape,

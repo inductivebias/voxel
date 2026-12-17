@@ -159,3 +159,18 @@ def test_resample_command_writes_c1_coverage_and_record_for_a_pass_with_an_untim
     assert stage.shear_xz == 0.0
     assert stage.voxel_size.x == pytest.approx(0.4 * np.sqrt(0.75))
     assert stage.volume_shape.z == n_planes + 1
+
+
+def test_resample_command_angle_override_keeps_the_source_shear_direction(tmp_path: Path) -> None:
+    ttl = np.arange(4) * 3.0e-3
+    start, end = ttl[:-1], ttl[1:]
+    frames = np.full((3, 4, 6), 1000, dtype=np.uint16)
+    _write_pass(tmp_path / "pass", frames, ttl, start, end, shear_xz=-0.5)
+
+    status = run(["resample", str(tmp_path / "pass"), "--angle-deg", "45"], stdout=io.StringIO(), stderr=io.StringIO())
+
+    assert status == 0
+    c1 = OmeZarrDataset.read_metadata(tmp_path / "pass" / "resampled" / "green.ome.zarr")
+    assert c1.shear_xz == pytest.approx(-np.cos(np.radians(45.0))), "the angle sets the size, the source the sign"
+    record = json.loads((tmp_path / "pass" / "resampled" / "green.resample.json").read_text())
+    assert record["time_model"] == "encoder_trace"
