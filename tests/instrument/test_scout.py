@@ -1,0 +1,123 @@
+"""Unit tests for the continuous no-Zarr scout runner."""
+
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+import pytest
+
+from vxl.instrument.scout import ScoutConfig, run_continuous_scout
+
+
+class _FakeSignal:
+    def __init__(self) -> None:
+        self._cb: Any = None
+
+    def subscribe(self, cb: Any) -> Any:
+        self._cb = cb
+        return lambda: setattr(self, "_cb", None)
+
+    def emit(self, frame: np.ndarray) -> None:
+        if self._cb is not None:
+            self._cb(frame)
+
+
+class _FakeAxis:
+    def __init__(self, lo: float = 0.0, hi: float = 150000.0, speed: float = 5000.0) -> None:
+        self.pos = lo
+        self.lo = lo
+        self.hi = hi
+        self.speed = speed
+        self.moves: list[float] = []
+
+    async def get_lower_limit(self) -> float:
+        return self.lo
+
+    async def get_upper_limit(self) -> float:
+        return self.hi
+
+    async def get_speed(self) -> float:
+        return self.speed
+
+    async def set_speed(self, speed: float) -> None:
+        self.speed = speed
+
+    async def move_abs(self, target: float, *, wait: bool = False) -> None:
+        self.pos = target
+        self.moves.append(target)
+
+
+class _FakeStage:
+    def __init__(self, camera: "_FakeCamera") -> None:
+        self.x = _FakeXAxis(camera)
+        self.y = _FakeAxis()
+        self.z = _FakeAxis()
+
+
+class _FakeXAxis(_FakeAxis):
+    def __init__(self, camera: "_FakeCamera") -> None:
+        super().__init__()
+        self._camera = camera
+
+    async def move_abs(self, target: float, *, wait: bool = False) -> None:
+        start = self.pos
+        await super().move_abs(target, wait=wait)
+        if abs(target - start) > 20000.0:
+            # Emit 10 frames across the sweep; middle 4 have bright tissue.
+            for i in range(10):
+                frame = np.full((16, 16), 20, dtype=np.uint8)
+                if 3 <= i <= 6:
+                    frame[4:12, 4:12] = 90
+                self._camera.preview_frames.emit(frame)
+
+
+class _FakeCamera:
+    def __init__(self) -> None:
+        self.preview_frames = _FakeSignal()
+        self.started = 0
+        self.stopped = 0
+
+    async def start_preview(self, *_args: Any) -> str:
+        self.started += 1
+        return "preview"
+
+    async def stop_preview(self) -> None:
+        self.stopped += 1
+
+
+@dataclass
+class _FakeLaser:
+    enabled: int = 0
+    disabled: int = 0
+
+    async def enable_output(self) -> None:
+        self.enabled += 1
+
+    async def disable_output(self) -> None:
+        self.disabled += 1
+
+
+@pytest.mark.asyncio
+async def test_run_continuous_scout_serpentine_no_restart() -> None:
+    cam = _FakeCamera()
+    stage = _FakeStage(cam)
+    laser = _FakeLaser()
+    cfg = ScoutConfig(
+        x_range_um=(20000.0, 130000.0),
+        y_range_um=(20000.0, 26000.0),
+        y_step_um=3000.0,
+        z_positions_um=(16000.0,),
+        speed_um_s=16667.0,
+        ramp_margin_um=0.0,
+        min_run_length=2,
+    )
+    samples, env = await run_continuous_scout(stage=stage, camera=cam, lasers=[laser], cfg=cfg)
+
+    # Preview & laser enabled/disabled exactly once across all 3 serpentine rows
+    assert cam.started == 1
+    assert cam.stopped == 1
+    assert laser.enabled == 1
+    assert laser.disabled == 1
+    assert stage.x.speed == 5000.0  # restored
+    assert len(samples) == 30
+    assert env.y_positions_um == (20000.0, 23000.0, 26000.0)
