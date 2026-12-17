@@ -1,0 +1,73 @@
+"""Unit tests for the polygon / 3D Z-envelope ROI planner."""
+
+import numpy as np
+import pytest
+from vxl_records.models.acquisition import LineScan
+
+from vxl.instrument.roi_planner import (
+    ScoutSample,
+    build_envelope,
+    detect_tissue_samples,
+    envelope_to_strips,
+    plan_roi_task,
+    summarize_scout_frame,
+)
+
+
+def test_summarize_and_detect_tissue_samples() -> None:
+    rng = np.random.default_rng(0)
+    bg_frame = rng.normal(20.0, 0.4, size=(64, 64)).clip(0, 255).astype(np.uint8)
+    tissue_frame = bg_frame.copy()
+    tissue_frame[10:30, 10:30] = 60
+
+    bg_sample = summarize_scout_frame(bg_frame, x_um=25000.0, y_um=30000.0, z_um=16900.0)
+    tissue_sample = summarize_scout_frame(tissue_frame, x_um=55000.0, y_um=30000.0, z_um=16900.0)
+
+    detected = detect_tissue_samples([bg_sample, tissue_sample])
+    assert detected == [tissue_sample]
+
+
+def test_envelope_clips_x_and_varies_z_with_tilt() -> None:
+    # Diamond-like brain outline: narrow at y=30000 and y=38000, wide at y=34000, tilted in Z.
+    samples = [
+        ScoutSample(x_um=60000.0, y_um=30000.0, z_um=16000.0, p99=50, bg_mean=20, bg_std=0.5),
+        ScoutSample(x_um=62000.0, y_um=30000.0, z_um=16200.0, p99=50, bg_mean=20, bg_std=0.5),
+        ScoutSample(x_um=50000.0, y_um=34000.0, z_um=16200.0, p99=50, bg_mean=20, bg_std=0.5),
+        ScoutSample(x_um=70000.0, y_um=34000.0, z_um=17800.0, p99=50, bg_mean=20, bg_std=0.5),
+        ScoutSample(x_um=60000.0, y_um=38000.0, z_um=16500.0, p99=50, bg_mean=20, bg_std=0.5),
+        ScoutSample(x_um=62000.0, y_um=38000.0, z_um=16700.0, p99=50, bg_mean=20, bg_std=0.5),
+    ]
+    env = build_envelope(
+        samples,
+        y_step_um=2000.0,
+        spacing_um=4.0,
+        x_margin_um=500.0,
+        z_fov_um=624.0,
+        z_margin_um=100.0,
+    )
+    assert env.y_positions_um == (30000.0, 32000.0, 34000.0, 36000.0, 38000.0)
+    # Narrow ends vs wide middle
+    assert env.x_bounds_um[0][1] - env.x_bounds_um[0][0] < env.x_bounds_um[2][1] - env.x_bounds_um[2][0]
+
+    strips = envelope_to_strips(env, z_fov_um=624.0, z_overlap=0.1, serpentine=True)
+    # Thin ends need only 1 Z pass; thick center (16100..17900) needs multiple Z passes
+    z_counts_end = sum(1 for s in strips if s.y == 30000.0)
+    z_counts_mid = sum(1 for s in strips if s.y == 34000.0)
+    assert z_counts_end == 1
+    assert z_counts_mid >= 3
+    assert [s.direction for s in strips[:4]] == [1, -1, 1, -1]
+
+    task = plan_roi_task(
+        task_id="brain-roi",
+        profile="daq_single_camera_1",
+        envelope=env,
+        template_scan=LineScan(start=20000.0, end=130000.0, spacing=4.0, dwell_time_ms=2.5),
+    )
+    assert task.scan is not None
+    assert task.scan.strips is not None
+    assert len(task.scan.strips) == len(strips)
+
+
+def test_build_envelope_requires_tissue() -> None:
+    with pytest.raises(ValueError, match="no tissue samples"):
+        build_envelope([], y_step_um=500.0, spacing_um=4.0)

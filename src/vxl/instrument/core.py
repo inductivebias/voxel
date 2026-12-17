@@ -2147,6 +2147,40 @@ class Instrument:
         fovs = self.profile_fovs.value
         planned_volumes = []
         for task in state.plan:
+            if task.scan is not None and task.scan.strips is not None:
+                pairs = (
+                    ((strip, profile) for strip in task.scan.strips for profile in task.profiles)
+                    if task.iteration is IterationOrder.POSITION_MAJOR
+                    else ((strip, profile) for profile in task.profiles for strip in task.scan.strips)
+                )
+                for strip, profile in pairs:
+                    routes = state.resolve_routes(self._hal.topology, x=strip.x_start, y=strip.y)
+                    strip_scan = task.scan.model_copy(
+                        update={
+                            "start": strip.x_start,
+                            "end": strip.x_end,
+                            "y_stack": None,
+                            "z_stack": None,
+                            "strips": None,
+                        }
+                    )
+                    planned_volumes.append(
+                        PlannedVolume(
+                            task=task.id,
+                            profile=profile,
+                            x=strip.x_start,
+                            y=strip.y,
+                            z_start=strip.z,
+                            z_step=task.scan.spacing,
+                            scan=strip_scan,
+                            scan_direction=strip.direction,
+                            z_end=strip.z,
+                            routes=routes,
+                            acquire_dark_frames=task.acquire_dark_frames,
+                            dark_frame_count=task.dark_frame_count,
+                        )
+                    )
+                continue
             bounds = [bound for profile_id in task.profiles for bound in fovs.get(profile_id, {}).values()]
             tile_width = min((bound.width for bound in bounds), default=0.0)
             tile_height = min((bound.height for bound in bounds), default=0.0)

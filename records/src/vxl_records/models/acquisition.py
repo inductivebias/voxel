@@ -145,6 +145,22 @@ def default_camera_sampling_yz(camera_id: str, index: int = 0) -> CameraSampling
     return _DEFAULT_CAM1_YZ
 
 
+class ScanStrip(RecordModel):
+    """One pre-planned X sweep at a specific (y, z) with its own X bounds and direction."""
+
+    y: float = Field(allow_inf_nan=False)
+    z: float = Field(allow_inf_nan=False)
+    x_start: float = Field(allow_inf_nan=False)
+    x_end: float = Field(allow_inf_nan=False)
+    direction: Literal[1, -1] = 1
+
+    @model_validator(mode="after")
+    def _check_x_bounds(self) -> Self:
+        if self.x_end <= self.x_start:
+            raise ValueError("strip x_end must exceed x_start")
+        return self
+
+
 class LineScan(RecordModel):
     """Positive, encoder-paced sweep in micrometres; the acquisition end is exclusive.
 
@@ -165,6 +181,7 @@ class LineScan(RecordModel):
     dwell_time_ms: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     y_stack: YScanRows | None = None
     z_stack: ZScanPlanes | None = None
+    strips: list[ScanStrip] | None = None
 
     def resolve_camera_sampling_yz(self, camera_id: str) -> CameraSamplingYZ | None:
         """Return the configured (y, z) sampling in µm, or ``None`` to keep the magnification-derived size."""
@@ -176,6 +193,15 @@ class LineScan(RecordModel):
             raise ValueError("a Y array requires X sweeps")
         if self.z_stack is not None and self.axis != "x":
             raise ValueError("a Z stack requires X sweeps")
+        if self.strips is not None:
+            if self.axis != "x":
+                raise ValueError("per-row strips require X sweeps")
+            if not self.strips:
+                raise ValueError("strips must not be empty")
+            for strip in self.strips:
+                sc = (strip.x_end - strip.x_start) / self.spacing
+                if sc < 1 or not math.isclose(sc, round(sc), rel_tol=1e-9, abs_tol=1e-9):
+                    raise ValueError("each strip x_end must exceed x_start by a whole number of sample spacings")
         count = (self.end - self.start) / self.spacing
         if count < 1 or not math.isclose(count, round(count), rel_tol=1e-9, abs_tol=1e-9):
             raise ValueError("line scan end must exceed start by a whole number of sample spacings")
