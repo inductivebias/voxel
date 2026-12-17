@@ -2732,7 +2732,8 @@ class Instrument:
                 continue
             # Automatic timing must be queried after this volume's profile has been applied.
             if (
-                volume.scan is not None
+                not self._free_runs(volume)
+                and volume.scan is not None
                 and volume.scan.target_frame_rate_hz is None
                 and volume.scan.camera_rate_fraction is not None
             ):
@@ -2806,6 +2807,11 @@ class Instrument:
         scan = self._hal.topology.continuous_scan
         return volume.scan is not None or (scan is not None and scan.axis == "z")
 
+    def _free_runs(self, volume: PlannedVolume) -> bool:
+        """Line tasks on a free-run instrument free-run; legacy Z volumes always stay triggered."""
+        scan = self._hal.topology.continuous_scan
+        return volume.scan is not None and scan is not None and scan.mode == "free_run"
+
     def _volume_scan_axis(self, volume: PlannedVolume) -> ContinuousAxisHandle:
         return getattr(self._hal.stage, volume.scan.axis if volume.scan else "z")
 
@@ -2857,6 +2863,10 @@ class Instrument:
             return None, ["line scans require an encoder-paced continuous_scan hardware configuration"]
         if volume.scan is not None and volume.scan.axis != scan.axis:
             return None, [f"the DAQ encoder is configured for {scan.axis.upper()}, not {volume.scan.axis.upper()}"]
+        if self._free_runs(volume):
+            if volume.scan is None or volume.scan.dwell_time_ms is None:
+                return None, ["free-run line scans need a dwell time (dwell_time_ms)"]
+            return None, ["free-run planning is not available yet"]
         profile = self._store.value.imaging.profiles[volume.profile]
         violations = await self._hold_violations(volume)
         camera_rate = volume.scan.target_frame_rate_hz if volume.scan is not None else None

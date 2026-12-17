@@ -75,7 +75,12 @@ def instrument_config(instrument_config: InstrumentConfig, scan_options: dict[st
             "missing_frames": options.get("missing_frames"),
         },
     }
-    config["hal"]["continuous_scan"] = {"generator": "daq", "recorder": "scan_recorder", "axis": axis}
+    config["hal"]["continuous_scan"] = {
+        "generator": "daq",
+        "recorder": "scan_recorder",
+        "axis": axis,
+        "mode": options.get("mode", "triggered"),
+    }
     for profile in config["default"]["imaging"]["profiles"].values():
         profile["z_step"] = options.get("z_step", 80.0)
         profile["sync"]["daq"].update(duration="65 ms", rest_time="15 ms")
@@ -150,7 +155,12 @@ def record_paced_starts(instrument: Instrument, monkeypatch: pytest.MonkeyPatch)
 
 @pytest.mark.parametrize(
     "scan_options",
-    [{}, {"markers": {"camera_1": "pfi4", "camera_2": "pfi0"}, "missing_frames": {"camera_2": [0, 1]}}],
+    [
+        {},
+        {"markers": {"camera_1": "pfi4", "camera_2": "pfi0"}, "missing_frames": {"camera_2": [0, 1]}},
+        {"mode": "free_run"},
+    ],
+    ids=["triggered", "missing-camera-2-frames", "legacy-z-on-free-run-instrument"],
     indirect=True,
 )
 async def test_continuous_acquisition_captures_one_paced_pass_and_records_every_frame_position(
@@ -484,6 +494,23 @@ async def test_line_preflight_refuses_wrong_axis_or_moved_hold_before_capture(
     instrument = opened_instrument
     await add_line(instrument, axis=axis, y=y)
     with pytest.raises(OperationRejectedError, match=error):
+        await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    assert not await records.acquisitions.list_manifests()
+    assert await instrument._hal.stage.x.get_position() == 0
+    assert writer.batches == []
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "mode": "free_run"}], indirect=True)
+async def test_free_run_line_without_dwell_time_is_refused_before_motion(
+    opened_instrument: Instrument, records: SQLiteRecords, writer: _Writer
+) -> None:
+    instrument = opened_instrument
+    await add_line(instrument)
+    task = instrument.state.value.plan[0]
+    assert task.scan is not None
+    # Automatic camera timing is deferred until the profile is applied; a missing dwell time is not.
+    await instrument.update_task(task.id, TaskPatch(scan=task.scan.model_copy(update={"camera_rate_fraction": 0.95})))
+    with pytest.raises(OperationRejectedError, match="need a dwell time"):
         await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
     assert not await records.acquisitions.list_manifests()
     assert await instrument._hal.stage.x.get_position() == 0

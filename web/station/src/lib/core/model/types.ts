@@ -89,6 +89,9 @@ export interface HALConfig {
     recorder: string;
     speed_tolerance: number;
     rearm_margin_s: number;
+    mode?: 'triggered' | 'free_run';
+    ttl_line?: string | null;
+    camera_sync?: 'independent' | 'camera_1_leads';
   } | null;
   detection: Record<string, DetectionAssemblyConfig>;
   illumination: Record<string, IlluminationAssemblyConfig>;
@@ -274,6 +277,8 @@ export interface LineScan {
   runway_s: number;
   camera_rate_fraction?: number | null;
   target_frame_rate_hz?: number | null;
+  /** Free-run only: time to cross one sampling step; speed = spacing / dwell. */
+  dwell_time_ms?: number | null;
   y_stack?: { start: number; end: number; step: number } | null;
   z_stack?: { start: number; end: number; step: number } | null;
   camera_sampling_yz?: Record<string, CameraSamplingYZ>;

@@ -145,7 +145,13 @@ def default_camera_sampling_yz(camera_id: str, index: int = 0) -> CameraSampling
 
 
 class LineScan(RecordModel):
-    """Positive, encoder-paced sweep in micrometres; the acquisition end is exclusive."""
+    """Positive, encoder-paced sweep in micrometres; the acquisition end is exclusive.
+
+    On a triggered instrument, ``target_frame_rate_hz`` or else ``camera_rate_fraction`` sets the speed. On
+    a free-run instrument the cameras run on their own timers and ``dwell_time_ms`` sets it instead: the
+    time the stage takes to cross one ``spacing``, so speed = spacing / dwell time. Each mode ignores the
+    other's fields, so a task keeps its settings when the instrument's mode changes.
+    """
 
     axis: Literal["x", "y", "z"] = "x"
     start: float = Field(allow_inf_nan=False)
@@ -155,6 +161,7 @@ class LineScan(RecordModel):
     runway_s: float = Field(default=1, gt=0, allow_inf_nan=False)
     camera_rate_fraction: float | None = Field(default=0.95, gt=0, lt=1, allow_inf_nan=False)
     target_frame_rate_hz: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    dwell_time_ms: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     y_stack: YScanRows | None = None
     z_stack: ZScanPlanes | None = None
 
