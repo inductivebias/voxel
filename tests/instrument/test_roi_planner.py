@@ -68,6 +68,25 @@ def test_envelope_clips_x_and_varies_z_with_tilt() -> None:
     assert len(task.scan.strips) == len(strips)
 
 
+def test_build_envelope_clamps_to_bounding_box() -> None:
+    samples = [
+        ScoutSample(x_um=20200.0, y_um=20000.0, z_um=16900.0, p99=50, bg_mean=20, bg_std=0.5),
+        ScoutSample(x_um=129700.0, y_um=25000.0, z_um=16900.0, p99=50, bg_mean=20, bg_std=0.5),
+    ]
+    env = build_envelope(
+        samples,
+        y_step_um=2500.0,
+        spacing_um=4.0,
+        x_margin_um=1000.0,
+        y_margin_um=1000.0,
+        x_box_um=(20000.0, 130000.0),
+        y_box_um=(20000.0, 82000.0),
+    )
+    assert env.y_positions_um[0] >= 20000.0
+    assert env.y_positions_um[-1] <= 82000.0
+    assert all(xs >= 20000.0 and xe <= 130000.0 for xs, xe in env.x_bounds_um)
+
+
 def test_build_envelope_requires_tissue() -> None:
     with pytest.raises(ValueError, match="no tissue samples"):
         build_envelope([], y_step_um=500.0, spacing_um=4.0)

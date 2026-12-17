@@ -74,11 +74,28 @@ def detect_tissue_samples(
     ]
 
 
-def _snap_bounds(x_min: float, x_max: float, spacing_um: float) -> tuple[float, float]:
+def _snap_bounds(
+    x_min: float,
+    x_max: float,
+    spacing_um: float,
+    *,
+    clip_min: float | None = None,
+    clip_max: float | None = None,
+) -> tuple[float, float]:
     """Snap [x_min, x_max] outward so (x_end - x_start) is an exact whole number of spacings."""
+    if clip_min is not None:
+        x_min = max(x_min, clip_min)
+    if clip_max is not None:
+        x_max = min(x_max, clip_max)
     x_start = math.floor(x_min / spacing_um) * spacing_um
+    if clip_min is not None and x_start < clip_min:
+        x_start = math.ceil(clip_min / spacing_um) * spacing_um
     n_planes = max(1, math.ceil((x_max - x_start) / spacing_um))
-    return x_start, x_start + n_planes * spacing_um
+    x_end = x_start + n_planes * spacing_um
+    if clip_max is not None and x_end > clip_max:
+        n_planes = max(1, math.floor((clip_max - x_start) / spacing_um))
+        x_end = x_start + n_planes * spacing_um
+    return x_start, x_end
 
 
 def build_envelope(
@@ -88,6 +105,8 @@ def build_envelope(
     spacing_um: float,
     x_margin_um: float = 500.0,
     y_margin_um: float = 0.0,
+    x_box_um: tuple[float, float] | None = None,
+    y_box_um: tuple[float, float] | None = None,
     z_fov_um: float = 624.0,
     z_margin_um: float = 150.0,
     z_overlap: float = 0.1,
@@ -124,6 +143,9 @@ def build_envelope(
 
     y0 = float(scout_ys[0]) - y_margin_um
     y1 = float(scout_ys[-1]) + y_margin_um
+    if y_box_um is not None:
+        y0 = max(y0, y_box_um[0])
+        y1 = min(y1, y_box_um[1])
     n_y = math.floor((y1 - y0) / y_step_um + 1e-9) + 1
     target_ys = [y0 + i * y_step_um for i in range(n_y)]
 
@@ -133,7 +155,11 @@ def build_envelope(
     interp_z_min = np.interp(target_ys, scout_ys, scout_z_min) - z_margin_um
     interp_z_max = np.interp(target_ys, scout_ys, scout_z_max) + z_margin_um
 
-    x_bounds = tuple(_snap_bounds(float(lo), float(hi), spacing_um) for lo, hi in zip(interp_x_min, interp_x_max, strict=True))
+    x_lo, x_hi = x_box_um if x_box_um is not None else (None, None)
+    x_bounds = tuple(
+        _snap_bounds(float(lo), float(hi), spacing_um, clip_min=x_lo, clip_max=x_hi)
+        for lo, hi in zip(interp_x_min, interp_x_max, strict=True)
+    )
     z_bounds = tuple((float(lo), float(hi)) for lo, hi in zip(interp_z_min, interp_z_max, strict=True))
 
     return TissueEnvelope(

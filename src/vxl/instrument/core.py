@@ -2161,7 +2161,7 @@ class Instrument:
                             "end": strip.x_end,
                             "y_stack": None,
                             "z_stack": None,
-                            "strips": None,
+                            "strips": [strip],
                         }
                     )
                     planned_volumes.append(
@@ -2851,7 +2851,7 @@ class Instrument:
             ("z", volume.z_start, volume.scan.z_stack),
             ("y", volume.y, volume.scan.y_stack),
         ):
-            if stack is None:
+            if stack is None and volume.scan.strips is None:
                 continue
             axis = getattr(self._hal.stage, name)
             if abs(await axis.get_position() - target) <= 1e-6:
@@ -2927,8 +2927,10 @@ class Instrument:
                 continue
             axis = getattr(self._hal.stage, name)
             position = await axis.get_position()
-            stacked = (name == "y" and volume.scan.y_stack is not None) or (
-                name == "z" and volume.scan.z_stack is not None
+            stacked = (
+                volume.scan.strips is not None
+                or (name == "y" and volume.scan.y_stack is not None)
+                or (name == "z" and volume.scan.z_stack is not None)
             )
             repositioned = stacked and not positioned
             if stacked:
