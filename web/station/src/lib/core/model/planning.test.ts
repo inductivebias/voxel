@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { roundScanEnd, scanTimingWarnings } from './planning.ts';
+import { freeRunTiming, roundScanEnd, scanTimingWarnings } from './planning.ts';
 
 test('rounds fractional ranges upward relative to start', () => {
   assert.equal(roundScanEnd(6000, 8000, 2.4), 8001.6);
@@ -36,4 +36,27 @@ test('warns when exposure or camera rate limit is exceeded at fastest scan speed
     ]),
     []
   );
+});
+
+test('free-run timing derives speed from dwell and frames per plane from each camera rate limit', () => {
+  // 1.1 um planes every 3 ms: about 0.37 mm/s, and 1 kHz frames give 3 per plane.
+  const timing = freeRunTiming(1.1, 3, 0.05, [
+    { cameraId: 'camera_1', rateLimitHz: 1000 },
+    { cameraId: 'camera_2', rateLimitHz: null }
+  ]);
+  assert.ok(timing);
+  assert.ok(Math.abs(timing.speed - 1100 / 3) < 1e-9);
+  assert.deepEqual(timing.cameras, [
+    { cameraId: 'camera_1', framesPerPlane: 3 },
+    { cameraId: 'camera_2', framesPerPlane: null }
+  ]);
+  assert.deepEqual(timing.warnings, []);
+});
+
+test('free-run timing warns under two frames per plane and when frames outlast the shortest plane', () => {
+  const few = freeRunTiming(1.1, 3, 0.05, [{ cameraId: 'camera_1', rateLimitHz: 600 }]);
+  assert.match(few?.warnings[0] ?? '', /1\.8 raw frames per plane, under 2/);
+  const slow = freeRunTiming(1.1, 3, 0.05, [{ cameraId: 'camera_1', rateLimitHz: 340 }]);
+  assert.match(slow?.warnings[0] ?? '', /not below the 2\.86 ms shortest plane period/);
+  assert.equal(freeRunTiming(1.1, 0, 0.05, []), null);
 });

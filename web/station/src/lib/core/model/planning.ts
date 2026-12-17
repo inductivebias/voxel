@@ -172,3 +172,52 @@ export function scanTimingWarnings(
   }
   return warnings;
 }
+
+export interface FreeRunCameraFrames {
+  cameraId: string;
+  /** Raw frames the camera delivers while the stage crosses one plane; null while its rate limit is unknown. */
+  framesPerPlane: number | null;
+}
+
+export interface FreeRunTiming {
+  /** Stage speed in µm/s: sampling / dwell time. */
+  speed: number;
+  cameras: FreeRunCameraFrames[];
+  warnings: string[];
+}
+
+/**
+ * Free-run X-Scan timing, mirroring the instrument's free-run planner: the dwell time sets the stage
+ * speed, and each camera's acquisition rate limit sets its frame period. Warns when a plane would draw
+ * on fewer than two raw frames, and more strongly when a frame interval is not below the shortest plane
+ * period. Speed and DI-clock limits are checked by the instrument when the run starts.
+ */
+export function freeRunTiming(
+  spacingUm: number,
+  dwellMs: number,
+  speedTolerance: number,
+  cameras: readonly { cameraId: string; rateLimitHz?: number | null }[]
+): FreeRunTiming | null {
+  if (![spacingUm, dwellMs, speedTolerance].every(Number.isFinite) || spacingUm <= 0 || dwellMs <= 0) return null;
+  const dwellS = dwellMs / 1000;
+  const shortestPlaneMs = dwellMs / (1 + speedTolerance);
+  const warnings: string[] = [];
+  const frames = cameras.map(({ cameraId, rateLimitHz }) => {
+    if (typeof rateLimitHz !== 'number' || !Number.isFinite(rateLimitHz) || rateLimitHz <= 0) {
+      return { cameraId, framesPerPlane: null };
+    }
+    const frameMs = 1000 / rateLimitHz;
+    const perPlane = dwellS * rateLimitHz;
+    if (frameMs >= shortestPlaneMs) {
+      warnings.push(
+        `${cameraId} frame interval (${frameMs.toPrecision(3)} ms) is not below the ${shortestPlaneMs.toPrecision(3)} ms shortest plane period; some planes may start no frame`
+      );
+    } else if (perPlane < 2) {
+      warnings.push(
+        `${cameraId} gives ${perPlane.toPrecision(2)} raw frames per plane, under 2; each frame spreads across planes`
+      );
+    }
+    return { cameraId, framesPerPlane: perPlane };
+  });
+  return { speed: spacingUm / dwellS, cameras: frames, warnings };
+}

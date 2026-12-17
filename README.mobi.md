@@ -159,6 +159,13 @@ planes, not lost frames. The pass emits one TTL per plane boundary (planes + 1) 
 camera's raw frames by its rate limit times the pass timeout. Runway is rounded outward to whole
 encoder edges, as for automatic timing.
 
+On a free-run instrument the X-Scan task editor replaces **Targeted framerate** with **Dwell
+time** (ms) and shows the derived stage speed, each camera's raw frames per plane (once the
+profile is applied, from its acquisition rate limit), planes, scan duration, runway and travel.
+The frames-per-plane warnings appear there and on the Run page, which blocks a free-run X-Scan
+without a dwell time. Time estimates use planes x dwell time, and data estimates use each camera's
+raw frame count over that time. Speed and DI-clock refusals are reported when the run starts.
+
 ## Status and verification
 
 The former `x-scan` and `steve-harden-voxel` work is consolidated into `mobi`, preserving the
