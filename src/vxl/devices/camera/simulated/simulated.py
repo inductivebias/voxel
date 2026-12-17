@@ -160,6 +160,12 @@ class SimulatedCamera(Camera):
     def frame_rate_hz(self, value: float) -> None:
         self._frame_rate_hz = value
 
+    @property
+    @describe(label="Acquisition Rate Limit", units="Hz", stream=True)
+    def acquisition_rate_limit_hz(self) -> float:
+        """Fastest frame rate at the current exposure and readout; the simulated sensor does not overlap them."""
+        return 1000.0 / (self._exposure_time_ms + self.readout_time_ms)
+
     def _get_roi(self) -> SensorROI:
         return SensorROI(
             x=self._roi_width_offset_px,

@@ -136,6 +136,29 @@ errors still fail the run in normal mode. A completed volume means the capture f
 has been independently validated. Existing Z-volume continuous configurations retain their prior behavior;
 Position/Area tasks on an X/Y continuous-scan configuration retain stepwise Z behavior.
 
+### Free-run X-Scan planning
+
+Setting `hal.continuous_scan.mode: free_run` lets the cameras run on their own timers during an
+X-Scan; the divided encoder edges become stage TTLs that only mark plane boundaries, so a TTL
+that arrives while a camera is busy no longer loses a frame. Signal comes from slowing the stage,
+not from exposure: each task's `scan.dwell_time_ms` is the time to cross one sampling step, and
+stage speed = sampling / dwell time. Exposure stays a per-camera profile setting, usually the
+longest that still runs the camera at its maximum frame rate. `ttl_line` names the recorder DI
+line carrying the TTL (unset: encoder-derived TTLs only) and `camera_sync` chooses independent
+cameras or camera 1 leading the others. Legacy continuous Z volumes stay triggered.
+
+In free-run mode `target_frame_rate_hz` and `camera_rate_fraction` are ignored, and a task
+without a dwell time is refused at preflight. Each camera's acquisition rate limit, queried after
+its profile is applied, sets its frame period. The planner refuses a sampling distance that is not
+a whole number of at least four encoder edges, a dwell time that needs more than the axis's top
+speed (with the speed tolerance), and a speed at which the TTL pulse (two encoder edges high)
+lasts under two samples of the recorder's DI clock. It warns, without refusing, when a plane
+would draw on fewer than two raw frames, and more strongly when a camera's frame interval is not
+below the shortest plane period. There is no camera-ready check: uneven stage timing makes uneven
+planes, not lost frames. The pass emits one TTL per plane boundary (planes + 1) and bounds each
+camera's raw frames by its rate limit times the pass timeout. Runway is rounded outward to whole
+encoder edges, as for automatic timing.
+
 ## Status and verification
 
 The former `x-scan` and `steve-harden-voxel` work is consolidated into `mobi`, preserving the

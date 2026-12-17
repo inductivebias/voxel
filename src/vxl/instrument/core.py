@@ -35,9 +35,10 @@ from vxlib.schema import FrozenModel
 
 from rigup import DeviceHandle, DeviceInterface, DeviceProps, PropResults, Result
 from vxl.devices.axes import ContinuousAxisHandle, StepMode, TTLStepperConfig
+from vxl.devices.axes.continuous import ContinuousScanInfo
 from vxl.devices.camera import CameraHandle, CaptureState, SensorROI
 from vxl.devices.camera.base import SnapshotFrameInfo, TriggerMode
-from vxl.devices.daq.clocked import GenerationCountDiscrepancy, Signals
+from vxl.devices.daq.clocked import EdgePacing, GenerationCountDiscrepancy, Signals
 from vxl.devices.daq.recording import RecordedPass, RecorderArm
 from vxl.hal import HAL, ContinuousScan, HardwareTopology
 from vxl.preview import PreviewLayer, PreviewSourceEmission, PreviewViewport, preview_source_header
@@ -74,7 +75,7 @@ from .jog import StageJog
 from .laser_telemetry import LaserPowerRecorder
 from .metadata import ExperimentMetadata, resolve_metadata_class
 from .planning import resolve_xy, resolve_z
-from .scanning import ContinuousPass, plan_continuous_pass
+from .scanning import ContinuousPass, plan_continuous_pass, plan_free_run_pass
 from .snr import CameraSnrAnalysis, SnrReportResult, read_snr_report_html, render_snr_html_report
 from .store import PROMOTABLE_FIELDS, InstrumentStore
 
@@ -2730,13 +2731,16 @@ class Instrument:
         for volume in volumes:
             if not self._uses_continuous(volume):
                 continue
-            # Automatic timing must be queried after this volume's profile has been applied.
-            if (
-                not self._free_runs(volume)
-                and volume.scan is not None
-                and volume.scan.target_frame_rate_hz is None
-                and volume.scan.camera_rate_fraction is not None
-            ):
+            if self._free_runs(volume):
+                if volume.scan is not None and volume.scan.dwell_time_ms is None:
+                    found[f"Task '{volume.task}': free-run line scans need a dwell time (dwell_time_ms)"] = None
+                    continue
+                # `_capture_continuous` would capture a free-run plan as triggered. Delete this refusal in the
+                # change that teaches it free-run capture.
+                found["free-run capture is not available in this build"] = None
+                continue
+            # Camera timing must be queried after this volume's profile has been applied.
+            if volume.scan is not None and self._needs_applied_timing(volume):
                 scan = self._hal.topology.continuous_scan
                 if scan is None or scan.axis != volume.scan.axis:
                     found["X-Scan axis must match the configured encoder axis"] = None
@@ -2807,6 +2811,14 @@ class Instrument:
         scan = self._hal.topology.continuous_scan
         return volume.scan is not None or (scan is not None and scan.axis == "z")
 
+    def _needs_applied_timing(self, volume: PlannedVolume) -> bool:
+        """Whether planning queries camera timing, which is valid only once the volume's profile is applied."""
+        if volume.scan is None:
+            return False
+        if self._free_runs(volume):
+            return volume.scan.dwell_time_ms is not None
+        return volume.scan.target_frame_rate_hz is None and volume.scan.camera_rate_fraction is not None
+
     def _free_runs(self, volume: PlannedVolume) -> bool:
         """Line tasks on a free-run instrument free-run; legacy Z volumes always stay triggered."""
         scan = self._hal.topology.continuous_scan
@@ -2836,10 +2848,9 @@ class Instrument:
                 violations.append(f"held {name.upper()} must already be stationary at {target:g} µm (now {position:g})")
         return violations
 
-    async def _camera_scan_rate(
-        self, profile: ProfileConfig, fraction: float, speed_tolerance: float
-    ) -> tuple[float | None, list[str]]:
-        rates: list[float] = []
+    async def _camera_rate_limits(self, profile: ProfileConfig) -> tuple[dict[str, float], list[str]]:
+        """Each profile camera's acquisition rate limit at its applied settings, or why it is unavailable."""
+        rates: dict[str, float] = {}
         errors: list[str] = []
         camera_ids = sorted({self._channel_config(uid).detection for uid in profile.channels})
         results = await asyncio.gather(
@@ -2852,10 +2863,78 @@ class Instrument:
             elif limit is None or not math.isfinite(float(limit)) or float(limit) <= 0:
                 errors.append(f"camera '{camera_id}' has no valid acquisition timing")
             else:
-                rates.append(float(limit))
+                rates[camera_id] = float(limit)
         if errors or not rates:
-            return None, errors or ["scan profile has no camera timing"]
-        return min(rates) * fraction / (1 + speed_tolerance), []
+            return {}, errors or ["scan profile has no camera timing"]
+        return rates, []
+
+    async def _camera_scan_rate(
+        self, profile: ProfileConfig, fraction: float, speed_tolerance: float
+    ) -> tuple[float | None, list[str]]:
+        rates, errors = await self._camera_rate_limits(profile)
+        if errors:
+            return None, errors
+        return min(rates.values()) * fraction / (1 + speed_tolerance), []
+
+    async def _ttl_sample_rate(self, scan: ContinuousScan) -> tuple[float | None, list[str]]:
+        """The recorder's DI sample rate, which bounds how short a stage TTL pulse it can see."""
+        try:
+            rate = float(await self._hal.recorders[scan.recorder].props.get_value("sample_rate_hz"))
+        except Exception as error:
+            return None, [f"recorder '{scan.recorder}' does not report its DI sample rate (sample_rate_hz): {error}"]
+        if not math.isfinite(rate) or rate <= 0:
+            return None, [f"recorder '{scan.recorder}' reports an invalid DI sample rate {rate:g} Hz"]
+        return rate, []
+
+    async def _scan_capabilities(
+        self, volume: PlannedVolume, scan: ContinuousScan
+    ) -> tuple[ContinuousScanInfo, EdgePacing, tuple[float, float]]:
+        axis = self._volume_scan_axis(volume)
+        info = await axis.get_continuous_scan_info()
+        pacing = await self._hal.signal_generators[scan.generator].get_edge_pacing()
+        if info is None or pacing is None:
+            raise RuntimeError("the continuous-scan axis and generator lost the capabilities checked at startup")
+        return info, pacing, (await axis.get_lower_limit(), await axis.get_upper_limit())
+
+    async def _plan_free_run_pass(
+        self, volume: PlannedVolume, scan: ContinuousScan, profile: ProfileConfig
+    ) -> tuple[ContinuousPass | None, list[str]]:
+        """Plan a free-run line pass: its speed comes from the task's dwell time, not from camera timing."""
+        if volume.scan is None or volume.scan.dwell_time_ms is None:
+            return None, ["free-run line scans need a dwell time (dwell_time_ms)"]
+        violations = await self._hold_violations(volume)
+        rates, timing_errors = await self._camera_rate_limits(profile)
+        violations.extend(timing_errors)
+        ttl_rate, ttl_errors = await self._ttl_sample_rate(scan)
+        violations.extend(ttl_errors)
+        if set(profile.sync) != {scan.generator}:
+            violations.append(f"line scan profile must sync exactly generator '{scan.generator}'")
+        elif self._has_stage_waveforms(profile.sync[scan.generator]):
+            violations.append("line scan profiles must not contain stage-step waveforms")
+        if violations or ttl_rate is None:
+            return None, violations
+        info, pacing, limits = await self._scan_capabilities(volume, scan)
+        planned, violations = plan_free_run_pass(
+            start=volume.scan.start,
+            spacing=volume.scan.spacing,
+            planes=volume.frames_total,
+            dwell_time_s=volume.scan.dwell_time_ms / 1000,
+            frame_rates_hz=rates,
+            ttl_sample_rate_hz=ttl_rate,
+            scan=scan,
+            info=info,
+            pacing=pacing,
+            limits=limits,
+            runway_s=volume.scan.runway_s,
+        )
+        if planned is not None and planned.free_run is not None:
+            for warning in planned.free_run.warnings:
+                logger.warning("Task '%s' / profile '%s': %s", volume.task, volume.profile, warning)
+        return planned, violations
+
+    def _has_stage_waveforms(self, signals: Signals) -> bool:
+        stage = self._hal.topology.stage
+        return bool({stage.x, stage.y, stage.z}.intersection(signals.waveforms))
 
     async def _plan_volume_pass(self, volume: PlannedVolume) -> tuple[ContinuousPass | None, list[str]]:
         scan = self._hal.topology.continuous_scan
@@ -2863,11 +2942,9 @@ class Instrument:
             return None, ["line scans require an encoder-paced continuous_scan hardware configuration"]
         if volume.scan is not None and volume.scan.axis != scan.axis:
             return None, [f"the DAQ encoder is configured for {scan.axis.upper()}, not {volume.scan.axis.upper()}"]
-        if self._free_runs(volume):
-            if volume.scan is None or volume.scan.dwell_time_ms is None:
-                return None, ["free-run line scans need a dwell time (dwell_time_ms)"]
-            return None, ["free-run planning is not available yet"]
         profile = self._store.value.imaging.profiles[volume.profile]
+        if self._free_runs(volume):
+            return await self._plan_free_run_pass(volume, scan, profile)
         violations = await self._hold_violations(volume)
         camera_rate = volume.scan.target_frame_rate_hz if volume.scan is not None else None
         if volume.scan is not None and camera_rate is None and volume.scan.camera_rate_fraction is not None:
@@ -2880,11 +2957,7 @@ class Instrument:
         violations.extend(await self._scan_signal_violations(volume, profile, scan, camera_rate))
         if violations:
             return None, violations
-        axis = self._volume_scan_axis(volume)
-        info = await axis.get_continuous_scan_info()
-        pacing = await self._hal.signal_generators[scan.generator].get_edge_pacing()
-        if info is None or pacing is None:
-            raise RuntimeError("the continuous-scan axis and generator lost the capabilities checked at startup")
+        info, pacing, limits = await self._scan_capabilities(volume, scan)
         return plan_continuous_pass(
             z_start=volume.scan.start if volume.scan else volume.z_start,
             z_step=volume.z_step,
@@ -2895,7 +2968,7 @@ class Instrument:
             scan=scan,
             info=info,
             pacing=pacing,
-            limits=(await axis.get_lower_limit(), await axis.get_upper_limit()),
+            limits=limits,
         )
 
     async def _scan_signal_violations(
@@ -2904,8 +2977,7 @@ class Instrument:
         if volume.scan is None or (signals := profile.sync.get(scan.generator)) is None:
             return []
         violations: list[str] = []
-        stage_ids = {self._hal.topology.stage.x, self._hal.topology.stage.y, self._hal.topology.stage.z}
-        if stage_ids.intersection(signals.waveforms):
+        if self._has_stage_waveforms(signals):
             violations.append("line scan profiles must not contain stage-step waveforms")
         period = float(signals.duration) + float(signals.rest_time)
         if volume.scan.target_frame_rate_hz is not None:
