@@ -20,6 +20,7 @@ from vxl.simulation.free_run import (
     small_free_run_spec,
     write_free_run_pass,
 )
+from vxl.simulation.free_run_check import validate_free_run_pass
 
 __all__ = [
     "Beads",
@@ -39,5 +40,6 @@ __all__ = [
     "row_readout_index",
     "simulate_free_run_pass",
     "small_free_run_spec",
+    "validate_free_run_pass",
     "write_free_run_pass",
 ]
