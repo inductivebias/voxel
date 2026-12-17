@@ -2,10 +2,16 @@
 
 import numpy as np
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from ome_zarr_writer.deskew import deskew_slice, deskew_volume
 from ome_zarr_writer.resample import (
+    READOUT_ORDERS,
+    FrameResampler,
+    FrameTiming,
     OutputMapping,
     PlaneAccumulator,
+    ReadoutOrder,
     camera_frame_mapping,
     overlap_weights,
     plane_coordinate,
@@ -18,26 +24,18 @@ from ome_zarr_writer.resample import (
 
 def _resample(
     frames: np.ndarray,
-    t0: np.ndarray,
-    t1: np.ndarray,
+    timing: FrameTiming,
     ttl: np.ndarray,
     mapping: OutputMapping | None = None,
     *,
     cval: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Accumulate frames (row r of frame i lit over `[t0[i, r], t1[i, r]]`) in order, collecting C1."""
+    """Stream in-memory S1 frames through `FrameResampler`; return C1 and the coverage table."""
     if mapping is None:
         mapping = _identity_mapping(frames.shape[1:], ttl.size - 1)
-    z_first = plane_coordinate(t0.min(axis=1), ttl)
-    z_last = plane_coordinate(t1.max(axis=1), ttl)
-    acc = PlaneAccumulator(ttl, mapping, light_range=(z_first, z_last), dtype=frames.dtype, cval=cval)
-    z_next = np.minimum.accumulate(z_first[::-1])[::-1]
-    planes: list[np.ndarray] = []
-    for i, frame in enumerate(frames):
-        planes.extend(plane.copy() for plane in acc.close_before(z_next[i]))
-        acc.add(frame, t0[i], t1[i])
-    planes.extend(plane.copy() for plane in acc.close_all())
-    return np.stack(planes), acc.coverage
+    resampler = FrameResampler(ttl, timing, mapping, dtype=frames.dtype, cval=cval)
+    planes = [plane.copy() for plane in resampler.planes(enumerate(frames))]
+    return np.stack(planes), resampler.coverage
 
 
 def _identity_mapping(shape: tuple[int, ...], n_planes: int) -> OutputMapping:
@@ -45,6 +43,39 @@ def _identity_mapping(shape: tuple[int, ...], n_planes: int) -> OutputMapping:
     return camera_frame_mapping(
         (height, width), n_planes, pixel_size_yx=(1.0, 1.0), shear_xz=0.0, shear_yz=0.0, plane_spacing=1.0
     )
+
+
+@st.composite
+def _free_run(draw: st.DrawFn, *, line_time: bool = True) -> tuple[np.ndarray, FrameTiming]:
+    """Uneven TTLs and a free-running camera: any period, exposure, start offset and rolling shutter."""
+    intervals = draw(st.lists(st.floats(0.5, 2.0), min_size=2, max_size=8))
+    ttl = np.concatenate([[0.0], np.cumsum(intervals)])
+    # At least two frames start inside the record, so some light always lands on a plane.
+    period = min(draw(st.floats(0.2, 2.5)), ttl[-1] / 2.0)
+    exposure = period * draw(st.floats(0.1, 1.0))
+    offset = draw(st.floats(-period, 0.0))
+    starts = np.arange(offset, ttl[-1] + 0.5, period)
+    timing = FrameTiming(
+        frame_start_s=starts,
+        frame_end_s=starts + exposure,
+        delta_s=draw(st.floats(-0.2, 0.2)),
+        line_time_s=draw(st.floats(0.0, 0.05)) if line_time else 0.0,
+        readout_order=draw(st.sampled_from(READOUT_ORDERS)),
+    )
+    return ttl, timing
+
+
+def _mapping(frame: str, shape: tuple[int, int], n_planes: int, angle_deg: float, shear_yz: float) -> OutputMapping:
+    geometry = {
+        "pixel_size_yx": (0.4, 0.5),
+        "shear_xz": float(np.cos(np.radians(angle_deg))),
+        "shear_yz": shear_yz,
+        "plane_spacing": 0.7,
+    }
+    if frame == "camera":
+        return camera_frame_mapping(shape, n_planes, **geometry)
+    mapping, _, _ = stage_frame_mapping(shape, n_planes, **geometry)
+    return mapping
 
 
 def test_plane_coordinate_interpolates_between_ttls_and_extrapolates_ends() -> None:
@@ -91,10 +122,9 @@ def test_plane_accumulator_unreached_plane_gets_cval_and_zero_coverage() -> None
     ttl = np.arange(4, dtype=np.float64)
     frames = np.full((2, 2, 3), 100, dtype=np.uint16)
     # Frames cover planes 0 and 2; plane 1 is never exposed.
-    t0 = np.array([[0.0, 0.0], [2.0, 2.0]])
-    t1 = t0 + 1.0
+    timing = FrameTiming(frame_start_s=np.array([0.0, 2.0]), frame_end_s=np.array([1.0, 3.0]))
 
-    out, coverage = _resample(frames, t0, t1, ttl, cval=7.0)
+    out, coverage = _resample(frames, timing, ttl, cval=7.0)
 
     np.testing.assert_array_equal(out[[0, 2]], 100)
     np.testing.assert_array_equal(out[1], 7)
@@ -115,14 +145,13 @@ def test_camera_frame_on_ttl_aligned_frames_keeps_s1_and_deskews_like_deskew_sli
     n_planes, height, width = 5, 3, 9
     ttl = np.cumsum(rng.uniform(1.0, 2.0, n_planes + 1))
     frames = rng.uniform(0.0, 1000.0, size=(n_planes, height, width)).astype(np.float32)
-    t0 = np.repeat(ttl[:-1, None], height, axis=1)
-    t1 = np.repeat(ttl[1:, None], height, axis=1)
+    timing = FrameTiming(frame_start_s=ttl[:-1], frame_end_s=ttl[1:])
     mapping = camera_frame_mapping(
         (height, width), n_planes, pixel_size_yx=(0.4, 0.4), shear_xz=0.6, shear_yz=0.0, plane_spacing=1.0
     )
     shear_factor = 0.6 * 1.0 / 0.4
 
-    c1, _ = _resample(frames, t0, t1, ttl, mapping)
+    c1, _ = _resample(frames, timing, ttl, mapping)
 
     np.testing.assert_array_equal(c1, frames)
     np.testing.assert_array_equal(deskew_volume(c1, shear_factor), deskew_volume(frames, shear_factor))
@@ -136,14 +165,13 @@ def test_camera_frame_places_each_exposure_at_its_true_shift_like_deskew_slice()
     n_frames, height, width, lag = 6, 2, 12, 0.3
     ttl = np.arange(n_frames + 2, dtype=np.float64)
     frames = rng.uniform(0.0, 1000.0, size=(n_frames, height, width)).astype(np.float32)
-    t0 = np.repeat(ttl[:n_frames, None] + lag, height, axis=1)
-    t1 = t0 + 1.0
+    timing = FrameTiming(frame_start_s=ttl[:n_frames] + lag, frame_end_s=ttl[:n_frames] + lag + 1.0)
     shear_factor = 0.8 * 1.0 / 0.5
     mapping = camera_frame_mapping(
         (height, width), n_frames + 1, pixel_size_yx=(0.5, 0.5), shear_xz=0.8, shear_yz=0.0, plane_spacing=1.0
     )
 
-    c1, _ = _resample(frames, t0, t1, ttl, mapping)
+    c1, _ = _resample(frames, timing, ttl, mapping)
 
     pad = 3  # deskew_slice shifts right only; pad, shift, and crop back to the C1 grid
     for k in range(1, n_frames):
@@ -188,7 +216,6 @@ def test_stage_frame_shows_a_tilted_sheet_bead_round_at_its_true_position() -> N
     rows = np.arange(height, dtype=np.float64)
     frames = np.empty((starts.size, height, width), dtype=np.float32)
     t0 = starts[:, None] + line_time * rows
-    t1 = t0 + 0.6
     for i in range(starts.size):
         # Integrate each row's exposure over 24 sub-steps of the piecewise-linear stage motion.
         times = t0[i][:, None] + 0.6 * (np.arange(24) + 0.5) / 24
@@ -203,7 +230,7 @@ def test_stage_frame_shows_a_tilted_sheet_bead_round_at_its_true_position() -> N
         plane_spacing=geometry["spacing"],
     )
 
-    c1, _ = _resample(frames, t0, t1, ttl, mapping)
+    c1, _ = _resample(frames, FrameTiming(starts, starts + 0.6, line_time_s=line_time), ttl, mapping)
 
     along = (mapping.first_plane + np.arange(c1.shape[0]) + 0.5) * geometry["spacing"]
     lateral = u0 + du * np.arange(c1.shape[1])
@@ -218,3 +245,125 @@ def test_stage_frame_shows_a_tilted_sheet_bead_round_at_its_true_position() -> N
     np.testing.assert_allclose(centre, truth, atol=0.05, err_msg="bead centre (along, lateral, depth), um")
     np.testing.assert_allclose(widths, sigma, rtol=0.04, err_msg="bead width along each stage axis, um")
     assert np.all(np.abs(correlation[np.triu_indices(3, 1)]) < 0.02), f"bead is sheared: {correlation}"
+
+
+@settings(deadline=None, max_examples=60)
+@given(
+    intervals=st.lists(st.floats(1e-4, 10.0), min_size=1, max_size=12),
+    start=st.floats(0.0, 1.0),
+    length=st.floats(1e-6, 1.0),
+)
+def test_overlap_weights_for_any_increasing_times_sum_to_one(
+    intervals: list[float], start: float, length: float
+) -> None:
+    ttl = np.concatenate([[0.0], np.cumsum(intervals)])
+    # Exposures are at least a millionth of the record, far above float resolution in Z'.
+    duration = length * ttl[-1]
+    t0 = start * (ttl[-1] - duration)
+    t1 = t0 + duration
+
+    planes, weights = overlap_weights([t0], [t1], ttl)
+
+    used = planes[0] >= 0
+    assert np.all(weights[0] >= 0.0)
+    assert weights[0].sum() == pytest.approx(1.0, abs=1e-9)
+    np.testing.assert_array_equal(np.diff(planes[0][used]), 1, err_msg="a row's planes are consecutive")
+    assert planes[0][0] == np.searchsorted(ttl, t0, side="right") - 1
+
+
+@settings(deadline=None, max_examples=40)
+@given(
+    free_run=_free_run(),
+    frame=st.sampled_from(["camera", "stage"]),
+    angle_deg=st.floats(30.0, 80.0),
+    shear_yz=st.sampled_from([0.0, 0.1]),
+    value=st.floats(1.0, 4000.0),
+)
+def test_resample_uniform_frames_give_uniform_c1(
+    free_run: tuple[np.ndarray, FrameTiming], frame: str, angle_deg: float, shear_yz: float, value: float
+) -> None:
+    ttl, timing = free_run
+    shape = (4, 6)
+    frames = np.full((timing.frame_start_s.size, *shape), value, dtype=np.float32)
+
+    c1, _ = _resample(frames, timing, ttl, _mapping(frame, shape, ttl.size - 1, angle_deg, shear_yz), cval=np.nan)
+
+    observed = c1[np.isfinite(c1)]
+    assert observed.size > 0
+    np.testing.assert_allclose(observed, value, rtol=1e-5)
+
+
+@settings(deadline=None, max_examples=40)
+@given(free_run=_free_run())
+def test_resample_camera_frame_fills_unobserved_voxels_with_cval_never_dividing(
+    free_run: tuple[np.ndarray, FrameTiming],
+) -> None:
+    ttl, timing = free_run
+    rng = np.random.default_rng(seed=7)
+    frames = rng.uniform(1.0, 100.0, size=(timing.frame_start_s.size, 3, 4)).astype(np.float32)
+
+    c1, coverage = _resample(frames, timing, ttl, cval=np.nan)
+
+    unobserved = np.isnan(c1).all(axis=2)
+    assert np.all(unobserved[coverage == 0.0]), "a row with zero coverage must hold cval"
+    assert not np.any(unobserved[coverage > 1e-9]), "an observed row must hold its weighted mean"
+    assert not np.isnan(c1[~unobserved]).any(), "rows are observed or not as a whole"
+
+
+@settings(deadline=None, max_examples=40)
+@given(
+    intervals=st.lists(st.floats(1e-3, 5.0), min_size=1, max_size=10),
+    shear_xz=st.floats(-0.9, 0.9),
+    readout_order=st.sampled_from(READOUT_ORDERS),
+    seed=st.integers(0, 2**32 - 1),
+)
+def test_resample_one_frame_per_plane_between_ttls_reproduces_s1_bit_for_bit(
+    intervals: list[float], shear_xz: float, readout_order: ReadoutOrder, seed: int
+) -> None:
+    ttl = np.concatenate([[0.0], np.cumsum(intervals)])
+    n_planes = ttl.size - 1
+    frames = np.random.default_rng(seed).integers(0, 65535, size=(n_planes, 3, 5), dtype=np.uint16)
+    timing = FrameTiming(frame_start_s=ttl[:-1], frame_end_s=ttl[1:], readout_order=readout_order)
+    mapping = camera_frame_mapping(
+        (3, 5), n_planes, pixel_size_yx=(0.4, 0.4), shear_xz=shear_xz, shear_yz=0.0, plane_spacing=1.0
+    )
+
+    c1, coverage = _resample(frames, timing, ttl, mapping)
+
+    np.testing.assert_array_equal(c1, frames)
+    np.testing.assert_allclose(coverage, 1.0)
+
+
+@settings(deadline=None, max_examples=30)
+@given(
+    free_run=_free_run(),
+    frame=st.sampled_from(["camera", "stage"]),
+    untimed=st.sets(st.integers(0, 40), max_size=6),
+    seed=st.integers(0, 2**32 - 1),
+)
+def test_resample_untimed_frames_are_skipped_and_their_planes_average_the_frames_that_arrived(
+    free_run: tuple[np.ndarray, FrameTiming], frame: str, untimed: set[int], seed: int
+) -> None:
+    ttl, timing = free_run
+    shape = (3, 5)
+    n_frames = timing.frame_start_s.size
+    lost = sorted(i for i in untimed if i < n_frames)
+    frames = np.random.default_rng(seed).uniform(1.0, 100.0, size=(n_frames, *shape)).astype(np.float32)
+    frames[lost] = 1e6  # an untimed frame's pixels must not reach C1
+    start, end = timing.frame_start_s.copy(), timing.frame_end_s.copy()
+    start[lost] = np.nan
+    end[lost[::2]] = np.nan
+    with_gaps = FrameTiming(start, end, timing.delta_s, timing.line_time_s, timing.readout_order)
+    kept = np.setdiff1d(np.arange(n_frames), lost)
+    arrived = FrameTiming(
+        timing.frame_start_s[kept], timing.frame_end_s[kept], timing.delta_s, timing.line_time_s, timing.readout_order
+    )
+    mapping = _mapping(frame, shape, ttl.size - 1, 60.0, 0.0)
+
+    resampler = FrameResampler(ttl, with_gaps, mapping, dtype=np.float32, cval=np.nan)
+    c1 = np.stack([plane.copy() for plane in resampler.planes(enumerate(frames))])
+    expected, expected_coverage = _resample(frames[kept], arrived, ttl, mapping, cval=np.nan)
+
+    assert resampler.frames_skipped == tuple(lost)
+    np.testing.assert_array_equal(c1, expected)
+    np.testing.assert_array_equal(resampler.coverage, expected_coverage)

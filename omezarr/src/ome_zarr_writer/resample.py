@@ -22,7 +22,7 @@ interval ``[ttl_s[k], ttl_s[k + 1])``. This module builds C1, one image per plan
 """
 
 import math
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -705,6 +705,65 @@ class FrameTiming:
         return plane_coordinate(first, ttl_s), plane_coordinate(last, ttl_s)
 
 
+class FrameResampler:
+    """Streams one camera's S1 frames into C1 planes, skipping frames without a usable time.
+
+    `planes` takes `(S1 index, image)` pairs for the timed frames in order (others are ignored) and
+    yields each finished C1 plane in order; copy a plane before asking for the next. A plane a
+    skipped or dropped frame would have reached averages the frames that arrived.
+    """
+
+    def __init__(
+        self,
+        ttl_s: ArrayLike,
+        timing: FrameTiming,
+        mapping: OutputMapping,
+        *,
+        dtype: np.dtype | type = np.float32,
+        cval: float = 0.0,
+    ) -> None:
+        self._ttl = _check_ttl(ttl_s)
+        self._timing = timing
+        self.timed = timing.timed()
+        self._delays = row_delays(mapping.in_shape[0], timing.line_time_s, timing.readout_order)
+        z_first, z_last = timing.light_range(mapping.in_shape[0], self._ttl)
+        # The earliest light any later frame collects bounds what may close before each frame.
+        self._z_next = np.minimum.accumulate(z_first[::-1])[::-1]
+        self.accumulator = PlaneAccumulator(self._ttl, mapping, light_range=(z_first, z_last), dtype=dtype, cval=cval)
+
+    @property
+    def frames_skipped(self) -> tuple[int, ...]:
+        """S1 indices of frames without a usable time."""
+        every = np.arange(self._timing.frame_start_s.size)
+        return tuple(int(i) for i in np.setdiff1d(every, self.timed))
+
+    @property
+    def coverage(self) -> np.ndarray:
+        """Planes x S1 rows: the fraction of each plane's TTL interval the row observed."""
+        return np.minimum(self.accumulator.coverage, 1.0)
+
+    def planes(self, frames: Iterable[tuple[int, np.ndarray]]) -> Iterator[np.ndarray]:
+        timed = set(self.timed.tolist())
+        order = 0
+        for index, frame in frames:
+            if index not in timed:
+                continue
+            if index != self.timed[order]:
+                raise ValueError(f"Expected S1 frame {self.timed[order]} next, got {index}")
+            yield from self.accumulator.close_before(self._z_next[order])
+            t0, t1 = row_light_intervals(
+                float(self._timing.frame_start_s[index]),
+                float(self._timing.frame_end_s[index]),
+                self._delays,
+                self._timing.delta_s,
+            )
+            self.accumulator.add(frame, t0, t1)
+            order += 1
+        if order != self.timed.size:
+            raise ValueError(f"Got {order} of {self.timed.size} timed frames")
+        yield from self.accumulator.close_all()
+
+
 @dataclass(frozen=True)
 class ResampleResult:
     """What `resample_dataset` wrote and which frames it used."""
@@ -834,12 +893,7 @@ def resample_dataset(
         voxel_size_yx=voxel_size_yx,
     )
 
-    delays = row_delays(shape.y, timing.line_time_s, timing.readout_order)
-    timed = timing.timed()
-    z_first, _ = light_range = timing.light_range(shape.y, ttl)
-    # The earliest light any later frame collects bounds what may close before frame i.
-    z_next = np.minimum.accumulate(z_first[::-1])[::-1]
-    accumulator = PlaneAccumulator(ttl, mapping, light_range=light_range, dtype=meta.dtype.dtype, cval=cval)
+    resampler = FrameResampler(ttl, timing, mapping, dtype=meta.dtype.dtype, cval=cval)
 
     multiscales = meta.group.attributes.ome.multiscales
     omero = meta.group.attributes.ome.omero
@@ -861,36 +915,28 @@ def resample_dataset(
     reader = TSArrayReader(source / "0", store=source_store)
     writer = OMEZarrWriter(backend=backend, slots=slots)
 
-    def write(planes: Iterator[np.ndarray]) -> None:
-        for plane in planes:
-            with writer.new_frame() as frame:
-                np.copyto(frame, plane)
+    def frames() -> Iterator[tuple[int, np.ndarray]]:
+        for indices, slab in _timed_slabs(reader, resampler.timed):
+            yield from zip(indices.tolist(), slab, strict=True)
 
     try:
         writer.begin_stack(config, storage)
-        order = 0
-        for position, frames in _timed_slabs(reader, timed):
-            for index, frame in zip(position, frames, strict=True):
-                write(accumulator.close_before(z_next[order]))
-                t0, t1 = row_light_intervals(
-                    float(timing.frame_start_s[index]), float(timing.frame_end_s[index]), delays, timing.delta_s
-                )
-                accumulator.add(frame, t0, t1)
-                order += 1
-        write(accumulator.close_all())
+        for plane in resampler.planes(frames()):
+            with writer.new_frame() as frame:
+                np.copyto(frame, plane)
         target = writer.target
         writer.end_stack()
     finally:
         writer.close()
     if target is None:
         raise RuntimeError("OMEZarrWriter did not expose a target path")
-    skipped = tuple(int(i) for i in np.setdiff1d(np.arange(n_frames), timed))
+    accumulator = resampler.accumulator
     return ResampleResult(
         target=target,
         mapping=mapping,
-        coverage=np.minimum(accumulator.coverage, 1.0),
-        frames_used=int(timed.size),
-        frames_skipped=skipped,
+        coverage=resampler.coverage,
+        frames_used=int(resampler.timed.size),
+        frames_skipped=resampler.frames_skipped,
         open_slots=accumulator.n_slots,
         open_planes=accumulator.open_planes,
     )
