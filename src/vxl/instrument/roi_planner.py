@@ -65,13 +65,38 @@ def detect_tissue_samples(
     *,
     snr_threshold: float = 8.0,
     min_delta: float = 5.0,
+    min_run_length: int = 1,
 ) -> list[ScoutSample]:
-    """Return scout samples whose signal exceeds background by both SNR and absolute counts."""
-    return [
-        s
-        for s in samples
-        if s.snr >= snr_threshold and (s.p99 - s.bg_mean) >= min_delta
-    ]
+    """Return scout samples whose signal exceeds background by both SNR and absolute counts.
+
+    When ``min_run_length > 1``, isolated single-frame spikes (e.g. dust/bubbles) within each
+    ``(y_um, z_um)`` row are dropped unless at least ``min_run_length`` consecutive X-ordered
+    samples in that row pass the threshold.
+    """
+    flags = [s.snr >= snr_threshold and (s.p99 - s.bg_mean) >= min_delta for s in samples]
+    if min_run_length <= 1:
+        return [s for s, ok in zip(samples, flags, strict=True) if ok]
+
+    by_row: dict[tuple[float, float], list[tuple[int, ScoutSample, bool]]] = {}
+    for idx, (s, ok) in enumerate(zip(samples, flags, strict=True)):
+        by_row.setdefault((s.y_um, s.z_um), []).append((idx, s, ok))
+
+    keep = [False] * len(samples)
+    for entries in by_row.values():
+        entries.sort(key=lambda item: item[1].x_um)
+        run: list[int] = []
+        for idx, _s, ok in entries:
+            if ok:
+                run.append(idx)
+            else:
+                if len(run) >= min_run_length:
+                    for r_idx in run:
+                        keep[r_idx] = True
+                run.clear()
+        if len(run) >= min_run_length:
+            for r_idx in run:
+                keep[r_idx] = True
+    return [s for s, ok in zip(samples, keep, strict=True) if ok]
 
 
 def _snap_bounds(
@@ -226,3 +251,30 @@ def plan_roi_task(
         z={"type": "fixed", "start": strips[0].z, "end": strips[0].z},  # type: ignore[arg-type]
         traversal="custom",
     )
+
+
+def format_envelope_ascii(
+    envelope: TissueEnvelope,
+    *,
+    x_box_um: tuple[float, float] = (20000.0, 130000.0),
+    width: int = 44,
+    row_stride: int = 1,
+) -> str:
+    """Render a compact ASCII map of the detected XY outline and Z span per Y row."""
+    x_lo, x_hi = x_box_um
+    span = max(x_hi - x_lo, 1.0)
+    lines = [
+        f"ROI outline (X=[{x_lo / 1e3:.0f}, {x_hi / 1e3:.0f}] mm, "
+        f"tilt xz={envelope.z_tilt_slope_xz * 1e3:+.2f} um/mm, "
+        f"yz={envelope.z_tilt_slope_yz * 1e3:+.2f} um/mm):"
+    ]
+    rows = list(zip(envelope.y_positions_um, envelope.x_bounds_um, envelope.z_bounds_um, strict=True))[::row_stride]
+    for y, (xs, xe), (zs, ze) in rows:
+        i0 = max(0, min(width - 1, int((xs - x_lo) / span * width)))
+        i1 = max(i0 + 1, min(width, int(math.ceil((xe - x_lo) / span * width))))
+        bar = "." * i0 + "#" * (i1 - i0) + "." * (width - i1)
+        lines.append(
+            f"  y={y / 1e3:5.1f}mm | x=[{xs / 1e3:5.1f},{xe / 1e3:5.1f}]mm "
+            f"| z=[{zs / 1e3:4.1f},{ze / 1e3:4.1f}]mm | {bar}"
+        )
+    return "\n".join(lines)

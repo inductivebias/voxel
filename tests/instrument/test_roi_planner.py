@@ -9,6 +9,7 @@ from vxl.instrument.roi_planner import (
     build_envelope,
     detect_tissue_samples,
     envelope_to_strips,
+    format_envelope_ascii,
     plan_roi_task,
     summarize_scout_frame,
 )
@@ -25,6 +26,11 @@ def test_summarize_and_detect_tissue_samples() -> None:
 
     detected = detect_tissue_samples([bg_sample, tissue_sample])
     assert detected == [tissue_sample]
+
+    # Single isolated spike is dropped when min_run_length=2
+    spike = ScoutSample(x_um=20000.0, y_um=30000.0, z_um=16900.0, p99=80, bg_mean=20, bg_std=0.5)
+    adj = ScoutSample(x_um=56000.0, y_um=30000.0, z_um=16900.0, p99=60, bg_mean=20, bg_std=0.5)
+    assert detect_tissue_samples([spike, bg_sample, tissue_sample, adj], min_run_length=2) == [tissue_sample, adj]
 
 
 def test_envelope_clips_x_and_varies_z_with_tilt() -> None:
@@ -66,6 +72,10 @@ def test_envelope_clips_x_and_varies_z_with_tilt() -> None:
     assert task.scan is not None
     assert task.scan.strips is not None
     assert len(task.scan.strips) == len(strips)
+
+    ascii_map = format_envelope_ascii(env, x_box_um=(40000.0, 80000.0), width=20)
+    assert "ROI outline" in ascii_map
+    assert "#" in ascii_map
 
 
 def test_build_envelope_clamps_to_bounding_box() -> None:
