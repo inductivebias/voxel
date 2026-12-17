@@ -1572,6 +1572,7 @@ async def test_free_run_pass_writes_every_frame_time_ttl_and_drop_per_the_contra
         "scan_axis": "z",
         "scan_direction": 1,
         "ttl_source": "di",
+        "di_ttl_count": 3,
         "sync": "independent",
         "output_frame": "stage",
     }

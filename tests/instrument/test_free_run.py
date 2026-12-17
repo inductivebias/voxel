@@ -94,6 +94,7 @@ def test_free_run_outputs_follow_the_contract():
         "scan_axis": "x",
         "scan_direction": 1,
         "ttl_source": "di",
+        "di_ttl_count": 3,
         "sync": "independent",
         "output_frame": "stage",
         "cameras": {
@@ -111,6 +112,7 @@ def test_free_run_outputs_follow_the_contract():
     assert set(events) == {
         "ttl_s",
         "virtual_ttl_s",
+        "di_ttl_s",
         "encoder_t_s",
         "encoder_um",
         "camera_1/frame_start_s",
@@ -147,6 +149,25 @@ def test_free_run_outputs_carry_recorder_errors_and_missing_di_ttls():
 
     assert "the encoder crossed 2 of the 3 plane boundaries" in outputs.errors
     assert any("returned no DI TTLs" in error for error in outputs.errors)
+
+
+@pytest.mark.parametrize("di_ttl_s", [[], [0.011, 0.013, 0.015, 0.019]], ids=["unplugged", "glitch"])
+def test_free_run_outputs_di_count_mismatch_falls_back_to_virtual_ttls(di_ttl_s: list[float]):
+    outputs = _outputs(_recording(ttl_s=di_ttl_s), [1, 2, 4, 5])
+
+    assert outputs.events["ttl_s"].tolist() == [0.010, 0.014, 0.018], "planes use the encoder-derived TTLs"
+    assert outputs.events["di_ttl_s"].tolist() == di_ttl_s, "the DI times are kept as evidence"
+    assert outputs.block["ttl_source"] == "virtual"
+    assert outputs.block["di_ttl_count"] == len(di_ttl_s)
+    assert any("planes use the encoder-derived TTLs" in warning for warning in outputs.warnings)
+    assert not outputs.errors
+
+
+def test_free_run_outputs_matching_di_count_uses_di_ttls():
+    outputs = _outputs(_recording(), [1, 2, 4, 5])
+
+    assert outputs.events["ttl_s"].tolist() == [0.011, 0.015, 0.019]
+    assert outputs.block["ttl_source"] == "di"
 
 
 def test_write_events_round_trips_slash_keys(tmp_path: Path):

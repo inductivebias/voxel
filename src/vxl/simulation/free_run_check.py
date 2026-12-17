@@ -28,6 +28,8 @@ _CAMERA_COUNTS = ("frames_delivered", "frames_dropped", "frames_untimed")
 _READOUT_ORDERS = ("top_down", "bottom_up", "center_out")
 _CALIBRATION_SOURCES = ("nominal", "measured")
 _STAGE_KEYS = ("ttl_s", "virtual_ttl_s", "encoder_t_s", "encoder_um")
+# Optional: the DI line's own TTL times, kept when the planes fall back to the encoder-derived TTLs.
+_OPTIONAL_STAGE_KEYS = ("di_ttl_s",)
 _CAMERA_KEYS = ("frame_start_s", "frame_end_s", "frame_number", "dropped_frame_number")
 # Speed is spacing / dwell; the executed speed may differ by the stage's native-step rounding.
 _SPEED_TOLERANCE = 0.01
@@ -54,7 +56,7 @@ def validate_free_run_pass(path: Path) -> list[str]:
         prefix, _, name = key.rpartition("/")
         if prefix and prefix not in known_prefixes:
             problems.append(f"events: {key!r} belongs to camera {prefix!r}, which scan.json does not list")
-        elif not prefix and name not in _STAGE_KEYS:
+        elif not prefix and name not in (*_STAGE_KEYS, *_OPTIONAL_STAGE_KEYS):
             problems.append(f"events: unexpected key {key!r}")
     channels: dict[str, str] = {}
     for camera_id, camera in cameras.items():

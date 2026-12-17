@@ -13,7 +13,7 @@ Plane k is the interval [ttl_s[k], ttl_s[k+1]).
 """
 
 import io
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -90,6 +90,29 @@ class FreeRunOutputs:
     errors: list[str]
 
 
+def _ttl_source(
+    info: FreeRunPassInfo, recording: FreeRunRecording, warnings: list[str], errors: list[str]
+) -> tuple[Literal["di", "virtual"], Sequence[float] | np.ndarray]:
+    """Which TTL times define the planes, and those times.
+
+    DI TTLs are used only when there is one per encoder-derived boundary. A missing or extra pulse would shift
+    every later plane, and an unplugged line would leave no planes at all, so a count mismatch falls back to the
+    encoder-derived TTLs and says so; the DI times stay in the events as ``di_ttl_s``.
+    """
+    if info.ttl_source != "di":
+        return "virtual", recording.virtual_ttl_s
+    if recording.ttl_s is None:
+        errors.append("the TTL source is a DI line, but the recorder returned no DI TTLs")
+        return "virtual", recording.virtual_ttl_s
+    if len(recording.ttl_s) != len(recording.virtual_ttl_s):
+        warnings.append(
+            f"the DI line recorded {len(recording.ttl_s)} stage TTLs for {len(recording.virtual_ttl_s)} encoder "
+            "boundaries; planes use the encoder-derived TTLs instead"
+        )
+        return "virtual", recording.virtual_ttl_s
+    return "di", recording.ttl_s
+
+
 def free_run_outputs(
     recording: FreeRunRecording,
     frame_numbers: Mapping[str, FrameNumbers],
@@ -111,15 +134,15 @@ def free_run_outputs(
     """
     warnings = list(recording.warnings)
     errors = list(recording.errors)
-    if info.ttl_source == "di" and recording.ttl_s is None:
-        errors.append("the TTL source is a DI line, but the recorder returned no DI TTLs")
-    ttl = recording.ttl_s if info.ttl_source == "di" and recording.ttl_s is not None else recording.virtual_ttl_s
+    ttl_source, ttl = _ttl_source(info, recording, warnings, errors)
     events: dict[str, np.ndarray] = {
         "ttl_s": np.asarray(ttl, dtype=np.float64),
         "virtual_ttl_s": np.asarray(recording.virtual_ttl_s, dtype=np.float64),
         "encoder_t_s": np.asarray(recording.encoder_t_s, dtype=np.float64),
         "encoder_um": np.asarray(recording.encoder_position, dtype=np.float64),
     }
+    if recording.ttl_s is not None:
+        events["di_ttl_s"] = np.asarray(recording.ttl_s, dtype=np.float64)
     cameras: dict[str, Any] = {}
     per_camera: dict[str, Any] = {}
     for camera_id, channel in channels.items():
@@ -169,7 +192,8 @@ def free_run_outputs(
         "stage_speed_um_s": info.stage_speed_um_s,
         "scan_axis": info.scan_axis,
         "scan_direction": info.scan_direction,
-        "ttl_source": info.ttl_source,
+        "ttl_source": ttl_source,
+        "di_ttl_count": None if recording.ttl_s is None else len(recording.ttl_s),
         "sync": info.sync,
         "output_frame": info.output_frame,
         "cameras": cameras,
