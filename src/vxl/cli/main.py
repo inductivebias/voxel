@@ -57,6 +57,15 @@ def build_parser() -> argparse.ArgumentParser:
     resample.add_argument(
         "--camera", action="append", default=[], dest="cameras", help="camera id to resample (repeatable; default all)"
     )
+    resample.add_argument(
+        "--frame", choices=["stage", "camera"], dest="output_frame", help="C1 frame (default: the pass's output_frame)"
+    )
+    resample.add_argument(
+        "--angle-deg", type=float, dest="sheet_angle_deg", help="sheet angle to the motion (default: S1 shear affine)"
+    )
+    resample.add_argument(
+        "--voxel-size", type=float, nargs=2, metavar=("Y", "X"), help="stage-frame C1 row and column size (um)"
+    )
     resample.add_argument("--cval", type=float, default=0.0, help="value for voxels no exposure observed")
     return parser
 
@@ -126,7 +135,15 @@ def run(
 
     if args.command == "resample":
         return run_resample(
-            args.pass_dir, output=args.output, cameras=args.cameras, cval=args.cval, stdout=output, stderr=errors
+            args.pass_dir,
+            output=args.output,
+            cameras=args.cameras,
+            output_frame=args.output_frame,
+            sheet_angle_deg=args.sheet_angle_deg,
+            voxel_size_yx=tuple(args.voxel_size) if args.voxel_size else None,
+            cval=args.cval,
+            stdout=output,
+            stderr=errors,
         )
 
     raise AssertionError(f"Unhandled command: {args.command}")

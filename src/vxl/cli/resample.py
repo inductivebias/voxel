@@ -4,7 +4,8 @@ A free-run pass directory holds one S1 dataset per camera (``<channel>.ome.zarr`
 frame index), ``scan.json`` with a ``free_run`` block, and the time-tags in ``scan_events.npz``.
 For each camera this writes, under the output directory:
 
-- ``<channel>.ome.zarr``: C1, one plane per TTL interval.
+- ``<channel>.ome.zarr``: C1, one plane per TTL interval, in the stage frame (slabs perpendicular to
+  the motion, unsheared) or the camera frame (camera slices at each plane's centre, S1's shear).
 - ``<channel>.coverage.npz``: ``coverage`` (planes x S1 rows), the fraction of each plane's TTL
   interval that the row observed. Zero marks a plane the row never saw; its C1 voxels hold ``cval``.
 - ``<channel>.resample.json``: the inputs, time model and frame accounting needed to rebuild C1.
@@ -19,7 +20,7 @@ from typing import Any, TextIO
 
 import numpy as np
 from ome_zarr_writer import Local
-from ome_zarr_writer.resample import READOUT_ORDERS, FrameTiming, ReadoutOrder, resample_dataset
+from ome_zarr_writer.resample import READOUT_ORDERS, FrameTiming, OutputFrame, ReadoutOrder, resample_dataset
 
 _DEFAULT_OUTPUT = "resampled"
 
@@ -54,6 +55,14 @@ class FreeRunPass:
     @property
     def plane_spacing_um(self) -> float:
         return float(self.free_run["plane_spacing_um"])
+
+    @property
+    def output_frame(self) -> OutputFrame:
+        """The C1 frame the pass requested (default: stage)."""
+        requested = self.free_run.get("output_frame", "stage")
+        if requested not in ("stage", "camera"):
+            raise ValueError(f"output_frame must be 'stage' or 'camera', got {requested!r}")
+        return "camera" if requested == "camera" else "stage"
 
 
 def _required(mapping: Mapping[str, Any], key: str, where: str) -> Any:
@@ -128,11 +137,19 @@ def resample_pass(
     *,
     output: Path | None = None,
     cameras: Sequence[str] = (),
+    output_frame: OutputFrame | None = None,
+    sheet_angle_deg: float | None = None,
+    voxel_size_yx: tuple[float, float] | None = None,
     cval: float = 0.0,
     stdout: TextIO,
 ) -> list[Path]:
-    """Resample every (or each named) camera of a free-run pass; return the C1 dataset paths."""
+    """Resample every (or each named) camera of a free-run pass; return the C1 dataset paths.
+
+    `output_frame` overrides the frame the pass requested. The sheet geometry comes from each S1
+    dataset's shear affine unless `sheet_angle_deg` is given.
+    """
     scan = load_free_run_pass(directory)
+    frame = output_frame if output_frame is not None else scan.output_frame
     out_dir = output if output is not None else directory / _DEFAULT_OUTPUT
     selected = list(cameras) if cameras else list(scan.cameras)
     if unknown := sorted(set(selected) - set(scan.cameras)):
@@ -155,6 +172,9 @@ def resample_pass(
             ttl_s=scan.ttl_s,
             timing=timing,
             plane_spacing=scan.plane_spacing_um,
+            output_frame=frame,
+            sheet_angle_deg=sheet_angle_deg,
+            voxel_size_yx=voxel_size_yx,
             cval=cval,
         )
         target = Path(result.target)
@@ -168,6 +188,11 @@ def resample_pass(
             "time_model": "ttl_piecewise_linear",
             "plane_spacing_um": scan.plane_spacing_um,
             "n_planes": int(result.coverage.shape[0]),
+            "output_frame": frame,
+            "sheet_angle_deg": sheet_angle_deg,
+            "matrix": result.mapping.matrix.tolist(),
+            "first_plane": result.mapping.first_plane,
+            "c1_shape": list(result.mapping.out_shape),
             "calibration": {
                 "delta_s": camera.delta_s,
                 "line_time_s": camera.line_time_s,
@@ -181,12 +206,13 @@ def resample_pass(
             "frames_dropped": camera.frames_dropped,
             "dropped_frame_numbers": [int(n) for n in camera.dropped_frame_number],
             "planes_with_gaps": gaps,
-            "open_planes": result.capacity,
+            "open_slots": result.open_slots,
+            "open_planes": result.open_planes,
         }
         (out_dir / f"{camera.channel}.resample.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
         stdout.write(
             f"{camera_id}: {result.frames_used}/{camera.frame_start_s.size} frames -> "
-            f"{record['n_planes']} planes at {scan.plane_spacing_um:g} um, {target}\n"
+            f"{record['n_planes']} planes at {scan.plane_spacing_um:g} um ({frame} frame), {target}\n"
         )
         if result.frames_skipped:
             stdout.write(f"  skipped {len(result.frames_skipped)} untimed frame(s)\n")
@@ -203,6 +229,9 @@ def run_resample(
     *,
     output: Path | None,
     cameras: Sequence[str],
+    output_frame: OutputFrame | None,
+    sheet_angle_deg: float | None,
+    voxel_size_yx: tuple[float, float] | None,
     cval: float,
     stdout: TextIO,
     stderr: TextIO,
@@ -212,7 +241,16 @@ def run_resample(
         stderr.write(f"--cval must be finite, got {cval}\n")
         return 2
     try:
-        resample_pass(directory, output=output, cameras=cameras, cval=cval, stdout=stdout)
+        resample_pass(
+            directory,
+            output=output,
+            cameras=cameras,
+            output_frame=output_frame,
+            sheet_angle_deg=sheet_angle_deg,
+            voxel_size_yx=voxel_size_yx,
+            cval=cval,
+            stdout=stdout,
+        )
     except (OSError, ValueError, KeyError) as error:
         stderr.write(f"vxl resample: {error}\n")
         return 1

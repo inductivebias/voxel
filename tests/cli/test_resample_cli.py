@@ -118,7 +118,10 @@ def test_resample_command_writes_c1_coverage_and_record_for_a_pass_with_an_untim
     start = np.repeat(ttl[:-1], 2) + np.tile([0.0, 0.5], n_planes) * np.repeat(np.diff(ttl), 2)
     end = start + np.repeat(np.diff(ttl), 2) / 2.0
     start[5] = end[5] = np.nan
-    frames = rng.integers(100, 4000, size=(2 * n_planes, height, width), dtype=np.uint16)
+    # Rows are constant along x, so the camera frame's sideways shift of each half-plane exposure
+    # leaves interior columns at the plain mean.
+    rows = rng.integers(100, 4000, size=(2 * n_planes, height, 1), dtype=np.uint16)
+    frames = np.repeat(rows, width, axis=2)
     _write_pass(tmp_path / "pass", frames, ttl, start, end, shear_xz=0.5, dropped=(17,))
 
     stdout = io.StringIO()
@@ -129,7 +132,7 @@ def test_resample_command_writes_c1_coverage_and_record_for_a_pass_with_an_untim
     c1 = TSArrayReader(out_dir / "green.ome.zarr" / "0").read_3d(0, n_planes)
     expected = np.rint(frames.reshape(n_planes, 2, height, width).astype(np.float64).mean(axis=1))
     expected[2] = frames[4]  # plane 2 averages only the frame that arrived
-    np.testing.assert_array_equal(c1, expected.astype(np.uint16))
+    np.testing.assert_array_equal(c1[..., 2:-2], expected.astype(np.uint16)[..., 2:-2])
     coverage = np.load(out_dir / "green.coverage.npz")["coverage"]
     np.testing.assert_allclose(coverage[2], 0.5, err_msg="the untimed frame's half of plane 2 is unobserved")
     np.testing.assert_allclose(np.delete(coverage, 2, axis=0), 1.0, rtol=1e-6)
@@ -140,4 +143,19 @@ def test_resample_command_writes_c1_coverage_and_record_for_a_pass_with_an_untim
     assert record["frames_skipped"] == [5]
     assert record["dropped_frame_numbers"] == [17]
     assert record["planes_with_gaps"] == []
+    assert record["output_frame"] == "camera"
     assert "skipped 1 untimed frame" in stdout.getvalue()
+
+    status = run(
+        ["resample", str(tmp_path / "pass"), "--frame", "stage", "-o", str(tmp_path / "stage")],
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    )
+
+    assert status == 0
+    stage = OmeZarrDataset.read_metadata(tmp_path / "stage" / "green.ome.zarr")
+    # 0.5 shear is a sheet at 60 degrees: depth sampling is 0.4 * sin(60 deg) per column, and the
+    # pixel centres 9 columns apart spread over 9 * 0.4 * 0.5 / 2 = 0.9 extra plane along the motion.
+    assert stage.shear_xz == 0.0
+    assert stage.voxel_size.x == pytest.approx(0.4 * np.sqrt(0.75))
+    assert stage.volume_shape.z == n_planes + 1

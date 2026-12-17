@@ -10,9 +10,14 @@ interval ``[ttl_s[k], ttl_s[k + 1])``. This module builds C1, one image per plan
   exposure start and end, the delay to light collection, the line time, and the readout order.
 - `overlap_weights` splits a row's light interval across planes in proportion to the time spent in
   each, so each row's weights sum to 1.
-- `PlaneAccumulator` accumulates frames into planes as a weighted mean, with a coverage table
-  (planes x rows, fraction of each plane's interval some exposure observed). Planes no frame
-  reached are flagged by zero coverage and filled with `cval`, never divided by zero.
+- `camera_frame_mapping` and `stage_frame_mapping` place each pixel in C1 through one 4 x 4 matrix.
+  The camera frame keeps camera slices at each plane's centre (S1's shear stays in the metadata);
+  the stage frame makes each plane a slab perpendicular to the motion, so the sheet's tilt spreads
+  one frame's pixels over many planes. Overlap weights split a pixel along the motion and 2-tap
+  interpolation across it, so each pixel touches at most 8 voxels per plane piece.
+- `PlaneAccumulator` accumulates frames into C1 as a weighted mean, with a coverage table
+  (planes x S1 rows, fraction of each plane's interval the row observed). Voxels no light reached
+  get `cval`, never a division by zero.
 - `resample_dataset` streams an S1 OME-Zarr dataset into a C1 dataset with bounded memory.
 """
 
@@ -31,15 +36,17 @@ from vxlib.vector import UIVec3D, UVec3D, Vec3D
 from ome_zarr_writer.array import ArrayWriter
 from ome_zarr_writer.array.ts import TSArrayReader
 from ome_zarr_writer.dataset import DownscaleType, OmeZarrDataset
-from ome_zarr_writer.deskew import l0_physical_matrix
+from ome_zarr_writer.deskew import l0_physical_matrix, shear_xz_from_angle, two_tap
 from ome_zarr_writer.sizing import MIN_SLOTS
 from ome_zarr_writer.storage import S3Store, Storage
 from ome_zarr_writer.writer import OMEZarrWriter, WriterConfig
 
 type ReadoutOrder = Literal["top_down", "bottom_up", "center_out"]
+type OutputFrame = Literal["stage", "camera"]
 READOUT_ORDERS: tuple[ReadoutOrder, ...] = ("top_down", "bottom_up", "center_out")
 
 _READ_SLAB_Z = 32
+_EXTENT_TOLERANCE = 1e-9
 
 
 def _check_ttl(ttl_s: ArrayLike) -> np.ndarray:
@@ -118,36 +125,45 @@ def row_light_intervals(
 
 
 @njit(cache=True)
-def _row_pieces(
-    t0: float, t1: float, ttl: np.ndarray, planes: np.ndarray, weights: np.ndarray, centers: np.ndarray
+def _pieces(
+    t0: float,
+    t1: float,
+    z0: float,
+    z1: float,
+    offset: float,
+    ttl: np.ndarray,
+    planes: np.ndarray,
+    weights: np.ndarray,
+    centers: np.ndarray,
 ) -> int:
-    """Split light interval `[t0, t1]` across planes by time; return the piece count.
+    """Split light interval `[t0, t1]` (Z' `[z0, z1]`) across planes by time; return the piece count.
 
-    Piece i gives `weights[i]`, its fraction of `t1 - t0`, to plane `planes[i]`; `centers[i]` is the
-    piece's midpoint in Z'. Light outside the TTL record (Z' < 0 or Z' > n_planes) is left out, so a
-    row's weights sum to 1 only when its interval lies within the record.
+    The pixel sits at `offset` planes along the motion from Z', so plane k receives the light
+    collected while `Z' + offset` was in `[k, k + 1)`. Piece i gives `weights[i]`, its fraction of
+    `t1 - t0`, to plane `planes[i]`; `centers[i]` is the piece's midpoint along the motion. Light
+    outside the TTL record (Z' < 0 or Z' > n_planes) is left out, so the weights sum to 1 only when
+    the interval lies within the record.
     """
     if not (t1 > t0):
         return 0
     n_planes = ttl.shape[0] - 1
-    z0 = _plane_coordinate(t0, ttl)
-    z1 = _plane_coordinate(t1, ttl)
-    first = max(math.floor(z0), 0)
+    lo_z = max(z0, 0.0)
+    hi_z = min(z1, float(n_planes))
     count = 0
-    k = first
-    while k < z1 and k < n_planes:
-        lo = max(z0, float(k))
-        hi = min(z1, float(k + 1))
+    k = math.floor(lo_z + offset)
+    while k < hi_z + offset:
+        lo = max(lo_z, k - offset)
+        hi = min(hi_z, k + 1 - offset)
         if hi > lo:
-            # Use the recorded edge times where the piece ends at the interval's ends, so a row inside
-            # one plane gets weight exactly 1.
+            # Use the recorded edge times where the piece ends at the interval's ends, so light
+            # collected inside one plane gets weight exactly 1.
             t_lo = t0 if lo == z0 else _plane_time(lo, ttl)
             t_hi = t1 if hi == z1 else _plane_time(hi, ttl)
             if count >= planes.shape[0]:
                 raise ValueError("Light interval spans more planes than the piece buffer holds")
             planes[count] = k
             weights[count] = (t_hi - t_lo) / (t1 - t0)
-            centers[count] = 0.5 * (lo + hi)
+            centers[count] = 0.5 * (lo + hi) + offset
             count += 1
         k += 1
     return count
@@ -156,7 +172,8 @@ def _row_pieces(
 def _max_pieces(t0: np.ndarray, t1: np.ndarray, ttl: np.ndarray) -> int:
     z0 = plane_coordinate(t0, ttl)
     z1 = plane_coordinate(t1, ttl)
-    spans = np.ceil(z1) - np.floor(z0)
+    # One more than the span: a pixel's offset can move the interval's ends across one more boundary.
+    spans = np.ceil(z1) - np.floor(z0) + 1
     finite = spans[np.isfinite(spans)]
     return max(int(finite.max(initial=0.0)), 1)
 
@@ -166,7 +183,9 @@ def _overlap_table(
     t0: np.ndarray, t1: np.ndarray, ttl: np.ndarray, planes: np.ndarray, weights: np.ndarray, centers: np.ndarray
 ) -> None:
     for r in range(t0.shape[0]):
-        _row_pieces(t0[r], t1[r], ttl, planes[r], weights[r], centers[r])
+        z0 = _plane_coordinate(t0[r], ttl)
+        z1 = _plane_coordinate(t1[r], ttl)
+        _pieces(t0[r], t1[r], z0, z1, 0.0, ttl, planes[r], weights[r], centers[r])
 
 
 def overlap_weights(t0: ArrayLike, t1: ArrayLike, ttl_s: ArrayLike) -> tuple[np.ndarray, np.ndarray]:
@@ -186,7 +205,8 @@ def overlap_weights(t0: ArrayLike, t1: ArrayLike, ttl_s: ArrayLike) -> tuple[np.
     weights = np.zeros((start.size, width))
     centers = np.zeros((start.size, width))
     _overlap_table(start, end, ttl, planes, weights, centers)
-    return planes, weights
+    used = max(int(np.count_nonzero(planes >= 0, axis=1).max(initial=0)), 1)
+    return planes[:, :used], weights[:, :used]
 
 
 @njit(cache=True)
@@ -203,97 +223,448 @@ def _accumulate_coverage(coverage: np.ndarray, t0: np.ndarray, t1: np.ndarray, t
             k += 1
 
 
+@dataclass(frozen=True)
+class OutputMapping:
+    """Where S1 pixels land in C1, for one output frame.
+
+    `matrix` (4 x 4) maps a pixel `(row, column, Z', 1)` to `(a, u, v, 1)`: `a` is its position
+    along the motion in planes (plane k holds `a` in `[k, k + 1)`), and `(u, v)` its fractional
+    C1 row and column. `a` must have unit slope in Z'. `(u, v)` are evaluated with Z' measured from
+    the receiving plane's centre, so a camera-frame plane keeps the layout of a frame exposed at
+    that centre; in the stage frame they do not depend on Z' at all.
+
+    C1 plane 0 is plane `first_plane` along the motion; `out_shape` is C1's (planes, rows, columns).
+    """
+
+    frame: OutputFrame
+    matrix: np.ndarray
+    in_shape: tuple[int, int]
+    out_shape: tuple[int, int, int]
+    first_plane: int
+
+    def __post_init__(self) -> None:
+        if self.matrix.shape != (4, 4) or self.matrix[0, 2] != 1.0:
+            raise ValueError("matrix must be 4 x 4 with unit slope of a in Z'")
+        if (self.matrix[0, :2] != 0.0).any() and (self.matrix[1:3, 2] != 0.0).any():
+            raise ValueError("C1 rows and columns may depend on Z' only when a depends on Z' alone")
+
+    @property
+    def skew(self) -> np.ndarray:
+        """`(g_u, g_v, g_0)` with `a - Z' = g_u * u + g_v * v + g_0` for the pixel landing at `(u, v)`."""
+        along = self.matrix[0, :2]
+        if not along.any():
+            return np.zeros(3)
+        lateral = self.matrix[1:3, :2]
+        g = np.linalg.solve(lateral.T, along)
+        return np.array([g[0], g[1], self.matrix[0, 3] - g @ self.matrix[1:3, 3]])
+
+
+def camera_frame_mapping(
+    in_shape: tuple[int, int],
+    n_planes: int,
+    *,
+    pixel_size_yx: tuple[float, float],
+    shear_xz: float,
+    shear_yz: float,
+    plane_spacing: float,
+) -> OutputMapping:
+    """C1 planes are camera frames placed at each plane's centre, keeping the S1 shear in metadata.
+
+    A pixel exposed off the plane's centre moves sideways by the shear over that distance, with 2-tap
+    interpolation; at the centre it stays where the camera put it.
+    """
+    py, px = pixel_size_yx
+    matrix = np.eye(4)
+    matrix[0] = [0.0, 0.0, 1.0, 0.0]
+    matrix[1] = [1.0, 0.0, shear_yz * plane_spacing / py, 0.0]
+    matrix[2] = [0.0, 1.0, shear_xz * plane_spacing / px, 0.0]
+    height, width = in_shape
+    return OutputMapping("camera", matrix, in_shape, (n_planes, height, width), first_plane=0)
+
+
+@dataclass(frozen=True)
+class StageBasis:
+    """Orthonormal stage-frame axes in the camera basis (sensor column, sensor row, sheet normal)."""
+
+    motion: np.ndarray
+    lateral: np.ndarray
+    depth: np.ndarray
+
+
+def stage_basis(shear_xz: float, shear_yz: float) -> StageBasis:
+    """Stage axes for a sheet that `shear_xz`, `shear_yz` shear per unit of travel.
+
+    Travel moves the sample by `shear_xz` along the sensor columns and `shear_yz` along the rows per
+    unit of distance (`shear_xz = cos(angle)` for a sheet at `angle` to the motion), and the rest out
+    of the sheet. `lateral` is the axis orthogonal to the motion nearest the sensor rows, and `depth`
+    completes the set so that (depth, lateral, motion), C1's (x, y, z), is right-handed; it points
+    along increasing sensor columns.
+    """
+    in_sheet = shear_xz**2 + shear_yz**2
+    if not in_sheet < 1.0:
+        raise ValueError(f"Shear ({shear_xz}, {shear_yz}) leaves no motion out of the sheet")
+    motion = np.array([shear_xz, shear_yz, math.sqrt(1.0 - in_sheet)])
+    row = np.array([0.0, 1.0, 0.0])
+    lateral = row - shear_yz * motion
+    lateral /= np.linalg.norm(lateral)
+    depth = np.cross(lateral, motion)
+    return StageBasis(motion=motion, lateral=lateral, depth=depth)
+
+
+def stage_frame_mapping(
+    in_shape: tuple[int, int],
+    n_planes: int,
+    *,
+    pixel_size_yx: tuple[float, float],
+    shear_xz: float,
+    shear_yz: float,
+    plane_spacing: float,
+    voxel_size_yx: tuple[float, float] | None = None,
+) -> tuple[OutputMapping, tuple[float, float], tuple[float, float]]:
+    """C1 planes are slabs one plane spacing thick, perpendicular to the motion.
+
+    A pixel at row Y, column X and travel Z' * `plane_spacing` sees the sample point
+    `P = (X * px + shear_xz * s, Y * py + shear_yz * s, n * s)` in the camera basis, the convention
+    of the S1 shear affine. Its stage coordinates are P along the `stage_basis` axes; along the
+    motion that is Z' plus an offset proportional to the pixel's distance along the tilted sheet.
+
+    Returns:
+        The mapping, the position of C1 voxel row 0 and column 0 along the lateral and depth axes
+        relative to S1 pixel (0, 0) at TTL 0 (micrometres), and the C1 `(row, column)` voxel size.
+        `voxel_size_yx` defaults to the camera's own sampling along each stage axis.
+    """
+    py, px = pixel_size_yx
+    basis = stage_basis(shear_xz, shear_yz)
+    # Micrometres per sensor row and column along each stage axis.
+    per_row = py * np.array([basis.motion[1], basis.lateral[1], basis.depth[1]])
+    per_col = px * np.array([basis.motion[0], basis.lateral[0], basis.depth[0]])
+    if voxel_size_yx is None:
+        voxel_size_yx = (abs(per_row[1]), abs(per_col[2]))
+    du, dv = voxel_size_yx
+    if not (du > 0.0 and dv > 0.0):
+        raise ValueError(f"voxel_size_yx must be positive, got {voxel_size_yx}")
+    height, width = in_shape
+    corners = np.array([[y, x] for y in (0, height - 1) for x in (0, width - 1)], dtype=np.float64)
+    along = corners @ np.array([per_row[0], per_col[0]]) / plane_spacing
+    u = corners @ np.array([per_row[1], per_col[1]]) / du
+    v = corners @ np.array([per_row[2], per_col[2]]) / dv
+    matrix = np.eye(4)
+    matrix[0] = [per_row[0] / plane_spacing, per_col[0] / plane_spacing, 1.0, 0.0]
+    matrix[1] = [per_row[1] / du, per_col[1] / du, 0.0, -u.min()]
+    matrix[2] = [per_row[2] / dv, per_col[2] / dv, 0.0, -v.min()]
+    # Round-off must not add a plane, row or column when an extent is a whole number of voxels.
+    first = math.floor(along.min() + _EXTENT_TOLERANCE)
+    out_planes = math.ceil(n_planes + along.max() - _EXTENT_TOLERANCE) - first
+    out_rows = math.ceil(u.max() - u.min() - _EXTENT_TOLERANCE) + 1
+    out_cols = math.ceil(v.max() - v.min() - _EXTENT_TOLERANCE) + 1
+    mapping = OutputMapping("stage", matrix, in_shape, (out_planes, out_rows, out_cols), first_plane=first)
+    return mapping, (float(u.min() * du), float(v.min() * dv)), (float(du), float(dv))
+
+
+@njit(cache=True, inline="always")
+def _skew_shift(g0: float, g1: float, g2: float, u: int, v: int) -> int:
+    return math.floor(g0 * u + g1 * v + g2)
+
+
+# Both splat kernels give each band of C1 rows to one thread, so no two threads add to the same voxel;
+# a sensor row whose taps straddle a band edge is visited by both bands, each keeping its own taps.
+# Per-pixel work is written out in the kernels rather than in helpers taking arrays: numba's per-call
+# overhead on array arguments costs several times the arithmetic.
+
+
 @njit(cache=True, parallel=True)
-def _splat_rows(
+def _splat_uniform_rows(
     frame: np.ndarray,
     t0: np.ndarray,
     t1: np.ndarray,
     ttl: np.ndarray,
+    m: np.ndarray,
+    slot_shift: int,
     total: np.ndarray,
     weight: np.ndarray,
+    bands: np.ndarray,
+    row_u_lo: np.ndarray,
+    row_u_hi: np.ndarray,
     max_pieces: int,
 ) -> None:
+    """Splat when each row's pieces, C1 row and column shift are the same for all its pixels.
+
+    Each (row, piece) then adds a shifted copy of the row, as `deskew_slice` does.
+    """
     height, width = frame.shape
-    capacity = total.shape[0]
-    for y in prange(height):
+    n_slots, out_h, out_w = total.shape
+    for b in prange(bands.shape[0] - 1):
+        u_lo = bands[b]
+        u_hi = bands[b + 1]
         planes = np.empty(max_pieces, dtype=np.int64)
         weights = np.empty(max_pieces)
         centers = np.empty(max_pieces)
-        count = _row_pieces(t0[y], t1[y], ttl, planes, weights, centers)
-        for j in range(count):
-            slot = planes[j] % capacity
-            w = weights[j]
-            for x in range(width):
-                total[slot, y, x] += w * frame[y, x]
-                weight[slot, y, x] += w
+        for y in range(height):
+            if row_u_hi[y] < u_lo or row_u_lo[y] >= u_hi:
+                continue
+            z0 = _plane_coordinate(t0[y], ttl)
+            z1 = _plane_coordinate(t1[y], ttl)
+            count = _pieces(t0[y], t1[y], z0, z1, m[0, 0] * y + m[0, 3], ttl, planes, weights, centers)
+            for i in range(count):
+                k = planes[i]
+                d = centers[i] - (k + 0.5)
+                slot = (k - slot_shift) % n_slots
+                iu, wu0, wu1 = two_tap(m[1, 0] * y + m[1, 2] * d + m[1, 3])
+                iv, wv0, wv1 = two_tap(m[2, 0] * y + m[2, 2] * d + m[2, 3])
+                for du in range(2):
+                    uu = iu + du
+                    wu = (wu0 if du == 0 else wu1) * weights[i]
+                    if wu <= 0.0 or uu < u_lo or uu >= u_hi or uu < 0 or uu >= out_h:
+                        continue
+                    for dv in range(2):
+                        shift = iv + dv
+                        w = wu * (wv0 if dv == 0 else wv1)
+                        if w <= 0.0:
+                            continue
+                        for x in range(max(0, -shift), min(width, out_w - shift)):
+                            total[slot, uu, x + shift] += w * frame[y, x]
+                            weight[slot, uu, x + shift] += w
 
 
 @njit(cache=True, parallel=True)
-def _finish_plane(total: np.ndarray, weight: np.ndarray, slot: int, out: np.ndarray, cval: float, rint: bool) -> None:
-    height, width = out.shape
-    for y in prange(height):
-        for x in range(width):
-            w = weight[slot, y, x]
-            value = total[slot, y, x] / w if w > 0.0 else cval
-            out[y, x] = np.rint(value) if rint else value
-            total[slot, y, x] = 0.0
-            weight[slot, y, x] = 0.0
+def _splat_pixels(
+    frame: np.ndarray,
+    t0: np.ndarray,
+    t1: np.ndarray,
+    ttl: np.ndarray,
+    m: np.ndarray,
+    g: np.ndarray,
+    total: np.ndarray,
+    weight: np.ndarray,
+    bands: np.ndarray,
+    row_u_lo: np.ndarray,
+    row_u_hi: np.ndarray,
+) -> None:
+    """Splat pixel by pixel, for pixels whose offset along the motion varies along the row."""
+    height, width = frame.shape
+    n_slots, out_h, out_w = total.shape
+    n_planes = ttl.shape[0] - 1
+    g0, g1, g2 = g[0], g[1], g[2]
+    for b in prange(bands.shape[0] - 1):
+        u_lo = bands[b]
+        u_hi = bands[b + 1]
+        for y in range(height):
+            if row_u_hi[y] < u_lo or row_u_lo[y] >= u_hi or not (t1[y] > t0[y]):
+                continue
+            z0 = _plane_coordinate(t0[y], ttl)
+            z1 = _plane_coordinate(t1[y], ttl)
+            lo_z = max(z0, 0.0)
+            hi_z = min(z1, float(n_planes))
+            inv_duration = 1.0 / (t1[y] - t0[y])
+            for x in range(width):
+                offset = m[0, 0] * y + m[0, 1] * x + m[0, 3]
+                k = math.floor(lo_z + offset)
+                while k < hi_z + offset:
+                    # The split of `_pieces`, inlined.
+                    lo = max(lo_z, k - offset)
+                    hi = min(hi_z, k + 1 - offset)
+                    if hi > lo:
+                        # `_plane_time`, inlined; lo and hi lie in plane k - 1, k or k + 1 of the record.
+                        if lo == z0:
+                            t_lo = t0[y]
+                        else:
+                            kl = min(max(math.floor(lo), 0), n_planes - 1)
+                            t_lo = ttl[kl] + (lo - kl) * (ttl[kl + 1] - ttl[kl])
+                        if hi == z1:
+                            t_hi = t1[y]
+                        else:
+                            kh = min(max(math.floor(hi), 0), n_planes - 1)
+                            t_hi = ttl[kh] + (hi - kh) * (ttl[kh + 1] - ttl[kh])
+                        w = (t_hi - t_lo) * inv_duration
+                        d = 0.5 * (lo + hi) + offset - (k + 0.5)
+                        iu, wu0, wu1 = two_tap(m[1, 0] * y + m[1, 1] * x + m[1, 2] * d + m[1, 3])
+                        iv, wv0, wv1 = two_tap(m[2, 0] * y + m[2, 1] * x + m[2, 2] * d + m[2, 3])
+                        for du in range(2):
+                            uu = iu + du
+                            wu = (wu0 if du == 0 else wu1) * w
+                            if wu <= 0.0 or uu < u_lo or uu >= u_hi or uu < 0 or uu >= out_h:
+                                continue
+                            for dv in range(2):
+                                vv = iv + dv
+                                wv = wu * (wv0 if dv == 0 else wv1)
+                                if wv <= 0.0 or vv < 0 or vv >= out_w:
+                                    continue
+                                slot = (k - _skew_shift(g0, g1, g2, uu, vv)) % n_slots
+                                total[slot, uu, vv] += wv * frame[y, x]
+                                weight[slot, uu, vv] += wv
+                    k += 1
+
+
+@njit(cache=True, parallel=True)
+def _close_slot(
+    total: np.ndarray,
+    weight: np.ndarray,
+    j: int,
+    g: np.ndarray,
+    first_plane: int,
+    out: np.ndarray,
+    n_out: int,
+    cval: float,
+    rint: bool,
+) -> None:
+    # Slot j holds, at C1 voxel (u, v), plane j + shift(u, v); write its weighted mean there and clear it.
+    n_slots, out_h, out_w = total.shape
+    ring = out.shape[0]
+    slot = j % n_slots
+    g0, g1, g2 = g[0], g[1], g[2]
+    for u in prange(out_h):
+        for v in range(out_w):
+            p = j + _skew_shift(g0, g1, g2, u, v) - first_plane
+            if 0 <= p < n_out:
+                w = weight[slot, u, v]
+                value = total[slot, u, v] / w if w > 0.0 else cval
+                out[p % ring, u, v] = np.rint(value) if rint else value
+            total[slot, u, v] = 0.0
+            weight[slot, u, v] = 0.0
 
 
 class PlaneAccumulator:
-    """Weighted-mean accumulation of S1 frames into C1 planes, held in a ring of `capacity` planes.
+    """Weighted-mean accumulation of S1 frames into C1 planes with bounded memory.
 
-    Call `add` for each frame in time order and `pop` once `ready` says the next plane can no longer
-    receive light. Every plane is popped exactly once, in order, so a caller writes C1 sequentially.
+    Light is summed (weight x value, and weight) in a ring of slots that follows the sheet: slot j
+    holds, at C1 voxel (u, v), plane `j + shift(u, v)`, where the shift is the pixel's offset along
+    the motion rounded down. One exposure therefore touches only a few slots even when, in the stage
+    frame, a frame's pixels spread over hundreds of planes. A slot is divided out once no later
+    frame can reach it, into a ring of finished planes held in the output dtype; a plane leaves that
+    ring once all of its voxels are final. Voxels no light reached get `cval`.
+
+    Call `add` for each frame in time order, with `close_before` between frames and `close_all` at
+    the end; both yield finished C1 planes in order (views, valid until the next call).
     """
 
-    def __init__(self, ttl_s: ArrayLike, frame_shape: tuple[int, int], *, capacity: int, cval: float = 0.0) -> None:
+    def __init__(
+        self,
+        ttl_s: ArrayLike,
+        mapping: OutputMapping,
+        *,
+        light_range: tuple[np.ndarray, np.ndarray],
+        dtype: np.dtype | type = np.float32,
+        cval: float = 0.0,
+    ) -> None:
+        """
+        Args:
+            ttl_s: TTL times defining the planes.
+            mapping: where pixels land in C1.
+            light_range: Z' of each frame's first and last light, in the order frames will be added;
+                these size the slot ring.
+            dtype: C1 data type; integer types are rounded to nearest.
+            cval: value for voxels no light reached.
+        """
         self._ttl = _check_ttl(ttl_s)
+        self.mapping = mapping
         self.n_planes = self._ttl.size - 1
-        if capacity < 1:
-            raise ValueError(f"capacity must be positive, got {capacity}")
-        self.capacity = min(capacity, self.n_planes)
-        height, width = frame_shape
-        self._total = np.zeros((self.capacity, height, width), dtype=np.float32)
-        self._weight = np.zeros((self.capacity, height, width), dtype=np.float32)
-        self.coverage = np.zeros((self.n_planes, height))
+        self._m = np.ascontiguousarray(mapping.matrix, dtype=np.float64)
+        self._g = mapping.skew
+        n_out, out_h, out_w = mapping.out_shape
+        g0, g1, g2 = (float(c) for c in self._g)
+        corners = [_skew_shift(g0, g1, g2, u, v) for u in (0, out_h - 1) for v in (0, out_w - 1)]
+        self._shift_min, self._shift_max = min(corners), max(corners)
+        # A tap lands up to one voxel from the pixel in u and v, and flooring adds one more plane.
+        self._margin = math.ceil(abs(self._g[0]) + abs(self._g[1])) + 2
+        self.n_slots = self._slot_capacity(*light_range)
+        self._total = np.zeros((self.n_slots, out_h, out_w), dtype=np.float32)
+        self._weight = np.zeros((self.n_slots, out_h, out_w), dtype=np.float32)
+        self._out = np.empty((self._shift_max - self._shift_min + 1, out_h, out_w), dtype=dtype)
+        self._rint = bool(np.issubdtype(self._out.dtype, np.integer))
+        self.coverage = np.zeros((self.n_planes, mapping.in_shape[0]))
         self._cval = float(cval)
-        self._next = 0
+        # Start low enough that a frame's earliest possible slot is still open.
+        self._next_slot = min(mapping.first_plane - self._shift_max, -self._margin)
+        self._last_slot = mapping.first_plane + n_out - 1 - self._shift_min
+        self._bands = np.linspace(0, out_h, min(out_h, 64) + 1).astype(np.int64)
+        self._row_u = self._row_extents()
+        m = self._m
+        # A row's pieces, C1 row and column shift are then the same for all its pixels (camera frame).
+        self._uniform_rows = bool(
+            m[0, 1] == 0.0 and m[1, 1] == 0.0 and m[2, 1] == 1.0 and self._g[0] == 0.0 and self._g[1] == 0.0
+        )
 
     @property
-    def next_plane(self) -> int:
-        return self._next
+    def open_planes(self) -> int:
+        """Finished planes held at once in the output dtype."""
+        return self._out.shape[0]
+
+    def _slot_range(self, z_first: np.ndarray, z_last: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        first = np.floor(np.clip(z_first, 0, self.n_planes)) - self._margin
+        last = np.ceil(np.clip(z_last, 0, self.n_planes)) + self._margin
+        return first, last
+
+    def _slot_capacity(self, z_first: np.ndarray, z_last: np.ndarray) -> int:
+        if z_first.size == 0:
+            return 1
+        first, last = self._slot_range(z_first, z_last)
+        still_open = np.minimum.accumulate(first[::-1])[::-1]
+        return int(np.max(np.maximum.accumulate(last) - still_open)) + 1
+
+    def _row_extents(self) -> tuple[np.ndarray, np.ndarray]:
+        """C1 rows each sensor row can reach, over its columns and centred Z' in [-0.5, 0.5]."""
+        height, width = self.mapping.in_shape
+        m = self._m
+        y = np.arange(height, dtype=np.float64)[:, None]
+        corners = np.array([[x, d] for x in (0.0, width - 1.0) for d in (-0.5, 0.5)])
+        u = m[1, 0] * y + m[1, 1] * corners[:, 0] + m[1, 2] * corners[:, 1] + m[1, 3]
+        return np.floor(u.min(axis=1)).astype(np.int64), np.floor(u.max(axis=1)).astype(np.int64) + 1
 
     def add(self, frame: np.ndarray, t0: np.ndarray, t1: np.ndarray) -> None:
         """Accumulate one frame whose row r collected light over `[t0[r], t1[r]]`."""
-        if frame.shape != self._total.shape[1:] or t0.shape != (frame.shape[0],) or t1.shape != t0.shape:
-            raise ValueError(f"frame {frame.shape} and row times {t0.shape}, {t1.shape} do not match the planes")
-        # Light outside the TTL record is dropped, so only the part inside it must hit open planes.
-        z_first = max(float(plane_coordinate(np.min(t0), self._ttl)), 0.0)
-        z_last = min(float(plane_coordinate(np.max(t1), self._ttl)), float(self.n_planes))
-        if z_first < self._next or math.ceil(z_last) > self._next + self.capacity:
+        if frame.shape != self.mapping.in_shape or t0.shape != (frame.shape[0],) or t1.shape != t0.shape:
+            raise ValueError(f"frame {frame.shape} and row times {t0.shape}, {t1.shape} do not match the mapping")
+        first, last = self._slot_range(plane_coordinate(np.min(t0), self._ttl), plane_coordinate(np.max(t1), self._ttl))
+        if first < self._next_slot or last >= self._next_slot + self.n_slots:
             raise ValueError(
-                f"Frame spans Z' {z_first:.3f}..{z_last:.3f}, outside the open planes "
-                f"{self._next}..{self._next + self.capacity}; frames must arrive in time order"
+                f"Frame reaches slots {first:.0f}..{last:.0f}, outside the open slots "
+                f"{self._next_slot}..{self._next_slot + self.n_slots - 1}; frames must arrive in time order"
             )
-        max_pieces = _max_pieces(t0, t1, self._ttl)
-        _splat_rows(frame, t0, t1, self._ttl, self._total, self._weight, max_pieces)
+        row_u_lo, row_u_hi = self._row_u
+        if self._uniform_rows:
+            max_pieces = _max_pieces(t0, t1, self._ttl)
+            slot_shift = _skew_shift(self._g[0], self._g[1], self._g[2], 0, 0)
+            _splat_uniform_rows(
+                frame, t0, t1, self._ttl, self._m, slot_shift, self._total, self._weight,
+                self._bands, row_u_lo, row_u_hi, max_pieces,
+            )  # fmt: skip
+        else:
+            _splat_pixels(
+                frame, t0, t1, self._ttl, self._m, self._g, self._total, self._weight,
+                self._bands, row_u_lo, row_u_hi,
+            )  # fmt: skip
         _accumulate_coverage(self.coverage, t0, t1, self._ttl)
 
-    def ready(self, z_next: float) -> int:
-        """Planes complete once every remaining frame starts at Z' >= `z_next`."""
-        last = self.n_planes if not math.isfinite(z_next) else min(math.floor(z_next), self.n_planes)
-        return max(0, last - self._next)
+    def close_before(self, z_next: float) -> Iterator[np.ndarray]:
+        """Close what no frame with light at Z' >= `z_next` can reach; yield finished planes in order."""
+        if math.isfinite(z_next):
+            first, _ = self._slot_range(np.array(z_next), np.array(z_next))
+            through = min(int(first) - 1, self._last_slot)
+        else:
+            through = self._last_slot
+        n_out = self.mapping.out_shape[0]
+        while self._next_slot <= through:
+            j = self._next_slot
+            _close_slot(
+                self._total,
+                self._weight,
+                j,
+                self._g,
+                self.mapping.first_plane,
+                self._out,
+                n_out,
+                self._cval,
+                self._rint,
+            )
+            self._next_slot += 1
+            # Plane j + shift_min has now received its last voxel.
+            plane = j + self._shift_min - self.mapping.first_plane
+            if 0 <= plane < n_out:
+                yield self._out[plane % self._out.shape[0]]
 
-    def pop(self, out: np.ndarray) -> int:
-        """Write the next plane's weighted mean into `out` and return its index."""
-        if self._next >= self.n_planes:
-            raise IndexError("All planes have been popped")
-        rint = bool(np.issubdtype(out.dtype, np.integer))
-        _finish_plane(self._total, self._weight, self._next % self.capacity, out, self._cval, rint)
-        plane = self._next
-        self._next += 1
-        return plane
+    def close_all(self) -> Iterator[np.ndarray]:
+        """Close every remaining slot and yield the remaining planes in order."""
+        return self.close_before(math.inf)
 
 
 @dataclass(frozen=True)
@@ -325,52 +696,97 @@ class FrameTiming:
             raise ValueError("Timed frame starts must be strictly increasing")
         return timed
 
+    def light_range(self, n_rows: int, ttl_s: ArrayLike) -> tuple[np.ndarray, np.ndarray]:
+        """Z' of each timed frame's first and last light, for `PlaneAccumulator`."""
+        delays = row_delays(n_rows, self.line_time_s, self.readout_order)
+        timed = self.timed()
+        first = self.frame_start_s[timed] + self.delta_s + delays.min()
+        last = self.frame_end_s[timed] + self.delta_s + delays.max()
+        return plane_coordinate(first, ttl_s), plane_coordinate(last, ttl_s)
+
 
 @dataclass(frozen=True)
 class ResampleResult:
     """What `resample_dataset` wrote and which frames it used."""
 
     target: Path | S3Path
+    mapping: OutputMapping
     coverage: np.ndarray
     frames_used: int
     frames_skipped: tuple[int, ...]
-    capacity: int
-
-
-def _ring_capacity(z_first: np.ndarray, z_last: np.ndarray, n_planes: int) -> int:
-    """Planes open at once when frames reach `[z_first[i], z_last[i]]` in order and each plane is
-    closed once no later frame can reach it."""
-    if z_first.size == 0:
-        return 1
-    closed = np.clip(np.floor(np.minimum.accumulate(z_first[::-1])[::-1]), 0, n_planes)
-    reached = np.clip(np.maximum.accumulate(np.ceil(z_last)), 0, n_planes)
-    return max(int(np.max(reached - closed)), 1)
+    open_slots: int
+    open_planes: int
 
 
 @dataclass(frozen=True)
-class _SourceGeometry:
+class SourceGeometry:
+    """Pixel size, pre-shear origin and shear of an S1 dataset."""
+
     voxel_size: UVec3D
     origin: Vec3D
     shear_xz: float
     shear_yz: float
 
+    @classmethod
+    def read(cls, meta: OmeZarrDataset) -> "SourceGeometry":
+        """Geometry of a dataset written by `OMEZarrWriter` (scale, translation, z shear only)."""
+        matrix = l0_physical_matrix(meta)
+        voxel = meta.voxel_size
+        shear = np.eye(3)
+        shear[1, 0] = matrix[2, 1] / voxel.z
+        shear[2, 0] = matrix[3, 1] / voxel.z
+        if not np.allclose(matrix[1:4, 1:4], shear @ np.diag([voxel.z, voxel.y, voxel.x]), rtol=1e-10, atol=1e-12):
+            raise ValueError("Resampling supports scale, translation and z shear; the source has other affine terms")
+        tz, ty, tx = np.linalg.solve(shear, matrix[1:4, 4])
+        return cls(
+            voxel_size=voxel,
+            origin=Vec3D(z=float(tz), y=float(ty), x=float(tx)),
+            shear_xz=float(shear[2, 0]),
+            shear_yz=float(shear[1, 0]),
+        )
 
-def _source_geometry(meta: OmeZarrDataset) -> _SourceGeometry:
-    """Voxel size, pre-shear origin and shear of an S1 dataset written by `OMEZarrWriter`."""
-    matrix = l0_physical_matrix(meta)
-    voxel = meta.voxel_size
-    shear = np.eye(3)
-    shear[1, 0] = matrix[2, 1] / voxel.z
-    shear[2, 0] = matrix[3, 1] / voxel.z
-    if not np.allclose(matrix[1:4, 1:4], shear @ np.diag([voxel.z, voxel.y, voxel.x]), rtol=1e-10, atol=1e-12):
-        raise ValueError("Resampling supports scale, translation and z shear; the source has other affine terms")
-    tz, ty, tx = np.linalg.solve(shear, matrix[1:4, 4])
-    return _SourceGeometry(
-        voxel_size=voxel,
-        origin=Vec3D(z=float(tz), y=float(ty), x=float(tx)),
-        shear_xz=float(shear[2, 0]),
-        shear_yz=float(shear[1, 0]),
+
+def _output_geometry(
+    source: SourceGeometry,
+    shape: UIVec3D,
+    n_planes: int,
+    *,
+    output_frame: OutputFrame,
+    plane_spacing: float,
+    voxel_size_yx: tuple[float, float] | None,
+) -> tuple[OutputMapping, UVec3D, Vec3D, float, float]:
+    """The mapping and C1 voxel size, pre-shear origin and shear for one output frame.
+
+    S1 pixel (0, 0) at TTL 0 is placed at the S1 origin, so both frames keep the S1 anchor.
+    """
+    pixel = (source.voxel_size.y, source.voxel_size.x)
+    if output_frame == "camera":
+        mapping = camera_frame_mapping(
+            (shape.y, shape.x),
+            n_planes,
+            pixel_size_yx=pixel,
+            shear_xz=source.shear_xz,
+            shear_yz=source.shear_yz,
+            plane_spacing=plane_spacing,
+        )
+        origin = Vec3D(z=source.origin.z + 0.5 * plane_spacing, y=source.origin.y, x=source.origin.x)
+        voxel = UVec3D(z=plane_spacing, y=pixel[0], x=pixel[1])
+        return mapping, voxel, origin, source.shear_xz, source.shear_yz
+    mapping, (u0, v0), (du, dv) = stage_frame_mapping(
+        (shape.y, shape.x),
+        n_planes,
+        pixel_size_yx=pixel,
+        shear_xz=source.shear_xz,
+        shear_yz=source.shear_yz,
+        plane_spacing=plane_spacing,
+        voxel_size_yx=voxel_size_yx,
     )
+    # Physical position of S1 pixel (0, 0) on the S1 z origin.
+    oz = source.origin.z
+    anchor_y = source.origin.y + source.shear_yz * oz
+    anchor_x = source.origin.x + source.shear_xz * oz
+    origin = Vec3D(z=oz + (mapping.first_plane + 0.5) * plane_spacing, y=anchor_y + u0, x=anchor_x + v0)
+    return mapping, UVec3D(z=plane_spacing, y=du, x=dv), origin, 0.0, 0.0
 
 
 def resample_dataset(
@@ -380,6 +796,9 @@ def resample_dataset(
     ttl_s: ArrayLike,
     timing: FrameTiming,
     plane_spacing: float,
+    output_frame: OutputFrame = "stage",
+    sheet_angle_deg: float | None = None,
+    voxel_size_yx: tuple[float, float] | None = None,
     cval: float = 0.0,
     slots: int = MIN_SLOTS,
     backend: ArrayWriter.Backend = ArrayWriter.Backend.TS,
@@ -387,10 +806,13 @@ def resample_dataset(
 ) -> ResampleResult:
     """Stream S1 frames from `source` onto the TTL planes and write C1 to `storage`.
 
-    C1 plane k is the weighted mean of the light S1 collected between TTL k and TTL k + 1, with
-    z voxel size `plane_spacing` and plane centres at the interval midpoints. TTL 0 is taken to sit
-    at the source's z origin; y, x and the source's shear carry over unchanged. Frames without a
-    usable time are skipped and returned in `frames_skipped`.
+    C1 plane k is the weighted mean of the light collected while the sample was in plane k, with
+    z voxel size `plane_spacing` and plane centres at the TTL interval midpoints. TTL 0 is taken to
+    sit at the source's z origin. The sheet geometry is the source's shear affine, or
+    `shear_xz = cos(sheet_angle_deg)` when given. In the `"camera"` frame C1 keeps the source's
+    pixel grid and shear affine; in the `"stage"` frame C1 is unsheared, with voxel size
+    `(plane_spacing, *voxel_size_yx)` (default: the camera's sampling along each stage axis).
+    Frames without a usable time are skipped and returned in `frames_skipped`.
     """
     if not (math.isfinite(plane_spacing) and plane_spacing > 0.0):
         raise ValueError(f"plane_spacing must be positive, got {plane_spacing}")
@@ -400,31 +822,38 @@ def resample_dataset(
     n_frames = timing.frame_start_s.size
     if n_frames > shape.z:
         raise ValueError(f"Timing lists {n_frames} frames but {source} holds {shape.z}")
-    geometry = _source_geometry(meta)
+    geometry = SourceGeometry.read(meta)
+    if sheet_angle_deg is not None:
+        geometry = SourceGeometry(geometry.voxel_size, geometry.origin, shear_xz_from_angle(sheet_angle_deg), 0.0)
+    mapping, voxel, origin, shear_xz, shear_yz = _output_geometry(
+        geometry,
+        shape,
+        ttl.size - 1,
+        output_frame=output_frame,
+        plane_spacing=plane_spacing,
+        voxel_size_yx=voxel_size_yx,
+    )
 
     delays = row_delays(shape.y, timing.line_time_s, timing.readout_order)
     timed = timing.timed()
-    first_light = timing.frame_start_s[timed] + timing.delta_s + delays.min()
-    last_light = timing.frame_end_s[timed] + timing.delta_s + delays.max()
-    z_first = plane_coordinate(first_light, ttl)
-    z_last = plane_coordinate(last_light, ttl)
-    # The plane a later frame can still reach bounds which planes may close before frame i.
-    z_next = np.append(np.minimum.accumulate(z_first[::-1])[::-1], np.inf)
-    capacity = _ring_capacity(z_first, z_last, ttl.size - 1)
-    accumulator = PlaneAccumulator(ttl, (shape.y, shape.x), capacity=capacity, cval=cval)
+    z_first, _ = light_range = timing.light_range(shape.y, ttl)
+    # The earliest light any later frame collects bounds what may close before frame i.
+    z_next = np.minimum.accumulate(z_first[::-1])[::-1]
+    accumulator = PlaneAccumulator(ttl, mapping, light_range=light_range, dtype=meta.dtype.dtype, cval=cval)
 
     multiscales = meta.group.attributes.ome.multiscales
     omero = meta.group.attributes.ome.omero
+    n_out, out_h, out_w = mapping.out_shape
     config = WriterConfig(
-        volume_shape=UIVec3D(z=accumulator.n_planes, y=shape.y, x=shape.x),
-        voxel_size=UVec3D(z=plane_spacing, y=geometry.voxel_size.y, x=geometry.voxel_size.x),
+        volume_shape=UIVec3D(z=n_out, y=out_h, x=out_w),
+        voxel_size=voxel,
         voxel_unit=meta.voxel_unit,
         dtype=meta.dtype,
         max_level=meta.max_level,
         downscale_type=multiscales[0].type if multiscales and multiscales[0].type else DownscaleType.GAUSSIAN,
-        origin=Vec3D(z=geometry.origin.z + 0.5 * plane_spacing, y=geometry.origin.y, x=geometry.origin.x),
-        shear_xz=geometry.shear_xz,
-        shear_yz=geometry.shear_yz,
+        origin=origin,
+        shear_xz=shear_xz,
+        shear_yz=shear_yz,
         channel_label=omero.channels[0].label if omero and omero.channels else "channel 0",
         channel_color=omero.channels[0].color if omero and omero.channels else "FFFFFF",
     )
@@ -432,22 +861,23 @@ def resample_dataset(
     reader = TSArrayReader(source / "0", store=source_store)
     writer = OMEZarrWriter(backend=backend, slots=slots)
 
-    def write_ready(z: float) -> None:
-        for _ in range(accumulator.ready(z)):
-            with writer.new_frame() as plane:
-                accumulator.pop(plane)
+    def write(planes: Iterator[np.ndarray]) -> None:
+        for plane in planes:
+            with writer.new_frame() as frame:
+                np.copyto(frame, plane)
 
     try:
         writer.begin_stack(config, storage)
+        order = 0
         for position, frames in _timed_slabs(reader, timed):
             for index, frame in zip(position, frames, strict=True):
-                order = int(np.searchsorted(timed, index))
-                write_ready(z_next[order])
+                write(accumulator.close_before(z_next[order]))
                 t0, t1 = row_light_intervals(
                     float(timing.frame_start_s[index]), float(timing.frame_end_s[index]), delays, timing.delta_s
                 )
                 accumulator.add(frame, t0, t1)
-        write_ready(math.inf)
+                order += 1
+        write(accumulator.close_all())
         target = writer.target
         writer.end_stack()
     finally:
@@ -457,10 +887,12 @@ def resample_dataset(
     skipped = tuple(int(i) for i in np.setdiff1d(np.arange(n_frames), timed))
     return ResampleResult(
         target=target,
+        mapping=mapping,
         coverage=np.minimum(accumulator.coverage, 1.0),
         frames_used=int(timed.size),
         frames_skipped=skipped,
-        capacity=accumulator.capacity,
+        open_slots=accumulator.n_slots,
+        open_planes=accumulator.open_planes,
     )
 
 
