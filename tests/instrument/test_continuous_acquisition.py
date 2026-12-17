@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import time
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
@@ -75,7 +76,12 @@ def instrument_config(instrument_config: InstrumentConfig, scan_options: dict[st
             "missing_frames": options.get("missing_frames"),
         },
     }
-    config["hal"]["continuous_scan"] = {"generator": "daq", "recorder": "scan_recorder", "axis": axis}
+    config["hal"]["continuous_scan"] = {
+        "generator": "daq",
+        "recorder": "scan_recorder",
+        "axis": axis,
+        "mode": options.get("mode", "triggered"),
+    }
     for profile in config["default"]["imaging"]["profiles"].values():
         profile["z_step"] = options.get("z_step", 80.0)
         profile["sync"]["daq"].update(duration="65 ms", rest_time="15 ms")
@@ -150,7 +156,12 @@ def record_paced_starts(instrument: Instrument, monkeypatch: pytest.MonkeyPatch)
 
 @pytest.mark.parametrize(
     "scan_options",
-    [{}, {"markers": {"camera_1": "pfi4", "camera_2": "pfi0"}, "missing_frames": {"camera_2": [0, 1]}}],
+    [
+        {},
+        {"markers": {"camera_1": "pfi4", "camera_2": "pfi0"}, "missing_frames": {"camera_2": [0, 1]}},
+        {"mode": "free_run"},
+    ],
+    ids=["triggered", "missing-camera-2-frames", "legacy-z-on-free-run-instrument"],
     indirect=True,
 )
 async def test_continuous_acquisition_captures_one_paced_pass_and_records_every_frame_position(
@@ -487,6 +498,91 @@ async def test_line_preflight_refuses_wrong_axis_or_moved_hold_before_capture(
         await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
     assert not await records.acquisitions.list_manifests()
     assert await instrument._hal.stage.x.get_position() == 0
+    assert writer.batches == []
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "mode": "free_run"}], indirect=True)
+async def test_free_run_line_without_dwell_time_is_refused_before_motion(
+    opened_instrument: Instrument, records: SQLiteRecords, writer: _Writer
+) -> None:
+    instrument = opened_instrument
+    await add_line(instrument)
+    task = instrument.state.value.plan[0]
+    assert task.scan is not None
+    # Automatic camera timing is deferred until the profile is applied; a missing dwell time is not.
+    await instrument.update_task(task.id, TaskPatch(scan=task.scan.model_copy(update={"camera_rate_fraction": 0.95})))
+    with pytest.raises(OperationRejectedError, match="need a dwell time"):
+        await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    assert not await records.acquisitions.list_manifests()
+    assert await instrument._hal.stage.x.get_position() == 0
+    assert writer.batches == []
+
+
+async def add_free_run_line(instrument: Instrument, *, dwell_time_ms: float = 100.0) -> None:
+    await add_line(instrument)
+    task = instrument.state.value.plan[0]
+    assert task.scan is not None
+    await instrument.update_task(
+        task.id, TaskPatch(scan=task.scan.model_copy(update={"dwell_time_ms": dwell_time_ms, "runway_s": 1.0}))
+    )
+
+
+def report_ttl_sample_rate(instrument: Instrument, monkeypatch: pytest.MonkeyPatch, rate_hz: float) -> None:
+    """Stand in for the recorder's `sample_rate_hz` property, which the recorder track adds."""
+    props = instrument._hal.recorders["scan_recorder"].props
+    original = props.get_value
+
+    async def get_value(name: str) -> object:
+        return rate_hz if name == "sample_rate_hz" else await original(name)
+
+    monkeypatch.setattr(props, "get_value", get_value)
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "mode": "free_run"}], indirect=True)
+async def test_free_run_line_plans_speed_from_dwell_and_bounds_frames_per_camera(
+    opened_instrument: Instrument, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instrument = opened_instrument
+    await add_free_run_line(instrument, dwell_time_ms=100.0)
+    report_ttl_sample_rate(instrument, monkeypatch, 10_000.0)
+    rate_hz = await instrument._hal.cameras["camera_1"].props.get_value("acquisition_rate_limit_hz")
+
+    planned, violations = await instrument._plan_volume_pass(instrument.planned_volumes.value[0])
+
+    assert violations == []
+    assert planned is not None
+    assert planned.free_run is not None
+    assert planned.speed == pytest.approx(800.0), "80 um per 100 ms dwell"
+    assert planned.free_run.n_planes == 2
+    assert planned.free_run.ttl_division.cycles == 3
+    assert planned.free_run.ttl_division.divider == 4
+    assert planned.free_run.max_frames == {"camera_1": math.ceil(rate_hz * planned.timeout_s)}
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "mode": "free_run"}], indirect=True)
+async def test_free_run_line_is_refused_when_the_recorder_does_not_report_its_sample_rate(
+    opened_instrument: Instrument,
+) -> None:
+    instrument = opened_instrument
+    await add_free_run_line(instrument)
+
+    planned, violations = await instrument._plan_volume_pass(instrument.planned_volumes.value[0])
+
+    assert planned is None
+    assert any("sample_rate_hz" in violation for violation in violations), violations
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "mode": "free_run"}], indirect=True)
+async def test_free_run_line_is_refused_at_preflight_until_free_run_capture_exists(
+    opened_instrument: Instrument, records: SQLiteRecords, writer: _Writer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instrument = opened_instrument
+    await add_free_run_line(instrument)
+    report_ttl_sample_rate(instrument, monkeypatch, 10_000.0)
+
+    with pytest.raises(OperationRejectedError, match="free-run capture is not available"):
+        await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    assert not await records.acquisitions.list_manifests()
     assert writer.batches == []
 
 

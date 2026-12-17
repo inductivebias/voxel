@@ -19,6 +19,7 @@
     isLoaded,
     type PlannedVolume,
     planningFov,
+    freeRunTiming,
     scanTimingWarnings,
     type ScaleLevel,
     type VolumeStatus,
@@ -329,8 +330,41 @@
     const wiring = source.hal.continuous_scan;
     if (wiring) {
       const seenWarnings = new Set<string>();
+      const pushWarning = (task: AcquisitionTask, warning: string) => {
+        const key = `${task.id}\0${warning}`;
+        if (seenWarnings.has(key)) return;
+        seenWarnings.add(key);
+        out.push({
+          tone: 'warn',
+          text: warning,
+          link: { label: 'Edit task', href: resolve(TASK_ROUTE, { ...routeParams, taskId: task.id }) }
+        });
+      };
       for (const task of tasks) {
         if (!selectedTaskSet.has(task.id) || !task.scan) continue;
+        if (wiring.mode === 'free_run') {
+          if (task.scan.dwell_time_ms == null) {
+            out.push({
+              tone: 'block',
+              text: `Task ${tasks.indexOf(task) + 1}: free-run X-Scan needs a dwell time`,
+              link: { label: 'Edit task', href: resolve(TASK_ROUTE, { ...routeParams, taskId: task.id }) }
+            });
+            continue;
+          }
+          for (const profileId of task.profiles) {
+            const timing = freeRunTiming(
+              task.scan.spacing,
+              task.scan.dwell_time_ms,
+              wiring.speed_tolerance,
+              profileCameraIds(source, profileId).map((cameraId) => ({
+                cameraId,
+                rateLimitHz: cameraRateLimit(source, profileId, cameraId)
+              }))
+            );
+            for (const warning of timing?.warnings ?? []) pushWarning(task, warning);
+          }
+          continue;
+        }
         for (const profileId of task.profiles) {
           const profile = profiles[profileId];
           const sync = profile?.sync[wiring.generator];
@@ -344,19 +378,13 @@
           } else if (task.scan.camera_rate_fraction != null) {
             continue;
           }
-          const cameraIds = [
-            ...new Set(profile.channels.map((id) => source.imaging.channels[id]?.detection).filter(Boolean))
-          ];
           const warnings = scanTimingWarnings(
             period,
             wiring.speed_tolerance,
-            cameraIds.map((id) => {
+            profileCameraIds(source, profileId).map((id) => {
               const device = source.devices.get(id);
               const propExposure = profile.props[id]?.exposure_time_ms;
               const propMode = profile.props[id]?.sensor_mode;
-              const divergence = source.divergence.get(id);
-              const canReadRate =
-                profileId === source.activeProfileId && !divergence?.roiChanged && !divergence?.changed.size;
               return {
                 cameraId: id,
                 exposureMs:
@@ -367,30 +395,41 @@
                   typeof propMode === 'string'
                     ? propMode
                     : ((device?.getProp('sensor_mode')?.value as string | undefined) ?? null),
-                rateLimitHz: canReadRate
-                  ? ((device?.getProp('acquisition_rate_limit_hz')?.value as number | undefined) ?? null)
-                  : null
+                rateLimitHz: cameraRateLimit(source, profileId, id)
               };
             })
           );
-          for (const warning of warnings) {
-            const key = `${task.id}\0${warning}`;
-            if (seenWarnings.has(key)) continue;
-            seenWarnings.add(key);
-            out.push({
-              tone: 'warn',
-              text: warning,
-              link: { label: 'Edit task', href: resolve(TASK_ROUTE, { ...routeParams, taskId: task.id }) }
-            });
-          }
+          for (const warning of warnings) pushWarning(task, warning);
         }
       }
     }
     return out;
   }
 
+  function profileCameraIds(source: Instrument, profileId: string): string[] {
+    const channels = profiles[profileId]?.channels ?? [];
+    return [...new Set(channels.map((id) => source.imaging.channels[id]?.detection).filter(Boolean))];
+  }
+
+  /** A camera's acquisition rate limit, known only while its profile is applied without divergent settings. */
+  function cameraRateLimit(source: Instrument, profileId: string, cameraId: string): number | null {
+    if (profileId !== source.activeProfileId) return null;
+    const divergence = source.divergence.get(cameraId);
+    if (divergence?.roiChanged || divergence?.changed.size) return null;
+    const value = source.devices.get(cameraId)?.getProp('acquisition_rate_limit_hz')?.value;
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+  }
+
+  /** Free-run sweeps take one dwell time per plane; null for triggered volumes. */
+  function freeRunSeconds(source: Instrument, item: PlannedVolume): number | null {
+    if (source.hal.continuous_scan?.mode !== 'free_run' || item.scan?.dwell_time_ms == null) return null;
+    return (framesOf(item) * item.scan.dwell_time_ms) / 1000;
+  }
+
   function estimateSeconds(source: Instrument): number {
     return selectedVolumes.reduce((total, item) => {
+      const freeRunS = freeRunSeconds(source, item);
+      if (freeRunS !== null) return total + freeRunS;
       let period = Math.max(
         0,
         ...Object.values(profiles[item.profile]?.sync ?? {}).map((signals) => signals.duration + signals.rest_time)
@@ -411,10 +450,19 @@
     const { channels } = source.state.imaging;
     let megabytes = 0;
     for (const item of selectedVolumes) {
+      const freeRunS = freeRunSeconds(source, item);
       for (const channelId of profiles[item.profile]?.channels ?? []) {
-        const frameMb = source.cameras.get(channels[channelId]?.detection ?? '')?.frameSizeMb?.value;
+        const cameraId = channels[channelId]?.detection ?? '';
+        const frameMb = source.cameras.get(cameraId)?.frameSizeMb?.value;
         if (typeof frameMb !== 'number') return null;
-        megabytes += framesOf(item) * frameMb;
+        // A free-running camera writes raw frames at its own rate for the whole sweep.
+        let frames = framesOf(item);
+        if (freeRunS !== null) {
+          const rateHz = cameraRateLimit(source, item.profile, cameraId);
+          if (rateHz === null) return null;
+          frames = Math.ceil(freeRunS * rateHz);
+        }
+        megabytes += frames * frameMb;
       }
     }
     return megabytes / 1000;
