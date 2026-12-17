@@ -405,6 +405,13 @@ class Illumination:
         await self.laser.call("output_disable")
 
 
+def _error_text(error: BaseException) -> str:
+    """An error's message, with an exception group's member messages in place of its summary."""
+    if isinstance(error, BaseExceptionGroup):
+        return "; ".join(_error_text(member) for member in error.exceptions)
+    return str(error)
+
+
 class Instrument:
     """An opened instrument: hardware, persisted acquisition state, and active-profile orchestration."""
 
@@ -3339,23 +3346,23 @@ class Instrument:
         except Exception as capture_error:
             await _disable_lasers_and_halt(self._all_lasers(), axis, halt=True)
             try:
-                recording, numbers, _ = await self._end_free_run(cameras, followers, axis, recorder, progress)
+                recording, numbers, _, _ = await self._end_free_run(cameras, followers, axis, recorder, progress)
                 outputs = await self._free_run_outputs(volume, planned, free, recording, numbers, camera_channels)
-                report = {"error": str(capture_error), "prepared": prepared, "pacing": pacing}
+                report = {"error": _error_text(capture_error), "prepared": prepared, "pacing": pacing}
                 await self._write_free_run(manifest, subpath, outputs, report, name="scan_failure.json")
             except Exception:
                 logger.exception("Could not save free-run scan failure diagnostics; teardown retries cleanup")
             raise
 
-        recording, numbers, rest_warnings = await self._end_free_run(cameras, followers, axis, recorder, progress)
+        recording, numbers, rest_warnings, stop_errors = await self._end_free_run(
+            cameras, followers, axis, recorder, progress
+        )
         outputs = await self._free_run_outputs(volume, planned, free, recording, numbers, camera_channels)
-        final_error = None
-        try:
-            final = await axis.finish_continuous_scan(planned.end)
-            progress.finished = True
-        except Exception as error:
-            final_error = error
-            final = {"error": str(error)}
+        if stop_errors:
+            report = {"error": "; ".join(map(_error_text, stop_errors)), "prepared": prepared, "pacing": pacing}
+            await self._write_free_run(manifest, subpath, outputs, report, name="scan_failure.json")
+            raise stop_errors[0]
+        final, final_error = await self._finish_scan_axis(axis, planned, progress)
         record = {
             "task": volume.task,
             "profile": volume.profile,
@@ -3448,6 +3455,17 @@ class Instrument:
                 raise TimeoutError(f"the free-run pass did not finish within {planned.timeout_s:g} s")
             await asyncio.sleep(0.05)
 
+    async def _finish_scan_axis(
+        self, axis: ContinuousAxisHandle, planned: ContinuousPass, progress: "_PassProgress"
+    ) -> tuple[Any, Exception | None]:
+        """The axis's final readback, or the error finishing raised; the caller raises it once evidence is saved."""
+        try:
+            final = await axis.finish_continuous_scan(planned.end)
+        except Exception as error:
+            return {"error": str(error)}, error
+        progress.finished = True
+        return final, None
+
     async def _end_free_run(
         self,
         cameras: Mapping[str, CameraHandle],
@@ -3455,15 +3473,21 @@ class Instrument:
         axis: ContinuousAxisHandle,
         recorder: PositionRecorderHandle,
         progress: "_PassProgress",
-    ) -> tuple[FreeRunRecording, dict[str, FrameNumbers], list[str]]:
+    ) -> tuple[FreeRunRecording, dict[str, FrameNumbers], list[str], list[Exception]]:
         """Stop the cameras, inhibit light, return the gates to rest, and collect the recording.
 
-        Followers stop before the leader so none waits for a trigger that never comes.
+        Followers stop before the leader so none waits for a trigger that never comes. A camera that fails to
+        stop does not end the shutdown: light is still inhibited and the recording still collected, so the
+        caller can save the pass's time-tags before raising the returned stop errors.
         """
         leaders = [camera_id for camera_id in cameras if camera_id not in followers]
+        stop_errors: list[Exception] = []
         for group in (list(followers), leaders):
-            await _gather_hardware(*(cameras[camera_id].stop_batch() for camera_id in group))
-            await self._await_cameras_done([cameras[camera_id] for camera_id in group])
+            try:
+                await _gather_hardware(*(cameras[camera_id].stop_batch() for camera_id in group))
+                await self._await_cameras_done([cameras[camera_id] for camera_id in group])
+            except Exception as error:
+                stop_errors.append(error)
         # Inhibit emission before potentially waiting for serial retries while closing the window.
         await self._inhibit_laser_outputs()
         await axis.disarm_scan_window()
@@ -3473,7 +3497,7 @@ class Instrument:
         recording = await recorder.finish_free_run(_RECORDER_FINISH_TIMEOUT_S)
         progress.recording = False
         numbers = {camera_id: await camera.frame_numbers() for camera_id, camera in cameras.items()}
-        return recording, numbers, rest_warnings
+        return recording, numbers, rest_warnings, stop_errors
 
     async def _await_cameras_done(self, cameras: Sequence[CameraHandle]) -> None:
         """Wait until every camera's batch has ended; a camera whose capture failed has ended too."""

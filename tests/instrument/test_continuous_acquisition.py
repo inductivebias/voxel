@@ -1648,3 +1648,36 @@ async def test_free_run_pass_can_stop_at_the_first_drop_and_keeps_its_evidence(
     assert free_running_camera.batches == [(MAX_FRAMES, TriggerMode.OFF)]
     enabled = [await laser.props.get_value("is_output_enabled") for laser in instrument._hal.lasers.values()]
     assert not any(enabled), "laser output is inhibited after the failed pass"
+
+
+@pytest.mark.parametrize("scan_options", [{"free_run": {}}], indirect=True)
+@pytest.mark.usefixtures("free_running_camera")
+async def test_free_run_pass_saves_its_time_tags_when_a_camera_fails_to_stop(
+    opened_instrument: Instrument,
+    records: SQLiteRecords,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    instrument = opened_instrument
+    plan_free_run(instrument, monkeypatch)
+    await add_task(instrument)
+
+    async def stuck() -> None:
+        raise TimeoutError("camera did not stop")
+
+    monkeypatch.setattr(instrument._hal.cameras["camera_1"], "stop_batch", stuck)
+
+    started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=20)
+
+    manifest = await records.acquisitions.get(started.id)
+    assert manifest.status is AcquisitionStatus.FAILED
+    volume = tmp_path / "data/run/volumes/000001/single_gfp"
+    failure = json.loads((volume / "scan_failure.json").read_text())
+    assert "camera did not stop" in failure["error"]
+    with np.load(volume / "scan_events.npz") as events:
+        assert len(events["virtual_ttl_s"]) == 3, "the stage time-tags survive the failed stop"
+        assert events["camera_1/dropped_frame_number"].tolist() == [5, 9]
+    enabled = [await laser.props.get_value("is_output_enabled") for laser in instrument._hal.lasers.values()]
+    assert not any(enabled), "laser output is inhibited after the failed stop"
+    assert await instrument._hal.recorders["scan_recorder"].get_state() == "idle"
