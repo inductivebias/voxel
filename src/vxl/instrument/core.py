@@ -3072,11 +3072,12 @@ class Instrument:
         darkfield: _DarkfieldTracker | None = None,
         volume_index: int = 0,
     ) -> list[str]:
-        """Capture the volume in one constant-speed pass, triggered or free-running per ``continuous_scan.mode``.
+        """Capture the volume in one constant-speed pass: free-running when the plan has a free-run part.
 
+        The plan decides, not the instrument's mode: legacy Z volumes stay triggered on a free-run instrument.
         ``progress`` tells teardown what to undo if any step fails.
         """
-        capture = self._capture_free_run if self._continuous_scan().mode == "free_run" else self._capture_triggered
+        capture = self._capture_free_run if planned.free_run is not None else self._capture_triggered
         return await capture(
             manifest, volume, subpath, channels, planned, progress, darkfield=darkfield, volume_index=volume_index
         )
