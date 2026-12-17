@@ -444,11 +444,14 @@ def _simulate_stage(spec: FreeRunSimSpec, rng: np.random.Generator) -> _StageRec
         raise ValueError("the encoder never reaches the last plane boundary inside the recording")
     virtual_ttl = sample_t[ttl_index]
     ttl = _quantize_up(crossing + spec.di_ttl_delay_s, spec.clock_hz) if spec.ttl_source == "di" else virtual_ttl
+    # Store the trace as change points, as a recorder does: the first and last samples and every count change.
+    keep = np.flatnonzero(np.r_[True, np.diff(counts) != 0])
+    keep = np.union1d(keep, [counts.size - 1])
     events = {
         "ttl_s": ttl.astype(np.float64),
         "virtual_ttl_s": virtual_ttl.astype(np.float64),
-        "encoder_t_s": sample_t,
-        "encoder_um": counts * stage.encoder_edge_um,
+        "encoder_t_s": sample_t[keep],
+        "encoder_um": counts[keep] * stage.encoder_edge_um,
     }
     return _StageRecord(motion, nominal, crossing, end_s, events)
 
