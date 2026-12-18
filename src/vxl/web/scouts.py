@@ -207,8 +207,8 @@ def render_array_png(
     h, w = img_u8.shape
     if max_dim > 0 and max(h, w) > max_dim:
         scale_factor = max_dim / float(max(h, w))
-        new_w = max(1, int(round(w * scale_factor)))
-        new_h = max(1, int(round(h * scale_factor)))
+        new_w = max(1, round(w * scale_factor))
+        new_h = max(1, round(h * scale_factor))
         img_u8 = cv2.resize(img_u8, (new_w, new_h), interpolation=cv2.INTER_AREA)
 
     ok, buf = cv2.imencode(".png", img_u8)
@@ -256,8 +256,8 @@ def render_array_heatmap_png(
     h, w = conf.shape
     if max_dim > 0 and max(h, w) > max_dim:
         scale_factor = max_dim / float(max(h, w))
-        new_w = max(1, int(round(w * scale_factor)))
-        new_h = max(1, int(round(h * scale_factor)))
+        new_w = max(1, round(w * scale_factor))
+        new_h = max(1, round(h * scale_factor))
         conf = cv2.resize(conf, (new_w, new_h), interpolation=cv2.INTER_AREA)
 
     thr = float(np.clip(confidence, 0.0, 1.0))
@@ -308,7 +308,7 @@ def _apply_envelope_margins(
     zs = [(zl - mz, zr + mz) for zl, zr in z_bounds]
 
     if my > 0.0 and ys:
-        n_pad = max(1, int(round(my / step)))
+        n_pad = max(1, round(my / step))
         pre_ys = [ys[0] - k * step for k in range(n_pad, 0, -1)]
         post_ys = [ys[-1] + k * step for k in range(1, n_pad + 1)]
         ys = pre_ys + ys + post_ys
@@ -354,9 +354,9 @@ def envelope_from_overview(
             ey = float(ed["y"])
             er = float(ed["r"])
             mode = ed.get("mode", "add")
-            cx = int(round((ex - x0) / float(x_step)))
-            cy = int(round((ey - y0) / float(y_step)))
-            rx = max(1, int(round(er / px_scale)))
+            cx = round((ex - x0) / float(x_step))
+            cy = round((ey - y0) / float(y_step))
+            rx = max(1, round(er / px_scale))
             val = 0 if mode == "erase" else 1
             cv2.circle(mask_u8, (cx, cy), rx, val, thickness=-1)
 

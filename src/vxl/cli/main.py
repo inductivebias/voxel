@@ -75,8 +75,12 @@ def build_parser() -> argparse.ArgumentParser:
     scout = commands.add_parser("scout", help="run a fast continuous no-Zarr scout and plan a clipped ScanStrip ROI")
     scout.add_argument("instrument", help="instrument name (under ~/.voxel/instruments) or .voxel directory path")
     scout.add_argument("--profile", dest="profile_id", help="imaging profile id (default: first profile)")
-    scout.add_argument("--x", type=float, nargs=2, default=[20000.0, 130000.0], metavar=("START", "END"), help="X range (um)")
-    scout.add_argument("--y", type=float, nargs=2, default=[20000.0, 82000.0], metavar=("START", "END"), help="Y range (um)")
+    scout.add_argument(
+        "--x", type=float, nargs=2, default=[20000.0, 130000.0], metavar=("START", "END"), help="X range (um)"
+    )
+    scout.add_argument(
+        "--y", type=float, nargs=2, default=[20000.0, 82000.0], metavar=("START", "END"), help="Y range (um)"
+    )
     scout.add_argument("--y-step", type=float, default=4000.0, help="Y step (um)")
     scout.add_argument("--coarse-y-step", type=float, default=6000.0, help="Pass 1 coarse Y step (um)")
     scout.add_argument("--edge-band", type=float, default=5000.0, help="narrow-band half-width around edges (um)")
@@ -87,7 +91,9 @@ def build_parser() -> argparse.ArgumentParser:
     scout.add_argument("--snr", type=float, default=8.0, help="tissue SNR threshold")
     scout.add_argument("--min-delta", type=float, default=5.0, help="minimum p99 - bg counts")
     scout.add_argument("--min-run", type=int, default=3, help="minimum consecutive tissue samples in X")
-    scout.add_argument("--no-save-plan", action="store_false", dest="save_plan", help="print ASCII map without writing state.json")
+    scout.add_argument(
+        "--no-save-plan", action="store_false", dest="save_plan", help="print ASCII map without writing state.json"
+    )
     scout.add_argument("--task-id", default="scout-roi", help="task id to save into state.json")
     scout.add_argument("--spacing", type=float, default=4.0, help="planned ROI X spacing (um)")
     scout.add_argument("--dwell-ms", type=float, default=2.5, help="planned ROI dwell time (ms)")

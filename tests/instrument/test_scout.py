@@ -50,6 +50,7 @@ class _FakeAxis:
         self.speed = speed
 
     async def move_abs(self, target: float, *, wait: bool = False) -> None:
+        del wait
         self.pos = target
         self.moves.append(target)
 

@@ -1048,11 +1048,7 @@
     {#snippet save2DImageField()}
       <FieldRow label="2D Overview">
         <label class="flex h-ui-sm items-center gap-2 text-sm whitespace-nowrap text-fg">
-          <Checkbox
-            value={save2DImage}
-            onChange={(checked) => patchTask({ save_2d_image: checked })}
-            {disabled}
-          />
+          <Checkbox value={save2DImage} onChange={(checked) => patchTask({ save_2d_image: checked })} {disabled} />
           Save 2D image
         </label>
       </FieldRow>

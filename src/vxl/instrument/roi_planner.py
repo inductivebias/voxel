@@ -119,13 +119,13 @@ def detect_tissue_2d_map(
     xs = [s.x_um for s in samples]
     ys = [s.y_um for s in samples]
     x0, y0 = min(xs), min(ys)
-    nx = max(1, int(math.ceil((max(xs) - x0) / x_bin_um)) + 1)
-    ny = max(1, int(round((max(ys) - y0) / y_step_um)) + 1)
+    nx = max(1, math.ceil((max(xs) - x0) / x_bin_um) + 1)
+    ny = max(1, round((max(ys) - y0) / y_step_um) + 1)
 
     grid = np.zeros((ny, nx), dtype=np.float32)
     for s in samples:
         ix = min(nx - 1, max(0, int((s.x_um - x0) / x_bin_um)))
-        iy = min(ny - 1, max(0, int(round((s.y_um - y0) / y_step_um))))
+        iy = min(ny - 1, max(0, round((s.y_um - y0) / y_step_um)))
         if s.p99 > grid[iy, ix]:
             grid[iy, ix] = float(s.p99)
 
@@ -135,9 +135,7 @@ def detect_tissue_2d_map(
     n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
     if n_labels <= 1:
         return []
-    keep_labels = {
-        lbl for lbl in range(1, n_labels) if int(stats[lbl, cv2.CC_STAT_AREA]) >= min_blob_cells
-    }
+    keep_labels = {lbl for lbl in range(1, n_labels) if int(stats[lbl, cv2.CC_STAT_AREA]) >= min_blob_cells}
     if not keep_labels:
         # Fall back to single largest component if tissue is small.
         keep_labels = {1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))}
@@ -145,7 +143,7 @@ def detect_tissue_2d_map(
     kept: list[ScoutSample] = []
     for s in samples:
         ix = min(nx - 1, max(0, int((s.x_um - x0) / x_bin_um)))
-        iy = min(ny - 1, max(0, int(round((s.y_um - y0) / y_step_um))))
+        iy = min(ny - 1, max(0, round((s.y_um - y0) / y_step_um)))
         if int(labels[iy, ix]) in keep_labels and s.p99 >= thresh:
             kept.append(s)
     return kept
@@ -306,9 +304,7 @@ def plan_roi_task(
     serpentine: bool = True,
 ) -> AcquisitionTask:
     """Build an ``AcquisitionTask`` whose ``scan.strips`` follow the detected 3D tissue envelope."""
-    dense_env = (
-        _densify_envelope_y(envelope, y_pitch_um, template_scan.spacing) if y_pitch_um is not None else envelope
-    )
+    dense_env = _densify_envelope_y(envelope, y_pitch_um, template_scan.spacing) if y_pitch_um is not None else envelope
     strips = envelope_to_strips(dense_env, z_fov_um=z_fov_um, z_overlap=z_overlap, serpentine=serpentine)
     scan = template_scan.model_copy(
         update={
@@ -340,14 +336,16 @@ def format_envelope_ascii(
     x_lo, x_hi = x_box_um
     span = max(x_hi - x_lo, 1.0)
     lines = [
-        f"ROI outline (X=[{x_lo / 1e3:.0f}, {x_hi / 1e3:.0f}] mm, "
-        f"tilt xz={envelope.z_tilt_slope_xz * 1e3:+.2f} um/mm, "
-        f"yz={envelope.z_tilt_slope_yz * 1e3:+.2f} um/mm):"
+        (
+            f"ROI outline (X=[{x_lo / 1e3:.0f}, {x_hi / 1e3:.0f}] mm, "
+            f"tilt xz={envelope.z_tilt_slope_xz * 1e3:+.2f} um/mm, "
+            f"yz={envelope.z_tilt_slope_yz * 1e3:+.2f} um/mm):"
+        )
     ]
     rows = list(zip(envelope.y_positions_um, envelope.x_bounds_um, envelope.z_bounds_um, strict=True))[::row_stride]
     for y, (xs, xe), (zs, ze) in rows:
         i0 = max(0, min(width - 1, int((xs - x_lo) / span * width)))
-        i1 = max(i0 + 1, min(width, int(math.ceil((xe - x_lo) / span * width))))
+        i1 = max(i0 + 1, min(width, math.ceil((xe - x_lo) / span * width)))
         bar = "." * i0 + "#" * (i1 - i0) + "." * (width - i1)
         lines.append(
             f"  y={y / 1e3:5.1f}mm | x=[{xs / 1e3:5.1f},{xe / 1e3:5.1f}]mm "

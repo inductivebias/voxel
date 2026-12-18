@@ -1,7 +1,9 @@
 """Station-scoped REST and WebSocket routes."""
 
 import asyncio
+import contextlib
 import datetime
+import json
 import math
 import time
 from collections.abc import AsyncIterator
@@ -14,6 +16,7 @@ from fastapi.responses import HTMLResponse, Response
 from pydantic import AnyWebsocketUrl, BaseModel, Field, ValidationError, field_validator
 from vxl_records import (
     AcquisitionManifest,
+    LineScan,
     LogEntry,
     ManifestNotFoundError,
     PresetExistsError,
@@ -236,19 +239,22 @@ def _scout_roots(station: Station) -> list[Path]:
 
 
 @station_router.get("/{station_id}/scouts")
-async def list_scouts(station: ScopedStationDep) -> list[ScoutRunInfo]:
+async def list_scouts(station_id: UUID, station: ScopedStationDep) -> list[ScoutRunInfo]:
     """List discovered scout overview OME-Zarr runs with physical stage bounds."""
+    del station_id
     return discover_scouts(_scout_roots(station))
 
 
 @station_router.get("/{station_id}/scouts/{run_id}/stats")
 async def get_scout_stats(
+    station_id: UUID,
     run_id: str,
     station: ScopedStationDep,
     z_mode: ZProjectionMode = "mean",
     z_idx: int = 0,
 ) -> ScoutStats:
     """Return non-zero intensity min/max and percentiles for auto brightness/contrast."""
+    del station_id
     zarr_dir = find_scout_path(_scout_roots(station), run_id)
     if zarr_dir is None:
         raise HTTPException(status_code=404, detail=f"No scout overview '{run_id}'")
@@ -265,15 +271,17 @@ def _find_live_scout_job(run_id: str) -> dict[str, Any] | None:
 
 @station_router.get("/{station_id}/scouts/{run_id}/image")
 async def get_scout_image(
+    station_id: UUID,
     run_id: str,
     station: ScopedStationDep,
     z_mode: ZProjectionMode = "mean",
     z_idx: int = 0,
-    max_dim: int = Query(default=2048, ge=0, le=8192),
-    vmin: float = Query(default=0.0, ge=0.0, le=255.0),
-    vmax: float = Query(default=255.0, ge=0.0, le=255.0),
+    max_dim: Annotated[int, Query(ge=0, le=8192)] = 2048,
+    vmin: Annotated[float, Query(ge=0.0, le=255.0)] = 0.0,
+    vmax: Annotated[float, Query(ge=0.0, le=255.0)] = 255.0,
 ) -> Response:
     """Render a 2D Z-projected and downsampled PNG for a scout overview run."""
+    del station_id
     live_job = _find_live_scout_job(run_id)
     if live_job is not None:
         live_grid: LiveOverviewGrid = live_job["live_grid"]
@@ -298,21 +306,21 @@ async def get_scout_image(
 
 @station_router.get("/{station_id}/scouts/{run_id}/heatmap")
 async def get_scout_heatmap(
+    station_id: UUID,
     run_id: str,
     station: ScopedStationDep,
     z_mode: ZProjectionMode = "mean",
     z_idx: int = 0,
-    confidence: float = Query(default=0.35, ge=0.0, le=1.0),
-    max_dim: int = Query(default=2048, ge=0, le=8192),
+    confidence: Annotated[float, Query(ge=0.0, le=1.0)] = 0.35,
+    max_dim: Annotated[int, Query(ge=0, le=8192)] = 2048,
 ) -> Response:
     """Render an RGBA PNG tissue-confidence heatmap for a scout overview run."""
+    del station_id
     live_job = _find_live_scout_job(run_id)
     if live_job is not None:
         live_grid: LiveOverviewGrid = live_job["live_grid"]
         grid_2d = live_grid.to_uint8()
-        png_bytes = await asyncio.to_thread(
-            render_array_heatmap_png, grid_2d, confidence=confidence, max_dim=max_dim
-        )
+        png_bytes = await asyncio.to_thread(render_array_heatmap_png, grid_2d, confidence=confidence, max_dim=max_dim)
         return Response(content=png_bytes, media_type="image/png", headers={"Cache-Control": "no-store"})
 
     zarr_dir = find_scout_path(_scout_roots(station), run_id)
@@ -380,11 +388,7 @@ def _task_scan_params(
     existing = next((t for t in plan if t.id == task_id), plan[0] if plan else None)
     spacing = float(existing.scan.spacing) if existing and existing.scan else default_spacing
     dwell = float(existing.scan.dwell_time_ms) if existing and existing.scan else default_dwell
-    profile = (
-        existing.profiles[0]
-        if existing and existing.profiles
-        else instrument.active_profile_id.value
-    )
+    profile = existing.profiles[0] if existing and existing.profiles else instrument.active_profile_id.value
     y_pitch = default_y_pitch
     if existing and existing.scan and existing.scan.strips and len(existing.scan.strips) >= 2:
         ys = sorted({round(float(s.y), 3) for s in existing.scan.strips})
@@ -420,8 +424,6 @@ async def _build_scout_roi_response(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    from vxl_records import LineScan as _LineScan
-
     x_min = min(b[0] for b in envelope.x_bounds_um)
     x_max = max(b[1] for b in envelope.x_bounds_um)
     y_min = min(envelope.y_positions_um)
@@ -429,7 +431,7 @@ async def _build_scout_roi_response(
     z_min = min(b[0] for b in envelope.z_bounds_um)
     z_max = max(b[1] for b in envelope.z_bounds_um)
     x_max_q = round(x_min + max(1, math.ceil((x_max - x_min) / spacing_um - 1e-9)) * spacing_um, 6)
-    template = _LineScan(
+    template = LineScan(
         start=x_min,
         end=x_max_q,
         spacing=spacing_um,
@@ -446,7 +448,7 @@ async def _build_scout_roi_response(
     if task.scan and task.scan.strips:
         q_strips = []
         for s in task.scan.strips:
-            n = max(1, int(math.ceil(max(spacing_um, s.x_end - s.x_start) / spacing_um - 1e-9)))
+            n = max(1, math.ceil(max(spacing_um, s.x_end - s.x_start) / spacing_um - 1e-9))
             xs = round(s.x_start, 6)
             xe = round(xs + n * spacing_um, 6)
             q_strips.append(s.model_copy(update={"x_start": xs, "x_end": xe}))
@@ -457,10 +459,7 @@ async def _build_scout_roi_response(
                 )
             }
         )
-    strips = [
-        _ScoutPlanStrip(x_start=s.x_start, x_end=s.x_end, y=s.y, z=s.z)
-        for s in (task.scan.strips or ())
-    ]
+    strips = [_ScoutPlanStrip(x_start=s.x_start, x_end=s.x_end, y=s.y, z=s.z) for s in (task.scan.strips or ())]
     return task, _ScoutPlanResponse(
         task_id=task_id,
         strips_planned=len(strips),
@@ -476,35 +475,33 @@ async def _build_scout_roi_response(
 
 @station_router.get("/{station_id}/scouts/{run_id}/roi")
 async def preview_scout_roi(
+    station_id: UUID,
     run_id: str,
     station: ScopedStationDep,
-    session_id: UUID | None = Query(default=None),
-    confidence: float = Query(default=0.20, ge=0.0, le=1.0),
-    margin_x_um: float = Query(default=1000.0, ge=0.0, le=20000.0),
-    margin_y_um: float = Query(default=1000.0, ge=0.0, le=20000.0),
-    margin_z_um: float = Query(default=500.0, ge=0.0, le=10000.0),
-    edits: str | None = Query(default=None),
-    spacing_um: float | None = Query(default=None, gt=0.0),
-    dwell_time_ms: float | None = Query(default=None, gt=0.0),
-    y_pitch_um: float | None = Query(default=None, gt=0.0),
+    session_id: Annotated[UUID | None, Query()] = None,
+    confidence: Annotated[float, Query(ge=0.0, le=1.0)] = 0.20,
+    margin_x_um: Annotated[float, Query(ge=0.0, le=20000.0)] = 1000.0,
+    margin_y_um: Annotated[float, Query(ge=0.0, le=20000.0)] = 1000.0,
+    margin_z_um: Annotated[float, Query(ge=0.0, le=10000.0)] = 500.0,
+    edits: Annotated[str | None, Query()] = None,
+    spacing_um: Annotated[float | None, Query(gt=0.0)] = None,
+    dwell_time_ms: Annotated[float | None, Query(gt=0.0)] = None,
+    y_pitch_um: Annotated[float | None, Query(gt=0.0)] = None,
 ) -> _ScoutPlanResponse:
     """Preview the planned ROI strips and Z bounds for a scout overview at ``confidence``."""
+    del station_id
     zarr_dir = find_scout_path(_scout_roots(station), run_id)
     if zarr_dir is None:
         raise HTTPException(status_code=404, detail=f"No scout overview '{run_id}'")
     t_spacing, t_dwell, t_y_pitch, t_profile = (4.0, 2.5, 624.0 * 0.9, "preview")
     if session_id is not None:
-        try:
+        with contextlib.suppress(RuntimeError):
             async with station.instrument(session_id) as instrument:
                 t_spacing, t_dwell, t_y_pitch, t_profile = _task_scan_params(instrument, "scout-roi")
-        except RuntimeError:
-            pass
     parsed_edits: list[dict[str, Any]] | None = None
     if edits:
-        import json as _json
-
         try:
-            raw = _json.loads(edits)
+            raw = json.loads(edits)
             if isinstance(raw, list):
                 parsed_edits = [
                     {
@@ -543,10 +540,7 @@ async def get_current_scout_roi(
     task = next((t for t in plan if t.id == task_id), plan[0] if plan else None)
     if task is None or task.scan is None or not task.scan.strips:
         raise HTTPException(status_code=404, detail=f"No saved strips for '{task_id}'")
-    strips = [
-        _ScoutPlanStrip(x_start=s.x_start, x_end=s.x_end, y=s.y, z=s.z)
-        for s in task.scan.strips
-    ]
+    strips = [_ScoutPlanStrip(x_start=s.x_start, x_end=s.x_end, y=s.y, z=s.z) for s in task.scan.strips]
     xs = [s.x_start for s in strips] + [s.x_end for s in strips]
     ys = [s.y for s in strips]
     zs = [s.z for s in strips]
@@ -1142,6 +1136,7 @@ _SCOUT_JOBS: dict[str, dict[str, Any]] = {}
 
 @instrument_router.get("/scout")
 async def get_scout_status(session_id: UUID, instrument: InstrumentDep) -> _ScoutStatus:
+    del instrument
     job = _SCOUT_JOBS.get(str(session_id))
     if job is None:
         return _ScoutStatus(running=False)
@@ -1190,7 +1185,7 @@ async def cancel_scout(session_id: UUID, instrument: InstrumentDep) -> _ScoutSta
 
 
 @instrument_router.post("/scout")
-async def start_scout(
+async def start_scout(  # noqa: C901, PLR0915
     session_id: UUID,
     station: ScopedStationDep,
     instrument: InstrumentDep,
@@ -1203,14 +1198,13 @@ async def start_scout(
 
     req = body or _ScoutRequest()
     state = instrument.state.value
-    chosen_profile = instrument.active_profile_id.value
     profile = instrument.active_profile
-    camera_id = next(iter(instrument._hal.cameras))
+    camera_id = next(iter(instrument._hal.cameras))  # noqa: SLF001
     for ch_id in profile.channels:
         camera_id = state.imaging.channels[ch_id].detection
         break
-    camera = instrument._hal.cameras[camera_id]
-    lasers = instrument._profile_lasers(profile)
+    camera = instrument._hal.cameras[camera_id]  # noqa: SLF001
+    lasers = instrument._profile_lasers(profile)  # noqa: SLF001
 
     roots = _scout_roots(station)
     store_root = roots[0] if roots else (Path.home() / ".voxel" / "store")
@@ -1219,7 +1213,7 @@ async def start_scout(
     cancel_event = asyncio.Event()
 
     overview_id = overview_path.name.removesuffix(".ome.zarr")
-    n_y_est = int(math.floor((req.y_range_um[1] - req.y_range_um[0]) / req.y_step_um + 1e-9)) + 1
+    n_y_est = math.floor((req.y_range_um[1] - req.y_range_um[0]) / req.y_step_um + 1e-9) + 1
     n_z_est = max(1, len(req.z_positions_um)) if req.z_positions_um else 1
     est_row_s = abs(req.x_range_um[1] - req.x_range_um[0]) / max(req.speed_um_s, 1.0) + 2.0
     job: dict[str, Any] = {
@@ -1245,7 +1239,7 @@ async def start_scout(
     }
     _SCOUT_JOBS[key] = job
 
-    async def _run() -> None:
+    async def _run() -> None:  # noqa: C901
         prev_exp: float | None = None
         prev_powers: list[tuple[Any, float]] = []
         try:
@@ -1258,14 +1252,12 @@ async def start_scout(
             for ch in lasers:
                 await ch.prepare_laser(profile.lasers[ch.uid])
                 if req.laser_power_mw is not None and hasattr(ch.laser, "props"):
-                    try:
+                    with contextlib.suppress(Exception):
                         old_p = await ch.laser.props.get_value("source_power_setpoint_mw")
                         if old_p is not None:
                             prev_powers.append((ch.laser, float(old_p)))
                         await ch.laser.props.set(source_power_setpoint_mw=float(req.laser_power_mw))
-                    except Exception:
-                        pass
-            z_cur = await instrument._hal.stage.z.get_position()
+            z_cur = await instrument._hal.stage.z.get_position()  # noqa: SLF001
             z_positions = tuple(float(z) for z in req.z_positions_um) if req.z_positions_um else (float(z_cur),)
             job["z_positions_um"] = list(z_positions)
             job["current_z_um"] = z_positions[0]
@@ -1308,13 +1300,13 @@ async def start_scout(
                 job["samples_count"] = int(job["samples_count"]) + len(rs)
 
             samples, envelope = await run_continuous_scout(
-                stage=instrument._hal.stage,
+                stage=instrument._hal.stage,  # noqa: SLF001
                 camera=camera,
                 lasers=lasers,
                 cfg=cfg,
                 on_row=_on_row,
                 on_live=_on_live,
-                on_warning=lambda msg: job["warnings"].append(msg),
+                on_warning=job["warnings"].append,
                 cancel_event=cancel_event,
                 strip_profiles_out=strip_profiles,
             )
@@ -1322,8 +1314,6 @@ async def start_scout(
             job["latest_overview_id"] = overview_path.name.removesuffix(".ome.zarr")
 
             if not cancel_event.is_set():
-                from vxl_records import LineScan as _LineScan
-
                 t_spacing, t_dwell, t_y_pitch, t_profile = _task_scan_params(
                     instrument,
                     req.task_id,
@@ -1336,7 +1326,7 @@ async def start_scout(
                     + max(1, math.ceil((cfg.x_range_um[1] - cfg.x_range_um[0]) / t_spacing - 1e-9)) * t_spacing,
                     6,
                 )
-                template = _LineScan(
+                template = LineScan(
                     start=cfg.x_range_um[0],
                     end=x_max_q,
                     spacing=t_spacing,
@@ -1352,7 +1342,7 @@ async def start_scout(
                 if task.scan and task.scan.strips:
                     q_strips = []
                     for s in task.scan.strips:
-                        n = max(1, int(math.ceil(max(t_spacing, s.x_end - s.x_start) / t_spacing - 1e-9)))
+                        n = max(1, math.ceil(max(t_spacing, s.x_end - s.x_start) / t_spacing - 1e-9))
                         xs = round(s.x_start, 6)
                         xe = round(xs + n * t_spacing, 6)
                         q_strips.append(s.model_copy(update={"x_start": xs, "x_end": xe}))
@@ -1367,7 +1357,13 @@ async def start_scout(
                 if any(t.id == req.task_id for t in instrument.state.value.plan):
                     await instrument.update_task(
                         req.task_id,
-                        TaskPatch(xy=task.xy, scan=task.scan, profiles=task.profiles, z=task.z, traversal=task.traversal),
+                        TaskPatch(
+                            xy=task.xy,
+                            scan=task.scan,
+                            profiles=task.profiles,
+                            z=task.z,
+                            traversal=task.traversal,
+                        ),
                     )
                 else:
                     await instrument.add_task(task)
@@ -1375,15 +1371,11 @@ async def start_scout(
             job["error"] = str(exc)
         finally:
             if prev_exp is not None and hasattr(camera, "props"):
-                try:
+                with contextlib.suppress(Exception):
                     await camera.props.set(exposure_time_ms=float(prev_exp))
-                except Exception:
-                    pass
             for ldev, old_p in prev_powers:
-                try:
+                with contextlib.suppress(Exception):
                     await ldev.props.set(source_power_setpoint_mw=old_p)
-                except Exception:
-                    pass
             job["elapsed_s"] = max(0.0, time.monotonic() - float(job["started_mono"]))
             job["running"] = False
 

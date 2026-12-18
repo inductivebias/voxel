@@ -143,108 +143,108 @@
       />
     {/if}
     <div class="grid grid-cols-1 gap-3">
-    {#each AXES as axis (axis)}
-      {@const handle = stage.axis(axis)}
-      {@const moving = stage.moving(axis)}
-      {@const lower = handle.lowerLimit?.value}
-      {@const upper = handle.upperLimit?.value}
-      {@const home = handle.getProp('home')}
-      {@const homed = handle.isHomed?.value}
-      {@const locked = deviceLocked(handle, instrument)}
-      <Section variant="raised">
-        {#snippet heading()}
-          <span class="flex min-w-0 items-center gap-2">
-            <span
-              class={cn(
-                'flex h-5 min-w-5 shrink-0 items-center justify-center rounded-sm px-1 text-sm font-medium',
-                AXIS_TAGS[axis]
-              )}
-              aria-hidden="true">{stage.label(axis)}</span
-            >
-            <a
-              href={deviceHref({ stationId: instrument.stationId, instrumentId: instrument.id }, handle.id)}
-              class="min-w-0 truncate rounded-sm text-base text-fg/80 hover:underline focus-visible:outline-2 focus-visible:outline-focus"
-              title="Open axis device">{displayName(handle.id)}</a
-            >
-          </span>
-        {/snippet}
-        {#snippet trailing()}
-          <span class="flex shrink-0 items-center gap-2">
-            {#if handle.isSimulated}
-              <Badge tone="warning">Simulated</Badge>
-            {/if}
-            {#if homed !== undefined}
-              <Badge tone={homed ? 'success' : 'warning'}>{homed ? 'Homed' : 'Unhomed'}</Badge>
-            {/if}
-            {#if moving}
+      {#each AXES as axis (axis)}
+        {@const handle = stage.axis(axis)}
+        {@const moving = stage.moving(axis)}
+        {@const lower = handle.lowerLimit?.value}
+        {@const upper = handle.upperLimit?.value}
+        {@const home = handle.getProp('home')}
+        {@const homed = handle.isHomed?.value}
+        {@const locked = deviceLocked(handle, instrument)}
+        <Section variant="raised">
+          {#snippet heading()}
+            <span class="flex min-w-0 items-center gap-2">
               <span
-                role="status"
-                aria-label="Moving"
-                class="flex size-3 animate-in items-center justify-center delay-250 fill-mode-backwards fade-in"
-                ><Loader class="size-3 animate-spin text-fg-muted" /></span
+                class={cn(
+                  'flex h-5 min-w-5 shrink-0 items-center justify-center rounded-sm px-1 text-sm font-medium',
+                  AXIS_TAGS[axis]
+                )}
+                aria-hidden="true">{stage.label(axis)}</span
               >
-            {/if}
-          </span>
-        {/snippet}
-        <div class="grid grid-cols-[minmax(--spacing(20),max-content)_minmax(0,1fr)_auto] gap-x-1 gap-y-2">
-          <div class="col-span-full grid h-ui-sm grid-cols-subgrid items-stretch" role="group" aria-label="Position">
-            <span class="flex items-center pr-1 text-sm whitespace-nowrap text-fg-muted">Position</span>
-            <div class="min-w-0">
-              {#if lower != null && upper != null && upper > lower}
-                <Slider
-                  variant="bar"
-                  value={handle.position?.value ?? lower}
+              <a
+                href={deviceHref({ stationId: instrument.stationId, instrumentId: instrument.id }, handle.id)}
+                class="min-w-0 truncate rounded-sm text-base text-fg/80 hover:underline focus-visible:outline-2 focus-visible:outline-focus"
+                title="Open axis device">{displayName(handle.id)}</a
+              >
+            </span>
+          {/snippet}
+          {#snippet trailing()}
+            <span class="flex shrink-0 items-center gap-2">
+              {#if handle.isSimulated}
+                <Badge tone="warning">Simulated</Badge>
+              {/if}
+              {#if homed !== undefined}
+                <Badge tone={homed ? 'success' : 'warning'}>{homed ? 'Homed' : 'Unhomed'}</Badge>
+              {/if}
+              {#if moving}
+                <span
+                  role="status"
+                  aria-label="Moving"
+                  class="flex size-3 animate-in items-center justify-center delay-250 fill-mode-backwards fade-in"
+                  ><Loader class="size-3 animate-spin text-fg-muted" /></span
+                >
+              {/if}
+            </span>
+          {/snippet}
+          <div class="grid grid-cols-[minmax(--spacing(20),max-content)_minmax(0,1fr)_auto] gap-x-1 gap-y-2">
+            <div class="col-span-full grid h-ui-sm grid-cols-subgrid items-stretch" role="group" aria-label="Position">
+              <span class="flex items-center pr-1 text-sm whitespace-nowrap text-fg-muted">Position</span>
+              <div class="min-w-0">
+                {#if lower != null && upper != null && upper > lower}
+                  <Slider
+                    variant="bar"
+                    value={handle.position?.value ?? lower}
+                    min={lower}
+                    max={upper}
+                    onChange={(position) => move(axis, position)}
+                    disabled={locked}
+                    aria-label={`${stage.label(axis)} position`}
+                  />
+                {/if}
+              </div>
+              {#key unit.value}
+                <NumberBox
+                  value={handle.position?.value}
                   min={lower}
                   max={upper}
+                  step={unit.step * unit.scale}
+                  bigStep={unit.bigStep * unit.scale}
+                  displayScale={unit.scale}
+                  decimals={unit.decimals}
+                  suffix={unit.label}
                   onChange={(position) => move(axis, position)}
                   disabled={locked}
                   aria-label={`${stage.label(axis)} position`}
                 />
-              {/if}
+              {/key}
             </div>
-            {#key unit.value}
-              <NumberBox
-                value={handle.position?.value}
-                min={lower}
-                max={upper}
-                step={unit.step * unit.scale}
-                bigStep={unit.bigStep * unit.scale}
-                displayScale={unit.scale}
-                decimals={unit.decimals}
-                suffix={unit.label}
-                onChange={(position) => move(axis, position)}
-                disabled={locked}
-                aria-label={`${stage.label(axis)} position`}
-              />
-            {/key}
-          </div>
-          {@render setting('Speed', handle.id, handle.getProp('speed'), locked)}
-          {@render setting('Acceleration', handle.id, handle.getProp('acceleration'), locked)}
-          {@render setting('Backlash', handle.id, handle.getProp('backlash'), locked)}
-          <div class="col-span-full grid h-ui-sm grid-cols-subgrid items-stretch" role="group" aria-label="Limits">
-            <span class="flex items-center pr-1 text-sm whitespace-nowrap text-fg-muted">Limits</span>
-            <span class="col-span-2 flex items-center justify-end gap-1 font-mono text-sm tabular-nums">
-              <span class="text-fg">{spatial(lower)} – {spatial(upper)}</span><span class="text-fg-muted"
-                >{unit.label}</span
-              >
-            </span>
-          </div>
-          {#if home}
-            <div class="col-span-full grid h-ui-sm grid-cols-subgrid items-stretch" role="group" aria-label="Home">
-              <span class="flex items-center pr-1 text-sm whitespace-nowrap text-fg-muted">Home</span>
-              <span class="flex items-center justify-end">
-                <Button variant="quiet" size="xs" disabled={locked} onclick={() => goHome(handle)}>Go home</Button>
-              </span>
-              <span class="flex items-center justify-end gap-1 font-mono text-sm tabular-nums" title={home.info.desc}>
-                <span class="text-fg">{spatial(typeof home.value === 'number' ? home.value : null)}</span><span
-                  class="text-fg-muted">{unit.label}</span
+            {@render setting('Speed', handle.id, handle.getProp('speed'), locked)}
+            {@render setting('Acceleration', handle.id, handle.getProp('acceleration'), locked)}
+            {@render setting('Backlash', handle.id, handle.getProp('backlash'), locked)}
+            <div class="col-span-full grid h-ui-sm grid-cols-subgrid items-stretch" role="group" aria-label="Limits">
+              <span class="flex items-center pr-1 text-sm whitespace-nowrap text-fg-muted">Limits</span>
+              <span class="col-span-2 flex items-center justify-end gap-1 font-mono text-sm tabular-nums">
+                <span class="text-fg">{spatial(lower)} – {spatial(upper)}</span><span class="text-fg-muted"
+                  >{unit.label}</span
                 >
               </span>
             </div>
-          {/if}
-        </div>
-      </Section>
-    {/each}
+            {#if home}
+              <div class="col-span-full grid h-ui-sm grid-cols-subgrid items-stretch" role="group" aria-label="Home">
+                <span class="flex items-center pr-1 text-sm whitespace-nowrap text-fg-muted">Home</span>
+                <span class="flex items-center justify-end">
+                  <Button variant="quiet" size="xs" disabled={locked} onclick={() => goHome(handle)}>Go home</Button>
+                </span>
+                <span class="flex items-center justify-end gap-1 font-mono text-sm tabular-nums" title={home.info.desc}>
+                  <span class="text-fg">{spatial(typeof home.value === 'number' ? home.value : null)}</span><span
+                    class="text-fg-muted">{unit.label}</span
+                  >
+                </span>
+              </div>
+            {/if}
+          </div>
+        </Section>
+      {/each}
     </div>
   </div>
 </div>

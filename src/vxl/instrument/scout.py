@@ -1,6 +1,7 @@
 """Continuous no-Zarr scout runner with 3-axis gentle motion, encoder tracking, edge-following, and Z probing."""
 
 import asyncio
+import contextlib
 import json
 import math
 import time
@@ -70,9 +71,9 @@ class LiveOverviewGrid:
         self.x_step_um = x_step_um
         self.ov_y_step = min(100.0, max(32.0, y_step_um / 16.0))
         self.band_um = max(y_fov_um, y_step_um)
-        self.n_y = max(1, int(math.ceil((self.y_hi - self.y_lo + self.band_um) / self.ov_y_step)))
-        self.n_x = max(1, int(math.ceil((self.x_hi - self.x_lo) / x_step_um)))
-        self.span_px = max(1, int(round(self.band_um / self.ov_y_step)))
+        self.n_y = max(1, math.ceil((self.y_hi - self.y_lo + self.band_um) / self.ov_y_step))
+        self.n_x = max(1, math.ceil((self.x_hi - self.x_lo) / x_step_um))
+        self.span_px = max(1, round(self.band_um / self.ov_y_step))
         self._dst_u = np.linspace(0.0, 1.0, self.span_px)
         self.sum_grid = np.zeros((self.n_y, self.n_x), dtype=np.float64)
         self.cnt_grid = np.zeros((self.n_y, self.n_x), dtype=np.float64)
@@ -82,7 +83,7 @@ class LiveOverviewGrid:
         ix = int((sx - self.x_lo) / self.x_step_um)
         if not (0 <= ix < self.n_x) or prof.size == 0:
             return
-        iy0 = int(round((sy - 0.5 * (self.band_um - self.y_fov_um) - self.y_lo) / self.ov_y_step))
+        iy0 = round((sy - 0.5 * (self.band_um - self.y_fov_um) - self.y_lo) / self.ov_y_step)
         resampled = np.interp(self._dst_u, np.linspace(0.0, 1.0, prof.size), prof.astype(np.float64))
         src_start = max(0, -iy0)
         dst_start = max(0, iy0)
@@ -168,11 +169,9 @@ async def _set_axis_motion(
         if ramptime_ms is not None:
             updates["ramptime_ms"] = ramptime_ms
         for key, val in updates.items():
-            try:
+            # Some axes (e.g. non-Zaber Z or simulated axes) may not expose ramptime_ms.
+            with contextlib.suppress(Exception):
                 await axis.props.set(**{key: val})
-            except Exception:
-                # Some axes (e.g. non-Zaber Z or simulated axes) may not expose ramptime_ms.
-                pass
     elif speed is not None and hasattr(axis, "set_speed"):
         await axis.set_speed(speed)
 
@@ -217,7 +216,7 @@ def write_overview_omezarr(
     else:
         n_z = max(1, len(cfg.z_positions_um))
         n_y = int(np.floor((y_hi - y_lo) / cfg.y_step_um + 1e-9)) + 1
-        n_x = max(1, int(math.ceil((x_hi - x_lo) / x_step_um)))
+        n_x = max(1, math.ceil((x_hi - x_lo) / x_step_um))
         z_step = abs(cfg.z_positions_um[1] - cfg.z_positions_um[0]) if n_z > 1 else 624.0
         y_step_out = cfg.y_step_um
 
@@ -230,9 +229,8 @@ def write_overview_omezarr(
             iy = round((s.y_um - y_lo) / cfg.y_step_um)
             ix = int((s.x_um - x_lo) / x_step_um)
             if 0 <= iy < n_y and 0 <= ix < n_x:
-                val = int(max(0, min(255, round(s.p99))))
-                if val > grid[0, iz, iy, ix]:
-                    grid[0, iz, iy, ix] = val
+                val = max(0, min(255, round(s.p99)))
+                grid[0, iz, iy, ix] = max(int(grid[0, iz, iy, ix]), val)
 
     target.mkdir(parents=True, exist_ok=True)
     arr_dir = target / "0"
@@ -296,14 +294,14 @@ def write_overview_omezarr(
                         ],
                     }
                 ],
-            }
+            },
         },
     }
     (target / "zarr.json").write_text(json.dumps(root_meta, indent=2), encoding="utf-8")
     return target
 
 
-async def run_continuous_scout(
+async def run_continuous_scout(  # noqa: C901, PLR0915
     *,
     stage: Any,
     camera: Any,
@@ -382,14 +380,12 @@ async def run_continuous_scout(
     ) -> None:
         while not stop_flag.is_set():
             if hasattr(axis, "get_position"):
-                try:
+                with contextlib.suppress(Exception):
                     pos = float(await axis.get_position())
                     trace_p.append(pos)
                     trace_t.append(time.monotonic())
                     if on_tick is not None:
                         on_tick(pos)
-                except Exception:
-                    pass
             await asyncio.sleep(0.015)
 
     async def _sweep_span(y_um: float, z_um: float, sx: float, ex: float, total_est: int) -> list[ScoutSample]:
@@ -485,7 +481,9 @@ async def run_continuous_scout(
         samples.extend(z_samples)
         return z_samples
 
-    async def _recover_z_on_lost_tissue(px: float, py: float, z_center: float, half_span_um: float = 1000.0) -> float | None:
+    async def _recover_z_on_lost_tissue(
+        px: float, py: float, z_center: float, half_span_um: float = 1000.0
+    ) -> float | None:
         """Do a ±1 mm Z sweep at `(px, py)` when tissue is lost; return peak tissue Z or None."""
         z_a = max(lower_z, z_center - half_span_um)
         z_b = min(upper_z, z_center + half_span_um)
@@ -553,9 +551,7 @@ async def run_continuous_scout(
                     await _sweep_span(y_um, z_um, x_lo, x_hi, total)
         elif cfg.edge_follow and not cfg.adaptive:
             # Seeded edge-following across all configured Z planes (union XY bounds across Z per row)
-            z_planes = tuple(
-                max(lower_z, min(upper_z, float(z))) for z in (cfg.z_positions_um or (16300.0,))
-            )
+            z_planes = tuple(max(lower_z, min(upper_z, float(z))) for z in (cfg.z_positions_um or (16300.0,)))
             total_est = len(fine_ys) * len(z_planes)
 
             async def _sweep_row_multi_z(
@@ -574,9 +570,7 @@ async def run_continuous_scout(
 
             row_bounds: dict[float, tuple[float, float]] = {}
             seed_row_y = (
-                min(fine_ys, key=lambda y: abs(y - seed_y))
-                if (y_lo <= seed_y <= y_hi)
-                else fine_ys[len(fine_ys) // 2]
+                min(fine_ys, key=lambda y: abs(y - seed_y)) if (y_lo <= seed_y <= y_hi) else fine_ys[len(fine_ys) // 2]
             )
             seed_hit = await _sweep_row_multi_z(seed_row_y, z_planes, x_lo, x_hi)
 
@@ -628,11 +622,13 @@ async def run_continuous_scout(
                                 continue
                             if on_warning is not None:
                                 on_warning(
-                                    f"Tissue lost at y={ry / 1000.0:.1f} mm after ±1.0 mm Z check (z={recovered_z / 1000.0:.2f} mm)"
+                                    f"Tissue lost at y={ry / 1000.0:.1f} mm after ±1.0 mm Z check "
+                                    f"(z={recovered_z / 1000.0:.2f} mm)"
                                 )
                         elif on_warning is not None:
                             on_warning(
-                                f"Tissue lost at y={ry / 1000.0:.1f} mm (no tissue within Z {active_center / 1000.0:.2f} ± 1.0 mm)"
+                                f"Tissue lost at y={ry / 1000.0:.1f} mm "
+                                f"(no tissue within Z {active_center / 1000.0:.2f} ± 1.0 mm)"
                             )
                         break
                 await _probe_z_points(row_bounds, mid_z)

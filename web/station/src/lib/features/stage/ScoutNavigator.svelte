@@ -268,7 +268,9 @@
     if (!rid) return;
     try {
       const params = new URLSearchParams({ z_mode: zMode, z_idx: String(zIdx) });
-      const res = await fetch(`/api/stations/${encodeURIComponent(stationId)}/scouts/${encodeURIComponent(rid)}/stats?${params}`);
+      const res = await fetch(
+        `/api/stations/${encodeURIComponent(stationId)}/scouts/${encodeURIComponent(rid)}/stats?${params}`
+      );
       if (!res.ok) return;
       const stats: { min: number; max: number; p1: number; p99: number } = await res.json();
       vmin = Math.round(stats.p1 * 4) / 4;
@@ -511,22 +513,45 @@
   });
 </script>
 
-<div class="flex h-full min-h-96 flex-col overflow-hidden rounded-md border border-line bg-panel">
+<div class="bg-panel flex h-full min-h-96 flex-col overflow-hidden rounded-md border border-line">
   <div class="flex flex-wrap items-center justify-between gap-2 border-b border-line-faint px-3 py-2">
     <div class="flex flex-wrap items-center gap-2">
       <span class="text-sm font-medium text-fg">Scout Navigator</span>
       <span class="text-xs text-fg-muted">1 cm grid</span>
-      <label class="flex items-center gap-1 text-xs text-fg-muted" title="Temporary scout camera exposure (restored after scout)">
+      <label
+        class="flex items-center gap-1 text-xs text-fg-muted"
+        title="Temporary scout camera exposure (restored after scout)"
+      >
         Exp:
-        <input type="number" min="0.5" max="200" step="1" bind:value={scoutExpMs} class="w-12 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg" />
+        <input
+          type="number"
+          min="0.5"
+          max="200"
+          step="1"
+          bind:value={scoutExpMs}
+          class="w-12 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
+        />
         ms
       </label>
-      <label class="flex items-center gap-1 text-xs text-fg-muted" title="Temporary scout laser setpoint (restored after scout)">
+      <label
+        class="flex items-center gap-1 text-xs text-fg-muted"
+        title="Temporary scout laser setpoint (restored after scout)"
+      >
         Laser:
-        <input type="number" min="1" max="500" step="10" bind:value={scoutPowerMw} class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg" />
+        <input
+          type="number"
+          min="1"
+          max="500"
+          step="10"
+          bind:value={scoutPowerMw}
+          class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
+        />
         mW
       </label>
-      <label class="flex items-center gap-1 text-xs text-fg-muted" title="Z height(s) in mm to scout (leave blank for current stage Z, or comma-separate for multiple planes)">
+      <label
+        class="flex items-center gap-1 text-xs text-fg-muted"
+        title="Z height(s) in mm to scout (leave blank for current stage Z, or comma-separate for multiple planes)"
+      >
         Z:
         <input
           type="text"
@@ -536,17 +561,24 @@
         />
         mm
       </label>
-      <label class="flex cursor-pointer items-center gap-1 text-xs text-fg-muted" title="Sweep 3 Z planes (Z - 1 mm, Z, Z + 1 mm) per row and union XY tissue bounds">
+      <label
+        class="flex cursor-pointer items-center gap-1 text-xs text-fg-muted"
+        title="Sweep 3 Z planes (Z - 1 mm, Z, Z + 1 mm) per row and union XY tissue bounds"
+      >
         <input type="checkbox" bind:checked={scout3dBracket} class="accent-primary" />
         3D (±1mm)
       </label>
       {#if scoutRunning}
-        <div class="flex flex-wrap items-center gap-2 rounded border border-line bg-canvas px-2 py-0.5 font-mono text-xs">
+        <div
+          class="flex flex-wrap items-center gap-2 rounded border border-line bg-canvas px-2 py-0.5 font-mono text-xs"
+        >
           {#if activeRunId}
             <span class="font-medium text-fg">{activeRunId}</span>
           {/if}
           {#if scoutOnTissue === true}
-            <span class="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[11px] font-medium text-emerald-400">On tissue</span>
+            <span class="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[11px] font-medium text-emerald-400"
+              >On tissue</span
+            >
           {:else if scoutOnTissue === false}
             <span class="rounded bg-fg-muted/15 px-1.5 py-0.5 text-[11px] text-fg-muted">Off tissue</span>
           {/if}
@@ -579,10 +611,7 @@
     <div class="flex flex-wrap items-center gap-3 text-xs">
       <label class="flex items-center gap-1 text-fg-muted">
         Z:
-        <select
-          bind:value={zMode}
-          class="rounded border border-line bg-canvas px-1.5 py-0.5 text-xs text-fg"
-        >
+        <select bind:value={zMode} class="rounded border border-line bg-canvas px-1.5 py-0.5 text-xs text-fg">
           <option value="mean">Mean</option>
           <option value="max">Max</option>
           <option value="slice">Slice</option>
@@ -592,23 +621,14 @@
       {#if zMode === 'slice' && maxZCount > 1}
         <label class="flex items-center gap-1 text-fg-muted">
           Plane:
-          <input
-            type="range"
-            min="0"
-            max={maxZCount - 1}
-            bind:value={zIdx}
-            class="w-16 accent-primary"
-          />
+          <input type="range" min="0" max={maxZCount - 1} bind:value={zIdx} class="accent-primary w-16" />
           <span class="font-mono text-fg">{zIdx + 1}/{maxZCount}</span>
         </label>
       {/if}
 
       <label class="flex items-center gap-1 text-fg-muted">
         Max dim:
-        <select
-          bind:value={maxDim}
-          class="rounded border border-line bg-canvas px-1.5 py-0.5 text-xs text-fg"
-        >
+        <select bind:value={maxDim} class="rounded border border-line bg-canvas px-1.5 py-0.5 text-xs text-fg">
           <option value={2048}>2048 px</option>
           <option value={1024}>1024 px</option>
           <option value={512}>512 px</option>
@@ -618,36 +638,80 @@
 
       <label class="flex items-center gap-1 text-fg-muted">
         Min:
-        <input type="range" min="0" max="254" step="0.25" bind:value={vmin} class="w-20 accent-primary" title="Black level" />
-        <input type="number" min="0" max="254" step="0.25" bind:value={vmin} class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg" />
+        <input
+          type="range"
+          min="0"
+          max="254"
+          step="0.25"
+          bind:value={vmin}
+          class="accent-primary w-20"
+          title="Black level"
+        />
+        <input
+          type="number"
+          min="0"
+          max="254"
+          step="0.25"
+          bind:value={vmin}
+          class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
+        />
       </label>
 
       <label class="flex items-center gap-1 text-fg-muted">
         Max:
-        <input type="range" min="0.5" max="255" step="0.25" bind:value={vmax} class="w-20 accent-primary" title="White level" />
-        <input type="number" min="0.5" max="255" step="0.25" bind:value={vmax} class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg" />
+        <input
+          type="range"
+          min="0.5"
+          max="255"
+          step="0.25"
+          bind:value={vmax}
+          class="accent-primary w-20"
+          title="White level"
+        />
+        <input
+          type="number"
+          min="0.5"
+          max="255"
+          step="0.25"
+          bind:value={vmax}
+          class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
+        />
       </label>
 
-      <Button variant="quiet" size="xs" onclick={() => void autoContrast()} title="Auto brightness/contrast from image min/max">
+      <Button
+        variant="quiet"
+        size="xs"
+        onclick={() => void autoContrast()}
+        title="Auto brightness/contrast from image min/max"
+      >
         Auto
       </Button>
 
       <label class="flex items-center gap-1 text-fg-muted">
         Opacity:
-        <input type="range" min="0.1" max="1" step="0.05" bind:value={opacity} class="w-14 accent-primary" />
+        <input type="range" min="0.1" max="1" step="0.05" bind:value={opacity} class="accent-primary w-14" />
       </label>
 
-      <label class="flex cursor-pointer items-center gap-1 text-fg-muted" title="Overlay predicted tissue confidence heatmap">
+      <label
+        class="flex cursor-pointer items-center gap-1 text-fg-muted"
+        title="Overlay predicted tissue confidence heatmap"
+      >
         <input type="checkbox" bind:checked={showHeatmap} class="accent-primary" />
         Heatmap
       </label>
 
-      <label class="flex cursor-pointer items-center gap-1 text-fg-muted" title="Overlay planned ROI strips on top of the scout image">
+      <label
+        class="flex cursor-pointer items-center gap-1 text-fg-muted"
+        title="Overlay planned ROI strips on top of the scout image"
+      >
         <input type="checkbox" bind:checked={showRoi} class="accent-primary" />
         ROI
       </label>
 
-      <label class="flex items-center gap-1 text-fg-muted" title="Tissue confidence threshold for heatmap and ROI planning">
+      <label
+        class="flex items-center gap-1 text-fg-muted"
+        title="Tissue confidence threshold for heatmap and ROI planning"
+      >
         Conf:
         <input
           type="range"
@@ -656,7 +720,7 @@
           step="0.01"
           bind:value={confidence}
           oninput={() => scheduleAutoApply()}
-          class="w-16 accent-primary"
+          class="accent-primary w-16"
         />
         <span class="font-mono text-fg">{Math.round(confidence * 100)}%</span>
       </label>
@@ -722,7 +786,7 @@
       {#if brushMode}
         <label class="flex items-center gap-1 text-fg-muted" title="Brush/erase diameter in mm">
           Size:
-          <input type="range" min="1" max="15" step="0.5" bind:value={brushSizeMm} class="w-14 accent-primary" />
+          <input type="range" min="1" max="15" step="0.5" bind:value={brushSizeMm} class="accent-primary w-14" />
           <span class="font-mono text-fg">{brushSizeMm.toFixed(1)}mm</span>
         </label>
       {/if}
@@ -756,7 +820,9 @@
         onclick={() => void applyConfidenceRoi()}
         title="Re-plan scout-roi in state.json using this confidence threshold"
       >
-        <span class={roiDirty ? 'text-amber-300' : ''}>{planningRoi ? 'Planning…' : roiDirty ? 'Apply ROI *' : 'Apply ROI'}</span>
+        <span class={roiDirty ? 'text-amber-300' : ''}
+          >{planningRoi ? 'Planning…' : roiDirty ? 'Apply ROI *' : 'Apply ROI'}</span
+        >
       </Button>
       {#if planSummary}
         <span class="font-mono text-[11px] text-emerald-400">{planSummary}</span>
@@ -775,7 +841,9 @@
       {#if error}
         <div class="text-xs text-danger">Failed to load: {error}</div>
       {:else if scoutWarnings.length > 0}
-        <div class="flex flex-col gap-0.5 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-300">
+        <div
+          class="flex flex-col gap-0.5 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-300"
+        >
           {#each scoutWarnings as w}
             <span>{w}</span>
           {/each}
@@ -793,12 +861,7 @@
             class="flex cursor-pointer items-start gap-2 rounded px-1.5 py-1 text-xs hover:bg-element-hover"
             title={run.path}
           >
-            <input
-              type="checkbox"
-              {checked}
-              onchange={() => toggleRun(run.id)}
-              class="mt-0.5 accent-primary"
-            />
+            <input type="checkbox" {checked} onchange={() => toggleRun(run.id)} class="accent-primary mt-0.5" />
             <span class="mt-1 size-2 shrink-0 rounded-full" style:background={swatch}></span>
             <span class="min-w-0 flex-1">
               <span class="block truncate font-medium text-fg">{run.name}</span>
@@ -863,7 +926,9 @@
         <Position {position} {fov} {target} constrain={clampPoint} />
 
         {#snippet overlay(_view, _width, _height, cursor)}
-          <div class="pointer-events-none absolute bottom-3 left-3 z-10 flex flex-wrap gap-3 rounded bg-panel/85 px-2 py-1 font-mono text-xs text-fg backdrop-blur-xs">
+          <div
+            class="pointer-events-none absolute bottom-3 left-3 z-10 flex flex-wrap gap-3 frame-overlay rounded px-2 py-1 font-mono text-xs text-fg"
+          >
             {#if cursor}
               <span>
                 Cursor: {(cursor.x / 10_000).toFixed(2)}, {(cursor.y / 10_000).toFixed(2)} cm
@@ -872,7 +937,8 @@
             {/if}
             {#if position}
               <span class="text-fg-muted">
-                Stage: {(position.x / 10_000).toFixed(2)}, {(position.y / 10_000).toFixed(2)} cm{#if zPosition != null} · Z {(zPosition / 1000).toFixed(2)} mm{/if}
+                Stage: {(position.x / 10_000).toFixed(2)}, {(position.y / 10_000).toFixed(2)} cm{#if zPosition != null}
+                  · Z {(zPosition / 1000).toFixed(2)} mm{/if}
               </span>
             {/if}
           </div>

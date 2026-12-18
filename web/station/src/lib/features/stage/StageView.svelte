@@ -380,7 +380,9 @@
     if (!rid) return;
     try {
       const params = new URLSearchParams({ z_mode: scoutZMode, z_idx: String(scoutZIdx) });
-      const res = await fetch(`/api/stations/${encodeURIComponent(stationId)}/scouts/${encodeURIComponent(rid)}/stats?${params}`);
+      const res = await fetch(
+        `/api/stations/${encodeURIComponent(stationId)}/scouts/${encodeURIComponent(rid)}/stats?${params}`
+      );
       if (!res.ok) return;
       const stats: { min: number; max: number; p1: number; p99: number } = await res.json();
       scoutVmin = Math.round(stats.p1 * 4) / 4;
@@ -454,13 +456,11 @@
     onmenuopen={() => (taskChooser = null)}
   >
     {#snippet overlay(view, width, height, cursor)}
-      <div class="absolute top-3 left-3 z-20 flex max-w-72 flex-col gap-1.5 rounded border border-line bg-panel/90 p-2 text-xs shadow-sm backdrop-blur-xs">
+      <div
+        class="absolute top-3 left-3 z-20 flex max-w-72 flex-col gap-1.5 frame-overlay rounded border border-line p-2 text-xs"
+      >
         <div class="flex items-center justify-between gap-2">
-          <button
-            type="button"
-            class="font-medium text-fg hover:underline"
-            onclick={() => (scoutOpen = !scoutOpen)}
-          >
+          <button type="button" class="font-medium text-fg hover:underline" onclick={() => (scoutOpen = !scoutOpen)}>
             Scout Overlays ({scoutRuns.length})
           </button>
           <div class="flex items-center gap-1">
@@ -505,19 +505,40 @@
                     onchange={() => toggleScoutRun(run.id)}
                     class="accent-primary"
                   />
-                  <span class="size-2 shrink-0 rounded-full" style:background={SCOUT_COLORS[idx % SCOUT_COLORS.length]}></span>
+                  <span class="size-2 shrink-0 rounded-full" style:background={SCOUT_COLORS[idx % SCOUT_COLORS.length]}
+                  ></span>
                   <span class="truncate text-fg" title={run.path}>{run.name}</span>
                 </label>
               {/each}
             </div>
             <div class="grid grid-cols-2 gap-1.5 border-t border-line-faint pt-1.5 text-[11px] text-fg-muted">
-              <label class="flex items-center justify-between gap-1" title="Temporary scout camera exposure (restored after)">
+              <label
+                class="flex items-center justify-between gap-1"
+                title="Temporary scout camera exposure (restored after)"
+              >
                 Exp:
-                <input type="number" min="0.5" max="200" step="1" bind:value={scoutExpMs} class="w-12 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-fg" />
+                <input
+                  type="number"
+                  min="0.5"
+                  max="200"
+                  step="1"
+                  bind:value={scoutExpMs}
+                  class="w-12 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-fg"
+                />
               </label>
-              <label class="flex items-center justify-between gap-1" title="Temporary scout laser setpoint mW (restored after)">
+              <label
+                class="flex items-center justify-between gap-1"
+                title="Temporary scout laser setpoint mW (restored after)"
+              >
                 mW:
-                <input type="number" min="1" max="500" step="10" bind:value={scoutPowerMw} class="w-12 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-fg" />
+                <input
+                  type="number"
+                  min="1"
+                  max="500"
+                  step="10"
+                  bind:value={scoutPowerMw}
+                  class="w-12 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-fg"
+                />
               </label>
               <label class="flex items-center justify-between gap-1">
                 Z:
@@ -550,18 +571,53 @@
                 </div>
                 <label class="flex items-center gap-1">
                   <span class="w-7">Min</span>
-                  <input type="range" min="0" max="254" step="0.25" bind:value={scoutVmin} class="min-w-0 flex-1 accent-primary" />
-                  <input type="number" min="0" max="254" step="0.25" bind:value={scoutVmin} class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-[11px] text-fg" />
+                  <input
+                    type="range"
+                    min="0"
+                    max="254"
+                    step="0.25"
+                    bind:value={scoutVmin}
+                    class="accent-primary min-w-0 flex-1"
+                  />
+                  <input
+                    type="number"
+                    min="0"
+                    max="254"
+                    step="0.25"
+                    bind:value={scoutVmin}
+                    class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-[11px] text-fg"
+                  />
                 </label>
                 <label class="flex items-center gap-1">
                   <span class="w-7">Max</span>
-                  <input type="range" min="0.5" max="255" step="0.25" bind:value={scoutVmax} class="min-w-0 flex-1 accent-primary" />
-                  <input type="number" min="0.5" max="255" step="0.25" bind:value={scoutVmax} class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-[11px] text-fg" />
+                  <input
+                    type="range"
+                    min="0.5"
+                    max="255"
+                    step="0.25"
+                    bind:value={scoutVmax}
+                    class="accent-primary min-w-0 flex-1"
+                  />
+                  <input
+                    type="number"
+                    min="0.5"
+                    max="255"
+                    step="0.25"
+                    bind:value={scoutVmax}
+                    class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-[11px] text-fg"
+                  />
                 </label>
               </div>
               <label class="col-span-2 flex items-center gap-1">
                 Opacity:
-                <input type="range" min="0.1" max="1" step="0.05" bind:value={scoutOpacity} class="flex-1 accent-primary" />
+                <input
+                  type="range"
+                  min="0.1"
+                  max="1"
+                  step="0.05"
+                  bind:value={scoutOpacity}
+                  class="accent-primary flex-1"
+                />
               </label>
               <label class="col-span-2 flex cursor-pointer items-center gap-1.5 text-fg">
                 <input type="checkbox" bind:checked={scoutClickToMove} class="accent-primary" />

@@ -1,15 +1,18 @@
 """``vxl scout``: fast continuous no-Zarr scout sweep that builds a clipped ScanStrip ROI."""
 
 import asyncio
+import contextlib
 import datetime
 import math
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 
-import numpy as np
 from vxl_records import LineScan, SQLiteRecords
+
+if TYPE_CHECKING:
+    import numpy as np
 
 from vxl.instrument import Instrument
 from vxl.instrument.config import InstrumentState
@@ -25,12 +28,10 @@ def _default_overview_path() -> Path:
     station_yaml = _DEFAULT_STATION_HOME / "station.yaml"
     store_root = _DEFAULT_STATION_HOME / "store"
     if station_yaml.is_file():
-        try:
+        with contextlib.suppress(Exception):
             cfg = StationConfig.load_from_yaml(station_yaml)
             if cfg.store is not None:
                 store_root = Path(cfg.store)
-        except Exception:
-            pass
     stamp = datetime.datetime.now(tz=datetime.UTC).strftime("%Y%m%d-%H%M%S")
     return store_root / "scouts" / f"scout-{stamp}.ome.zarr"
 
@@ -69,12 +70,12 @@ async def _run_scout_async(
             raise ValueError(f"Unknown profile {chosen_profile!r}; available: {sorted(state.imaging.profiles)}")
         await inst.set_active_profile(chosen_profile)
         profile = state.imaging.profiles[chosen_profile]
-        camera_id = next(iter(inst._hal.cameras))
+        camera_id = next(iter(inst._hal.cameras))  # noqa: SLF001
         for ch_id in profile.channels:
             camera_id = state.imaging.channels[ch_id].detection
             break
-        camera = inst._hal.cameras[camera_id]
-        lasers = inst._profile_lasers(profile)
+        camera = inst._hal.cameras[camera_id]  # noqa: SLF001
+        lasers = inst._profile_lasers(profile)  # noqa: SLF001
         for ch in lasers:
             await ch.prepare_laser(profile.lasers[ch.uid])
 
@@ -101,16 +102,16 @@ async def _run_scout_async(
                 xs = min(s.x_um for s in hits)
                 xe = max(s.x_um for s in hits)
                 i0 = max(0, min(bar_w - 1, int((xs - x_lo) / x_span * bar_w)))
-                i1 = max(i0 + 1, min(bar_w, int(math.ceil((xe - x_lo) / x_span * bar_w))))
+                i1 = max(i0 + 1, min(bar_w, math.ceil((xe - x_lo) / x_span * bar_w)))
                 bar = "." * i0 + "#" * (i1 - i0) + "." * (bar_w - i1)
             else:
                 bar = "." * bar_w
-            stdout.write(f"  [{mm:02d}:{ss:02d}] {idx:2d}/{total} y={y_um/1e3:4.1f} z={z_um/1e3:4.1f} | {bar}\n")
+            stdout.write(f"  [{mm:02d}:{ss:02d}] {idx:2d}/{total} y={y_um / 1e3:4.1f} z={z_um / 1e3:4.1f} | {bar}\n")
             stdout.flush()
 
         strip_profiles: list[tuple[float, float, np.ndarray]] = []
         samples, envelope = await run_continuous_scout(
-            stage=inst._hal.stage,
+            stage=inst._hal.stage,  # noqa: SLF001
             camera=camera,
             lasers=lasers,
             cfg=cfg,
@@ -126,9 +127,7 @@ async def _run_scout_async(
         elif target_overview.is_dir() and not target_overview.name.endswith(".ome.zarr"):
             stamp = datetime.datetime.now(tz=datetime.UTC).strftime("%Y%m%d-%H%M%S")
             target_overview = target_overview / f"scout-{stamp}.ome.zarr"
-        out_zarr = write_overview_omezarr(
-            samples, cfg=cfg, target=target_overview, strip_profiles=strip_profiles
-        )
+        out_zarr = write_overview_omezarr(samples, cfg=cfg, target=target_overview, strip_profiles=strip_profiles)
         stdout.write(f"Wrote Neuroglancer overview OME-Zarr: {out_zarr}\n")
 
         if save_plan:
