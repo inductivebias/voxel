@@ -2231,7 +2231,7 @@ class Instrument:
                     z_start=z.start,
                     z_step=task.scan.spacing if task.scan else state.imaging.profiles[profile].z_step,
                     scan=task.scan,
-                    scan_direction=direction,
+                    scan_direction=1 if direction >= 0 else -1,
                     z_end=z.end,
                     routes=routes,
                     acquire_dark_frames=task.acquire_dark_frames,

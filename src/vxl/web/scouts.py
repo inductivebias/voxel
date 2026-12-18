@@ -316,9 +316,9 @@ def _apply_envelope_margins(
         zs = [zs[0]] * n_pad + zs + [zs[-1]] * n_pad
 
     return TissueEnvelope(
-        y_positions_um=ys,
-        x_bounds_um=xs,
-        z_bounds_um=zs,
+        y_positions_um=tuple(ys),
+        x_bounds_um=tuple(xs),
+        z_bounds_um=tuple(zs),
         z_tilt_slope_xz=0.0,
         z_tilt_slope_yz=0.0,
     )

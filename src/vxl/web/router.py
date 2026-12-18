@@ -387,7 +387,11 @@ def _task_scan_params(
     plan = instrument.state.value.plan
     existing = next((t for t in plan if t.id == task_id), plan[0] if plan else None)
     spacing = float(existing.scan.spacing) if existing and existing.scan else default_spacing
-    dwell = float(existing.scan.dwell_time_ms) if existing and existing.scan else default_dwell
+    dwell = (
+        float(existing.scan.dwell_time_ms)
+        if existing and existing.scan and existing.scan.dwell_time_ms is not None
+        else default_dwell
+    )
     profile = existing.profiles[0] if existing and existing.profiles else instrument.active_profile_id.value
     y_pitch = default_y_pitch
     if existing and existing.scan and existing.scan.strips and len(existing.scan.strips) >= 2:
@@ -459,7 +463,11 @@ async def _build_scout_roi_response(
                 )
             }
         )
-    strips = [_ScoutPlanStrip(x_start=s.x_start, x_end=s.x_end, y=s.y, z=s.z) for s in (task.scan.strips or ())]
+    strips = (
+        [_ScoutPlanStrip(x_start=s.x_start, x_end=s.x_end, y=s.y, z=s.z) for s in (task.scan.strips or ())]
+        if task.scan is not None
+        else []
+    )
     return task, _ScoutPlanResponse(
         task_id=task_id,
         strips_planned=len(strips),
@@ -1353,7 +1361,7 @@ async def start_scout(  # noqa: C901, PLR0915
                             )
                         }
                     )
-                job["strips_planned"] = len(task.scan.strips or ())
+                job["strips_planned"] = len(task.scan.strips or ()) if task.scan is not None else 0
                 if any(t.id == req.task_id for t in instrument.state.value.plan):
                     await instrument.update_task(
                         req.task_id,

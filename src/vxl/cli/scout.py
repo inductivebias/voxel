@@ -29,7 +29,7 @@ def _default_overview_path() -> Path:
     store_root = _DEFAULT_STATION_HOME / "store"
     if station_yaml.is_file():
         with contextlib.suppress(Exception):
-            cfg = StationConfig.load_from_yaml(station_yaml)
+            cfg = StationConfig.load()
             if cfg.store is not None:
                 store_root = Path(cfg.store)
     stamp = datetime.datetime.now(tz=datetime.UTC).strftime("%Y%m%d-%H%M%S")
@@ -149,7 +149,8 @@ async def _run_scout_async(
                 {**state.model_dump(mode="json"), "plan": [task.model_dump(mode="json")]}
             )
             state_path.write_text(updated.model_dump_json(indent=2), encoding="utf-8")
-            stdout.write(f"Saved {len(task.scan.strips or ())} ScanStrips as task {task_id!r} in {state_path}\n")
+            n_strips = len(task.scan.strips or ()) if task.scan is not None else 0
+            stdout.write(f"Saved {n_strips} ScanStrips as task {task_id!r} in {state_path}\n")
         return 0
     finally:
         await inst.close()

@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 from vxl_records.models.acquisition import LineScan, ScanStrip
 
-from vxl.instrument.config import AcquisitionTask, Point2D, XYDefinition, XYMode
+from vxl.instrument.config import AcquisitionTask, Point2D, TileOrder, XYDefinition, XYMode
 
 
 @dataclass(frozen=True)
@@ -321,7 +321,7 @@ def plan_roi_task(
         scan=scan,
         profiles=[profile],
         z={"type": "fixed", "start": strips[0].z, "end": strips[0].z},  # type: ignore[arg-type]
-        traversal="custom",
+        traversal=TileOrder.CUSTOM,
     )
 
 
