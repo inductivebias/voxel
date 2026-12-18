@@ -292,6 +292,60 @@ def _densify_envelope_y(envelope: TissueEnvelope, y_pitch_um: float, spacing_um:
     )
 
 
+def _box_smooth(values: np.ndarray, window: int) -> np.ndarray:
+    """Edge-clamped moving average over ``window`` consecutive rows."""
+    half = window // 2
+    padded = np.pad(values, (half, half), mode="edge")
+    kernel = np.ones(window, dtype=np.float64) / float(window)
+    return np.convolve(padded, kernel, mode="valid")
+
+
+def smooth_envelope(
+    envelope: TissueEnvelope,
+    spacing_um: float,
+    *,
+    window: int = 5,
+) -> TissueEnvelope:
+    """Smooth X/Z envelope bounds along Y without ever shrinking below detected tissue.
+
+    Takes the outer hull of the raw bounds and an edge-clamped moving average over
+    ``window`` rows so ragged concave notches are filled smoothly while real tissue
+    extents are preserved.
+    """
+    n = len(envelope.y_positions_um)
+    if window <= 1 or n < 3:
+        return envelope
+    win = window if window % 2 == 1 else window + 1
+    win = min(win, n if n % 2 == 1 else n - 1)
+    if win < 3:
+        return envelope
+
+    xs_lo = np.array([b[0] for b in envelope.x_bounds_um], dtype=np.float64)
+    xs_hi = np.array([b[1] for b in envelope.x_bounds_um], dtype=np.float64)
+    zs_lo = np.array([b[0] for b in envelope.z_bounds_um], dtype=np.float64)
+    zs_hi = np.array([b[1] for b in envelope.z_bounds_um], dtype=np.float64)
+
+    out_xs_lo = np.minimum(xs_lo, _box_smooth(xs_lo, win))
+    out_xs_hi = np.maximum(xs_hi, _box_smooth(xs_hi, win))
+    out_zs_lo = np.minimum(zs_lo, _box_smooth(zs_lo, win))
+    out_zs_hi = np.maximum(zs_hi, _box_smooth(zs_hi, win))
+    # Keep end-cap rows tight instead of pulling interior width out onto the first/last Y row.
+    out_xs_lo[0], out_xs_lo[-1] = xs_lo[0], xs_lo[-1]
+    out_xs_hi[0], out_xs_hi[-1] = xs_hi[0], xs_hi[-1]
+    out_zs_lo[0], out_zs_lo[-1] = zs_lo[0], zs_lo[-1]
+    out_zs_hi[0], out_zs_hi[-1] = zs_hi[0], zs_hi[-1]
+
+    return TissueEnvelope(
+        y_positions_um=envelope.y_positions_um,
+        x_bounds_um=tuple(
+            _snap_bounds(float(lo), float(hi), spacing_um) for lo, hi in zip(out_xs_lo, out_xs_hi, strict=True)
+        ),
+        z_bounds_um=tuple((float(lo), float(hi)) for lo, hi in zip(out_zs_lo, out_zs_hi, strict=True)),
+        z_tilt_slope_xz=envelope.z_tilt_slope_xz,
+        z_tilt_slope_yz=envelope.z_tilt_slope_yz,
+    )
+
+
 def plan_roi_task(
     *,
     task_id: str,
@@ -302,10 +356,12 @@ def plan_roi_task(
     z_overlap: float = 0.1,
     y_pitch_um: float | None = None,
     serpentine: bool = True,
+    smooth_window: int = 5,
 ) -> AcquisitionTask:
     """Build an ``AcquisitionTask`` whose ``scan.strips`` follow the detected 3D tissue envelope."""
     dense_env = _densify_envelope_y(envelope, y_pitch_um, template_scan.spacing) if y_pitch_um is not None else envelope
-    strips = envelope_to_strips(dense_env, z_fov_um=z_fov_um, z_overlap=z_overlap, serpentine=serpentine)
+    smoothed_env = smooth_envelope(dense_env, template_scan.spacing, window=smooth_window)
+    strips = envelope_to_strips(smoothed_env, z_fov_um=z_fov_um, z_overlap=z_overlap, serpentine=serpentine)
     scan = template_scan.model_copy(
         update={
             "start": strips[0].x_start,

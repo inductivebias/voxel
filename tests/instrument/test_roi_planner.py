@@ -6,12 +6,14 @@ from vxl_records.models.acquisition import LineScan
 
 from vxl.instrument.roi_planner import (
     ScoutSample,
+    TissueEnvelope,
     build_envelope,
     detect_tissue_2d_map,
     detect_tissue_samples,
     envelope_to_strips,
     format_envelope_ascii,
     plan_roi_task,
+    smooth_envelope,
     summarize_scout_frame,
 )
 
@@ -123,3 +125,37 @@ def test_build_envelope_clamps_to_bounding_box() -> None:
 def test_build_envelope_requires_tissue() -> None:
     with pytest.raises(ValueError, match="no tissue samples"):
         build_envelope([], y_step_um=500.0, spacing_um=4.0)
+
+
+def test_smooth_envelope_fills_concave_notch_without_shrinking_tissue() -> None:
+    env = TissueEnvelope(
+        y_positions_um=(0.0, 500.0, 1000.0, 1500.0, 2000.0),
+        x_bounds_um=(
+            (1000.0, 9000.0),
+            (1000.0, 9000.0),
+            (4000.0, 6000.0),  # ragged inward notch
+            (1000.0, 9000.0),
+            (1000.0, 9000.0),
+        ),
+        z_bounds_um=((0.0, 1000.0),) * 5,
+        z_tilt_slope_xz=0.0,
+        z_tilt_slope_yz=0.0,
+    )
+    smoothed = smooth_envelope(env, spacing_um=1.0, window=5)
+    # Notch row must expand outward (never shrink any detected row).
+    assert smoothed.x_bounds_um[2][0] < 4000.0
+    assert smoothed.x_bounds_um[2][1] > 6000.0
+    for (r_lo, r_hi), (s_lo, s_hi) in zip(env.x_bounds_um, smoothed.x_bounds_um, strict=True):
+        assert s_lo <= r_lo
+        assert s_hi >= r_hi
+
+
+def test_smooth_envelope_noop_when_window_disabled() -> None:
+    env = TissueEnvelope(
+        y_positions_um=(0.0, 500.0, 1000.0),
+        x_bounds_um=((1000.0, 5000.0), (3000.0, 4000.0), (1000.0, 5000.0)),
+        z_bounds_um=((0.0, 500.0),) * 3,
+        z_tilt_slope_xz=0.0,
+        z_tilt_slope_yz=0.0,
+    )
+    assert smooth_envelope(env, spacing_um=1.0, window=1) == env
