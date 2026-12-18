@@ -956,8 +956,8 @@ def _resample_2d_to_pixel_um(
     """Resample a 2D array from ``voxel_yx`` micrometers/pixel to isotropic ``target_um`` pixels."""
     h, w = proj.shape
     vy, vx = voxel_yx
-    new_h = max(1, int(round(h * vy / target_um)))
-    new_w = max(1, int(round(w * vx / target_um)))
+    new_h = max(1, round(h * vy / target_um))
+    new_w = max(1, round(w * vx / target_um))
     if new_h == h and new_w == w:
         return proj
     # Separable 1D interpolation along Y then X in physical micrometer coordinates.
@@ -1009,6 +1009,91 @@ def _write_2d_omezarr(
         return target
     finally:
         writer.close()
+
+
+def _cast_to_dtype(arr: np.ndarray, dtype: np.dtype) -> np.ndarray:
+    if dtype == np.uint8:
+        return np.clip(np.round(arr), 0, 255).astype(np.uint8)
+    if dtype == np.uint16:
+        return np.clip(np.round(arr), 0, 65535).astype(np.uint16)
+    return arr.astype(dtype)
+
+
+class _OverviewAccumulator:
+    """Accumulates a 2D mean projection along ``drop_axis`` while C1 planes stream."""
+
+    def __init__(self, drop_axis: Literal["z", "y", "x"], out_shape: tuple[int, int, int]) -> None:
+        n_out, out_h, out_w = out_shape
+        self.drop_axis = drop_axis
+        self.plane_idx = 0
+        if drop_axis == "z":
+            self._buf = np.zeros((out_h, out_w), dtype=np.float64)
+        elif drop_axis == "x":
+            self._buf = np.zeros((out_h, n_out), dtype=np.float32)
+        elif drop_axis == "y":
+            self._buf = np.zeros((n_out, out_w), dtype=np.float32)
+        else:
+            raise ValueError(f"Unsupported overview_drop_axis: {drop_axis!r}")
+
+    def add(self, plane: np.ndarray) -> None:
+        if self.drop_axis == "z":
+            self._buf += plane
+        elif self.drop_axis == "x":
+            self._buf[:, self.plane_idx] = np.mean(plane, axis=1, dtype=np.float32)
+        else:
+            self._buf[self.plane_idx, :] = np.mean(plane, axis=0, dtype=np.float32)
+        self.plane_idx += 1
+
+    def finalize(self, voxel: UVec3D, origin: Vec3D) -> tuple[np.ndarray, tuple[float, float], tuple[float, float]]:
+        if self.drop_axis == "z":
+            return (
+                (self._buf / max(1, self.plane_idx)).astype(np.float32),
+                (float(voxel.y), float(voxel.x)),
+                (float(origin.y), float(origin.x)),
+            )
+        if self.drop_axis == "x":
+            return self._buf, (float(voxel.y), float(voxel.z)), (float(origin.y), float(origin.z))
+        return self._buf.T, (float(voxel.x), float(voxel.z)), (float(origin.x), float(origin.z))
+
+
+def _write_overview_outputs(
+    overview: _OverviewAccumulator,
+    *,
+    voxel: UVec3D,
+    origin: Vec3D,
+    config: WriterConfig,
+    backend: ArrayWriter.Backend,
+    image_2d_storage: Storage | None,
+    overview_storage: Storage | None,
+    overview_pixel_um: float,
+) -> tuple[Path | S3Path | None, Path | S3Path | None]:
+    proj_f, voxel_2d, origin_2d = overview.finalize(voxel, origin)
+    dtype = config.dtype.dtype
+    image_2d_target = (
+        _write_2d_omezarr(
+            _cast_to_dtype(proj_f, dtype),
+            storage=image_2d_storage,
+            voxel_yx=voxel_2d,
+            origin_yx=origin_2d,
+            config=config,
+            backend=backend,
+        )
+        if image_2d_storage is not None
+        else None
+    )
+    overview_target = (
+        _write_2d_omezarr(
+            _cast_to_dtype(_resample_2d_to_pixel_um(proj_f, voxel_2d, overview_pixel_um), dtype),
+            storage=overview_storage,
+            voxel_yx=(overview_pixel_um, overview_pixel_um),
+            origin_yx=origin_2d,
+            config=config,
+            backend=backend,
+        )
+        if overview_storage is not None
+        else None
+    )
+    return image_2d_target, overview_target
 
 
 def resample_dataset(
@@ -1087,10 +1172,7 @@ def resample_dataset(
     writer = OMEZarrWriter(backend=backend, slots=slots)
 
     want_2d = image_2d_storage is not None or overview_storage is not None
-    sum_xy = np.zeros((out_h, out_w), dtype=np.float64) if (want_2d and overview_drop_axis == "z") else None
-    strip_cols = np.zeros((out_h, n_out), dtype=np.float32) if (want_2d and overview_drop_axis == "x") else None
-    strip_rows = np.zeros((n_out, out_w), dtype=np.float32) if (want_2d and overview_drop_axis == "y") else None
-    plane_idx = 0
+    overview = _OverviewAccumulator(overview_drop_axis, mapping.out_shape) if want_2d else None
 
     def frames() -> Iterator[tuple[int, np.ndarray]]:
         for indices, slab in _timed_slabs(reader, resampler.timed):
@@ -1101,13 +1183,8 @@ def resample_dataset(
         for plane in resampler.planes(frames()):
             with writer.new_frame() as frame:
                 np.copyto(frame, plane)
-            if sum_xy is not None:
-                sum_xy += plane
-            elif strip_cols is not None:
-                strip_cols[:, plane_idx] = np.mean(plane, axis=1, dtype=np.float32)
-            elif strip_rows is not None:
-                strip_rows[plane_idx, :] = np.mean(plane, axis=0, dtype=np.float32)
-            plane_idx += 1
+            if overview is not None:
+                overview.add(plane)
         target = writer.target
         writer.end_stack()
     finally:
@@ -1117,48 +1194,17 @@ def resample_dataset(
 
     image_2d_target: Path | S3Path | None = None
     overview_target: Path | S3Path | None = None
-    if want_2d:
-        if sum_xy is not None:
-            proj_f = (sum_xy / max(1, plane_idx)).astype(np.float32)
-            voxel_2d = (float(voxel.y), float(voxel.x))
-            origin_2d = (float(origin.y), float(origin.x))
-        elif strip_cols is not None:
-            proj_f = strip_cols
-            voxel_2d = (float(voxel.y), float(voxel.z))
-            origin_2d = (float(origin.y), float(origin.z))
-        elif strip_rows is not None:
-            proj_f = strip_rows.T
-            voxel_2d = (float(voxel.x), float(voxel.z))
-            origin_2d = (float(origin.x), float(origin.z))
-        else:
-            raise ValueError(f"Unsupported overview_drop_axis: {overview_drop_axis!r}")
-
-        def _cast_proj(arr: np.ndarray) -> np.ndarray:
-            if meta.dtype.dtype == np.uint8:
-                return np.clip(np.round(arr), 0, 255).astype(np.uint8)
-            if meta.dtype.dtype == np.uint16:
-                return np.clip(np.round(arr), 0, 65535).astype(np.uint16)
-            return arr.astype(meta.dtype.dtype)
-
-        if image_2d_storage is not None:
-            image_2d_target = _write_2d_omezarr(
-                _cast_proj(proj_f),
-                storage=image_2d_storage,
-                voxel_yx=voxel_2d,
-                origin_yx=origin_2d,
-                config=config,
-                backend=backend,
-            )
-        if overview_storage is not None:
-            ov_arr = _resample_2d_to_pixel_um(proj_f, voxel_2d, overview_pixel_um)
-            overview_target = _write_2d_omezarr(
-                _cast_proj(ov_arr),
-                storage=overview_storage,
-                voxel_yx=(overview_pixel_um, overview_pixel_um),
-                origin_yx=origin_2d,
-                config=config,
-                backend=backend,
-            )
+    if overview is not None:
+        image_2d_target, overview_target = _write_overview_outputs(
+            overview,
+            voxel=voxel,
+            origin=origin,
+            config=config,
+            backend=backend,
+            image_2d_storage=image_2d_storage,
+            overview_storage=overview_storage,
+            overview_pixel_um=overview_pixel_um,
+        )
 
     accumulator = resampler.accumulator
     return ResampleResult(
