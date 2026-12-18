@@ -262,7 +262,10 @@ def test_reconcile_edges_recovers_from_fast_startup_burst_to_steady_period():
 
     assert lost_from is None
     assert edges.tolist() == pytest.approx(recorded.tolist())
-    assert any("faster camera interval" in note for note in notes)
+    assert any(
+        "faster camera startup interval" in note and "dt=1.260 ms" in note and "steady=1.850 ms" in note
+        for note in notes
+    )
 
 
 def test_simulated_recorder_free_run_pass_records_exposures_ttls_and_trace():

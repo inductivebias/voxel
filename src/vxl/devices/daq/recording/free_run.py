@@ -448,14 +448,20 @@ def reconcile_edges(rise_s: ArrayLike) -> tuple[np.ndarray, int | None, list[str
                 if matches_short or matches_steady:
                     if not rate_transition_noted:
                         notes.append(
-                            f"accepted faster camera interval from {rise_s[i]:.6f} s ({ratio:.2f} steady periods)"
+                            f"accepted faster camera startup interval from {rise_s[i]:.6f} s "
+                            f"(dt={dt * 1e3:.3f} ms, next_dt={next_dt * 1e3:.3f} ms, "
+                            f"steady={period * 1e3:.3f} ms, ratio={ratio:.2f})"
                         )
                         rate_transition_noted = True
                     placed.append(float(rise_s[i]))
                     last = float(rise_s[i])
                     i += 1
                     continue
-            notes.append(f"cannot place edges from {rise_s[i]:.6f} s: interval {ratio:.2f} periods")
+            next_dt_str = f"{(rise_s[i + 1] - rise_s[i]) * 1e3:.3f} ms" if i + 1 < len(rise_s) else "n/a"
+            notes.append(
+                f"cannot place edges from {rise_s[i]:.6f} s: interval {ratio:.2f} periods "
+                f"(dt={dt * 1e3:.3f} ms, next_dt={next_dt_str}, steady={period * 1e3:.3f} ms)"
+            )
             return np.asarray(placed), len(placed), notes
         whole = round(ratio)
         if abs(ratio - whole) > _PERIOD_TOLERANCE:
