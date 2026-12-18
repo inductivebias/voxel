@@ -239,6 +239,30 @@ def test_reconcile_edges_restores_every_recorded_exposure_index(seed):
     assert np.isnan(edges[sorted(missing)]).all()
 
 
+def test_reconcile_edges_ignores_spurious_edge_between_half_and_three_quarter_period():
+    period = 0.002
+    true = period * np.arange(10)
+    recorded = np.insert(true, 3, true[2] + 0.68 * period)
+
+    edges, lost_from, notes = reconcile_edges(recorded)
+
+    assert lost_from is None
+    assert edges.tolist() == pytest.approx(true.tolist())
+    assert any("spurious edge" in note for note in notes)
+
+
+def test_reconcile_edges_recovers_from_short_first_interval():
+    period = 0.00184
+    steady = 1.66848 + period * np.arange(10)
+    recorded = np.concatenate([[1.66723], steady])
+
+    edges, lost_from, notes = reconcile_edges(recorded)
+
+    assert lost_from is None
+    assert edges.tolist() == pytest.approx(recorded.tolist())
+    assert any("short first interval" in note for note in notes)
+
+
 def test_simulated_recorder_free_run_pass_records_exposures_ttls_and_trace():
     recorder = SimulatedPositionRecorder(
         "recorder",

@@ -408,8 +408,10 @@ def reconcile_edges(rise_s: ArrayLike) -> tuple[np.ndarray, int | None, list[str
     """Index Expose Out edges by exposure, using the camera's steady frame period.
 
     A free-running camera exposes at a fixed interval, so an interval near k periods means
-    k - 1 edges were missed (their exposures get NaN), and an interval under half a period
-    is a spurious edge, dropped when removing it restores a whole-period interval.
+    k - 1 edges were missed (their exposures get NaN), and a short interval under
+    ``1 - _PERIOD_TOLERANCE`` periods is a spurious edge when removing it restores a
+    whole-period interval. If only the first interval is short and the steady train resumes
+    from the second edge, the second edge is kept and used as the new anchor.
 
     Returns:
         Edge time per exposure (NaN where missing), the first exposure index from which
@@ -428,12 +430,20 @@ def reconcile_edges(rise_s: ArrayLike) -> tuple[np.ndarray, int | None, list[str
     i = 1
     while i < len(rise_s):
         ratio = (rise_s[i] - last) / period
-        if ratio < 0.5:
+        if ratio < 1.0 - _PERIOD_TOLERANCE:
             following = (rise_s[i + 1] - last) / period if i + 1 < len(rise_s) else None
             if following is None or (abs(following - round(following)) <= _PERIOD_TOLERANCE and round(following) >= 1):
                 notes.append(f"ignored a spurious edge at {rise_s[i]:.6f} s")
                 i += 1
                 continue
+            if i == 1 and i + 1 < len(rise_s):
+                next_ratio = (rise_s[i + 1] - rise_s[i]) / period
+                if abs(next_ratio - round(next_ratio)) <= _PERIOD_TOLERANCE and round(next_ratio) >= 1:
+                    notes.append(f"short first interval before {rise_s[i]:.6f} s: {ratio:.2f} periods")
+                    placed.append(float(rise_s[i]))
+                    last = float(rise_s[i])
+                    i += 1
+                    continue
             notes.append(f"cannot place edges from {rise_s[i]:.6f} s: interval {ratio:.2f} periods")
             return np.asarray(placed), len(placed), notes
         whole = round(ratio)
