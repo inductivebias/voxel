@@ -251,16 +251,18 @@ def test_reconcile_edges_ignores_spurious_edge_between_half_and_three_quarter_pe
     assert any("spurious edge" in note for note in notes)
 
 
-def test_reconcile_edges_recovers_from_short_first_interval():
-    period = 0.00184
-    steady = 1.66848 + period * np.arange(10)
-    recorded = np.concatenate([[1.66723], steady])
+def test_reconcile_edges_recovers_from_fast_startup_burst_to_steady_period():
+    fast_dt = 0.00126
+    steady_dt = 0.00185
+    fast_dts = [fast_dt] * 67
+    steady_dts = [steady_dt] * 200
+    recorded = 2.34115 + np.concatenate([[0.0], np.cumsum(fast_dts + steady_dts)])
 
     edges, lost_from, notes = reconcile_edges(recorded)
 
     assert lost_from is None
     assert edges.tolist() == pytest.approx(recorded.tolist())
-    assert any("short first interval" in note for note in notes)
+    assert any("faster camera interval" in note for note in notes)
 
 
 def test_simulated_recorder_free_run_pass_records_exposures_ttls_and_trace():
