@@ -309,6 +309,21 @@
     }
   }
 
+  async function autoScoutContrast(stationId: string) {
+    const rid = scoutSelectedIds[0] ?? scoutRuns[0]?.id;
+    if (!rid) return;
+    try {
+      const params = new URLSearchParams({ z_mode: scoutZMode, z_idx: String(scoutZIdx) });
+      const res = await fetch(`/api/stations/${encodeURIComponent(stationId)}/scouts/${encodeURIComponent(rid)}/stats?${params}`);
+      if (!res.ok) return;
+      const stats: { min: number; max: number; p1: number; p99: number } = await res.json();
+      scoutVmin = Math.round(stats.p1 * 4) / 4;
+      scoutVmax = Math.max(scoutVmin + 0.5, Math.round(stats.p99 * 4) / 4);
+    } catch {
+      // ignore transient errors
+    }
+  }
+
   function toggleScoutRun(id: string) {
     scoutSelectedIds = scoutSelectedIds.includes(id)
       ? scoutSelectedIds.filter((item) => item !== id)
@@ -425,11 +440,29 @@
                   <option value={0}>Full</option>
                 </select>
               </label>
-              <label class="col-span-2 flex items-center gap-1">
-                Contrast:
-                <input type="range" min="0" max="250" bind:value={scoutVmin} class="w-16 accent-primary" title="Black level" />
-                <input type="range" min="5" max="255" bind:value={scoutVmax} class="w-16 accent-primary" title="White level" />
-              </label>
+              <div class="col-span-2 flex flex-col gap-1">
+                <div class="flex items-center justify-between">
+                  <span>Contrast ({scoutVmin.toFixed(1)}–{scoutVmax.toFixed(1)})</span>
+                  <button
+                    type="button"
+                    class="rounded border border-line bg-canvas px-1.5 py-0.5 text-[10px] font-medium text-fg hover:bg-element-hover"
+                    onclick={() => instrument && void autoScoutContrast(instrument.stationId)}
+                    title="Auto brightness/contrast from image min/max percentiles"
+                  >
+                    Auto
+                  </button>
+                </div>
+                <label class="flex items-center gap-1">
+                  <span class="w-7">Min</span>
+                  <input type="range" min="0" max="254" step="0.25" bind:value={scoutVmin} class="min-w-0 flex-1 accent-primary" />
+                  <input type="number" min="0" max="254" step="0.25" bind:value={scoutVmin} class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-[11px] text-fg" />
+                </label>
+                <label class="flex items-center gap-1">
+                  <span class="w-7">Max</span>
+                  <input type="range" min="0.5" max="255" step="0.25" bind:value={scoutVmax} class="min-w-0 flex-1 accent-primary" />
+                  <input type="number" min="0.5" max="255" step="0.25" bind:value={scoutVmax} class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-[11px] text-fg" />
+                </label>
+              </div>
               <label class="col-span-2 flex items-center gap-1">
                 Opacity:
                 <input type="range" min="0.1" max="1" step="0.05" bind:value={scoutOpacity} class="flex-1 accent-primary" />

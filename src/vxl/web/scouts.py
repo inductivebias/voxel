@@ -131,16 +131,17 @@ def find_scout_path(roots: list[Path], run_id: str) -> Path | None:
     return None
 
 
-def render_scout_png(
-    zarr_dir: Path,
-    *,
-    z_mode: ZProjectionMode = "mean",
-    z_idx: int = 0,
-    max_dim: int = 2048,
-    vmin: float = 0.0,
-    vmax: float = 255.0,
-) -> bytes:
-    """Project a `(1, Z, Y, X)` scout OME-Zarr to 2D, downsample to ``max_dim``, and encode PNG."""
+class ScoutStats(BaseModel):
+    """Intensity statistics for a Z-projected scout overview."""
+
+    min: float
+    max: float
+    p1: float
+    p99: float
+
+
+def _project_scout(zarr_dir: Path, *, z_mode: ZProjectionMode = "mean", z_idx: int = 0) -> np.ndarray:
+    """Load `(1, Z, Y, X)` scout array and project along Z to float32 `(Y, X)`."""
     store = ts.open(
         {
             "driver": "zarr3",
@@ -154,17 +155,47 @@ def render_scout_png(
     vol = data[0]  # (Z, Y, X)
 
     if z_mode == "mean":
-        proj = np.mean(vol, axis=0, dtype=np.float32)
-    elif z_mode == "max":
-        proj = np.max(vol, axis=0).astype(np.float32)
-    elif z_mode == "slice":
+        return np.mean(vol, axis=0, dtype=np.float32)
+    if z_mode == "max":
+        return np.max(vol, axis=0).astype(np.float32)
+    if z_mode == "slice":
         clamped = max(0, min(vol.shape[0] - 1, z_idx))
-        proj = vol[clamped].astype(np.float32)
-    else:
-        raise ValueError(f"Unsupported z_mode: {z_mode!r}")
+        return vol[clamped].astype(np.float32)
+    raise ValueError(f"Unsupported z_mode: {z_mode!r}")
+
+
+def compute_scout_stats(
+    zarr_dir: Path,
+    *,
+    z_mode: ZProjectionMode = "mean",
+    z_idx: int = 0,
+) -> ScoutStats:
+    """Compute min/max and non-zero percentiles for auto-contrast."""
+    proj = _project_scout(zarr_dir, z_mode=z_mode, z_idx=z_idx)
+    nz = proj[proj > 0]
+    sample = nz if nz.size > 0 else proj.ravel()
+    return ScoutStats(
+        min=float(np.min(sample)),
+        max=float(np.max(sample)),
+        p1=float(np.percentile(sample, 1.0)),
+        p99=float(np.percentile(sample, 99.5)),
+    )
+
+
+def render_scout_png(
+    zarr_dir: Path,
+    *,
+    z_mode: ZProjectionMode = "mean",
+    z_idx: int = 0,
+    max_dim: int = 2048,
+    vmin: float = 0.0,
+    vmax: float = 255.0,
+) -> bytes:
+    """Project a `(1, Z, Y, X)` scout OME-Zarr to 2D, downsample to ``max_dim``, and encode PNG."""
+    proj = _project_scout(zarr_dir, z_mode=z_mode, z_idx=z_idx)
 
     lo = float(vmin)
-    hi = float(vmax) if vmax > lo else lo + 1.0
+    hi = float(vmax) if vmax > lo else lo + 1e-3
     scaled = np.clip((proj - lo) / (hi - lo), 0.0, 1.0) * 255.0
     img_u8 = scaled.astype(np.uint8)
 

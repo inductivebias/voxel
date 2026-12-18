@@ -7,7 +7,7 @@ import numpy as np
 
 from vxl.instrument.roi_planner import ScoutSample
 from vxl.instrument.scout import ScoutConfig, write_overview_omezarr
-from vxl.web.scouts import discover_scouts, find_scout_path, render_scout_png
+from vxl.web.scouts import compute_scout_stats, discover_scouts, find_scout_path, render_scout_png
 
 
 def test_discover_and_render_scout_omezarr(tmp_path: Path) -> None:
@@ -55,7 +55,10 @@ def test_discover_and_render_scout_omezarr(tmp_path: Path) -> None:
     assert img_slice is not None
     assert img_slice[0, 0] == 100
 
-    # Downsampling clamps longest dimension
+    # Auto-contrast stats ignore zero background when non-zero pixels exist
+    stats = compute_scout_stats(zarr_dir, z_mode="mean")
+    assert stats.min == 150.0
+    assert stats.max == 150.0
     png_small = render_scout_png(zarr_dir, z_mode="mean", max_dim=3)
     img_small = cv2.imdecode(np.frombuffer(png_small, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
     assert img_small is not None

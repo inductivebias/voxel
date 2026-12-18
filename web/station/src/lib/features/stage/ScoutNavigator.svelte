@@ -53,8 +53,8 @@
   let zMode = $state<ZMode>('mean');
   let zIdx = $state(0);
   let maxDim = $state(2048);
-  let vmin = $state(0);
-  let vmax = $state(255);
+  let vmin = $state(19);
+  let vmax = $state(60);
   let opacity = $state(0.85);
   let clickToMove = $state(true);
   let viewport = $state<Viewport | null>(null);
@@ -80,6 +80,21 @@
       error = e instanceof Error ? e.message : String(e);
     } finally {
       loading = false;
+    }
+  }
+
+  async function autoContrast() {
+    const rid = selectedIds[0] ?? runs[0]?.id;
+    if (!rid) return;
+    try {
+      const params = new URLSearchParams({ z_mode: zMode, z_idx: String(zIdx) });
+      const res = await fetch(`/api/stations/${encodeURIComponent(stationId)}/scouts/${encodeURIComponent(rid)}/stats?${params}`);
+      if (!res.ok) return;
+      const stats: { min: number; max: number; p1: number; p99: number } = await res.json();
+      vmin = Math.round(stats.p1 * 4) / 4;
+      vmax = Math.max(vmin + 0.5, Math.round(stats.p99 * 4) / 4);
+    } catch {
+      // ignore transient errors
     }
   }
 
@@ -204,10 +219,20 @@
       </label>
 
       <label class="flex items-center gap-1 text-fg-muted">
-        Contrast:
-        <input type="range" min="0" max="250" bind:value={vmin} class="w-14 accent-primary" title="Black level" />
-        <input type="range" min="5" max="255" bind:value={vmax} class="w-14 accent-primary" title="White level" />
+        Min:
+        <input type="range" min="0" max="254" step="0.25" bind:value={vmin} class="w-20 accent-primary" title="Black level" />
+        <input type="number" min="0" max="254" step="0.25" bind:value={vmin} class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg" />
       </label>
+
+      <label class="flex items-center gap-1 text-fg-muted">
+        Max:
+        <input type="range" min="0.5" max="255" step="0.25" bind:value={vmax} class="w-20 accent-primary" title="White level" />
+        <input type="number" min="0.5" max="255" step="0.25" bind:value={vmax} class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg" />
+      </label>
+
+      <Button variant="quiet" size="xs" onclick={() => void autoContrast()} title="Auto brightness/contrast from image min/max">
+        Auto
+      </Button>
 
       <label class="flex items-center gap-1 text-fg-muted">
         Opacity:

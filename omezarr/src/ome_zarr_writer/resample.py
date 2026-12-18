@@ -1127,9 +1127,9 @@ def resample_dataset(
             voxel_2d = (float(voxel.y), float(voxel.z))
             origin_2d = (float(origin.y), float(origin.z))
         elif strip_rows is not None:
-            proj_f = strip_rows
-            voxel_2d = (float(voxel.z), float(voxel.x))
-            origin_2d = (float(origin.z), float(origin.x))
+            proj_f = strip_rows.T
+            voxel_2d = (float(voxel.x), float(voxel.z))
+            origin_2d = (float(origin.x), float(origin.z))
         else:
             raise ValueError(f"Unsupported overview_drop_axis: {overview_drop_axis!r}")
 

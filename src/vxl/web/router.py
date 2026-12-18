@@ -45,7 +45,15 @@ from vxl.preview.protocol import VOXEL_PREVIEW_FRAMING_VERSION
 from vxl.station import InstrumentTemplates, SessionInfo, Station, StationFeedView
 from vxl.system import StationInfo
 
-from .scouts import ScoutRunInfo, ZProjectionMode, discover_scouts, find_scout_path, render_scout_png
+from .scouts import (
+    ScoutRunInfo,
+    ScoutStats,
+    ZProjectionMode,
+    compute_scout_stats,
+    discover_scouts,
+    find_scout_path,
+    render_scout_png,
+)
 
 station_router = APIRouter(prefix="/stations", tags=["station"])
 instrument_router = APIRouter(
@@ -225,6 +233,20 @@ async def list_scouts(station: ScopedStationDep) -> list[ScoutRunInfo]:
     return discover_scouts(_scout_roots(station))
 
 
+@station_router.get("/{station_id}/scouts/{run_id}/stats")
+async def get_scout_stats(
+    run_id: str,
+    station: ScopedStationDep,
+    z_mode: ZProjectionMode = "mean",
+    z_idx: int = 0,
+) -> ScoutStats:
+    """Return non-zero intensity min/max and percentiles for auto brightness/contrast."""
+    zarr_dir = find_scout_path(_scout_roots(station), run_id)
+    if zarr_dir is None:
+        raise HTTPException(status_code=404, detail=f"No scout overview '{run_id}'")
+    return await asyncio.to_thread(compute_scout_stats, zarr_dir, z_mode=z_mode, z_idx=z_idx)
+
+
 @station_router.get("/{station_id}/scouts/{run_id}/image")
 async def get_scout_image(
     run_id: str,
@@ -233,7 +255,7 @@ async def get_scout_image(
     z_idx: int = 0,
     max_dim: int = Query(default=2048, ge=0, le=8192),
     vmin: float = Query(default=0.0, ge=0.0, le=255.0),
-    vmax: float = Query(default=255.0, ge=1.0, le=255.0),
+    vmax: float = Query(default=255.0, ge=0.0, le=255.0),
 ) -> Response:
     """Render a 2D Z-projected and downsampled PNG for a scout overview run."""
     zarr_dir = find_scout_path(_scout_roots(station), run_id)

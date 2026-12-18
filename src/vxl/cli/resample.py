@@ -203,7 +203,7 @@ def resample_pass(
             image_2d_storage=Local(target=out_dir / f"{camera.channel}.2d") if save_2d else None,
             overview_storage=Local(target=out_dir / f"{camera.channel}.overview") if save_2d else None,
             overview_pixel_um=1.0,
-            overview_drop_axis=("x" if scan.scan_axis == "x" else "z"),
+            overview_drop_axis=("y" if scan.scan_axis == "x" else "z"),
         )
         target = Path(result.target)
         gaps = _planes_with_gaps(result.coverage)
