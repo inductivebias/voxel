@@ -291,7 +291,73 @@
   let scoutOpacity = $state(0.85);
   let scoutClickToMove = $state(false);
   let scoutOpen = $state(true);
+  let scoutRunning = $state(false);
+  let scoutProgress = $state('');
+  let scoutExpMs = $state(10);
+  let scoutPowerMw = $state(150);
+  let scoutLiveTick = $state(0);
   let scoutImages = $state<Record<string, { img: HTMLImageElement; rev: number }>>({});
+
+  async function startInServerScout() {
+    if (!instrument) return;
+    const base = `/api/stations/${encodeURIComponent(instrument.stationId)}/sessions/${encodeURIComponent(instrument.sessionId)}/instrument`;
+    try {
+      const res = await fetch(`${base}/scout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          exposure_ms: scoutExpMs > 0 ? scoutExpMs : null,
+          laser_power_mw: scoutPowerMw > 0 ? scoutPowerMw : null
+        })
+      });
+      if (!res.ok) return;
+      const initSt: { latest_overview_id: string | null } = await res.json();
+      scoutRunning = true;
+      scoutProgress = 'starting…';
+      await loadScoutRuns(instrument.stationId);
+      if (initSt.latest_overview_id && !scoutSelectedIds.includes(initSt.latest_overview_id)) {
+        scoutSelectedIds = [initSt.latest_overview_id, ...scoutSelectedIds];
+      }
+      const poll = async () => {
+        if (!instrument) return;
+        const stRes = await fetch(`${base}/scout`);
+        if (!stRes.ok) {
+          scoutRunning = false;
+          return;
+        }
+        const st: {
+          running: boolean;
+          rows_done: number;
+          rows_total: number;
+          current_y_um: number | null;
+          latest_overview_id: string | null;
+        } = await stRes.json();
+        scoutRunning = st.running;
+        const yTxt = st.current_y_um != null ? ` · y=${(st.current_y_um / 1000).toFixed(1)}mm` : '';
+        scoutProgress = st.running ? `${st.rows_done}/${st.rows_total || '?'}${yTxt}` : '';
+        if (st.latest_overview_id && !scoutSelectedIds.includes(st.latest_overview_id)) {
+          await loadScoutRuns(instrument.stationId);
+          scoutSelectedIds = [st.latest_overview_id, ...scoutSelectedIds];
+        }
+        scoutLiveTick += 1;
+        if (st.running) {
+          setTimeout(() => void poll(), 1500);
+        } else {
+          await loadScoutRuns(instrument.stationId);
+        }
+      };
+      setTimeout(() => void poll(), 1500);
+    } catch {
+      scoutRunning = false;
+    }
+  }
+
+  async function cancelInServerScout() {
+    if (!instrument) return;
+    const base = `/api/stations/${encodeURIComponent(instrument.stationId)}/sessions/${encodeURIComponent(instrument.sessionId)}/instrument`;
+    await fetch(`${base}/scout/cancel`, { method: 'POST' });
+    scoutProgress = 'cancelling…';
+  }
 
   async function loadScoutRuns(stationId: string) {
     try {
@@ -344,13 +410,15 @@
     const md = scoutMaxDim;
     const lo = scoutVmin;
     const hi = scoutVmax;
+    const _tick = scoutLiveTick;
     for (const id of ids) {
       const params = new URLSearchParams({
         z_mode: mode,
         z_idx: String(zi),
         max_dim: String(md),
         vmin: String(lo),
-        vmax: String(hi)
+        vmax: String(hi),
+        t: String(_tick)
       });
       const el = new globalThis.Image();
       el.crossOrigin = 'anonymous';
@@ -395,14 +463,34 @@
           >
             Scout Overlays ({scoutRuns.length})
           </button>
-          <button
-            type="button"
-            class="rounded p-0.5 text-fg-muted hover:bg-element-hover hover:text-fg"
-            title="Refresh scout runs"
-            onclick={() => instrument && void loadScoutRuns(instrument.stationId)}
-          >
-            <RefreshCw class="size-3.5" />
-          </button>
+          <div class="flex items-center gap-1">
+            {#if scoutRunning}
+              <button
+                type="button"
+                class="rounded border border-danger/50 bg-danger/10 px-1.5 py-0.5 text-[10px] font-medium text-danger hover:bg-danger/20"
+                onclick={() => void cancelInServerScout()}
+              >
+                Cancel {scoutProgress}
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="rounded border border-line bg-canvas px-1.5 py-0.5 text-[10px] font-medium text-fg hover:bg-element-hover"
+                onclick={() => void startInServerScout()}
+                title="Run gentle seeded edge-following scout from current stage position"
+              >
+                Scout
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="rounded p-0.5 text-fg-muted hover:bg-element-hover hover:text-fg"
+              title="Refresh scout runs"
+              onclick={() => instrument && void loadScoutRuns(instrument.stationId)}
+            >
+              <RefreshCw class="size-3.5" />
+            </button>
+          </div>
         </div>
         {#if scoutOpen}
           {#if scoutRuns.length === 0}
@@ -423,6 +511,14 @@
               {/each}
             </div>
             <div class="grid grid-cols-2 gap-1.5 border-t border-line-faint pt-1.5 text-[11px] text-fg-muted">
+              <label class="flex items-center justify-between gap-1" title="Temporary scout camera exposure (restored after)">
+                Exp:
+                <input type="number" min="0.5" max="200" step="1" bind:value={scoutExpMs} class="w-12 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-fg" />
+              </label>
+              <label class="flex items-center justify-between gap-1" title="Temporary scout laser setpoint mW (restored after)">
+                mW:
+                <input type="number" min="1" max="500" step="10" bind:value={scoutPowerMw} class="w-12 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-fg" />
+              </label>
               <label class="flex items-center justify-between gap-1">
                 Z:
                 <select bind:value={scoutZMode} class="rounded border border-line bg-canvas px-1 py-0.5 text-fg">

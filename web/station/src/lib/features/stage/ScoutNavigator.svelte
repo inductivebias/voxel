@@ -9,6 +9,7 @@
   import type { Bounds, Orientation, Point, Viewport } from './geometry';
   import Image from './Image.svelte';
   import Position from './Position.svelte';
+  import RoiOverlay, { type MaskEdit, type RoiStrip } from './RoiOverlay.svelte';
   import StageCanvas from './StageCanvas.svelte';
 
   export interface ScoutRunInfo {
@@ -27,19 +28,23 @@
 
   let {
     stationId,
+    sessionId,
     bounds,
     travelBounds,
     orientation,
     position,
+    zPosition = null,
     target = null,
     fov = null,
     onMove
   }: {
     stationId: string;
+    sessionId: string;
     bounds: Bounds;
     travelBounds?: Bounds | null;
     orientation: Orientation;
     position: Point | null;
+    zPosition?: number | null;
     target?: Point | null;
     fov?: { width: number; height: number } | null;
     onMove: (point: Point) => void;
@@ -56,10 +61,185 @@
   let vmin = $state(19);
   let vmax = $state(60);
   let opacity = $state(0.85);
+  let showHeatmap = $state(false);
+  let showRoi = $state(true);
+  let confidence = $state(0.2);
+  let marginXMm = $state(1.0);
+  let marginYMm = $state(1.0);
+  let marginZMm = $state(0.5);
+  let brushMode = $state<'add' | 'erase' | null>(null);
+  let brushSizeMm = $state(4.0);
+  let maskEdits = $state<MaskEdit[]>([]);
+  let editVersion = $state(0);
+  let planningRoi = $state(false);
+  let roiDirty = $state(false);
+  let userEditedRoi = $state(false);
+  let autoApplyTimer: ReturnType<typeof setTimeout> | null = null;
+  let planSummary = $state<string | null>(null);
+  let roiPreview = $state<{
+    strips_planned: number;
+    z_min_um: number;
+    z_max_um: number;
+    strips: RoiStrip[];
+  } | null>(null);
   let clickToMove = $state(true);
+  let scoutRunning = $state(false);
+  let scoutProgress = $state('');
+  let activeRunId = $state<string | null>(null);
+  let scoutOnTissue = $state<boolean | null>(null);
+  let scoutCurrentZUm = $state<number | null>(null);
+  let scoutElapsedS = $state(0);
+  let scoutEtaS = $state<number | null>(null);
+  let scoutWarnings = $state<string[]>([]);
+  let scoutExpMs = $state(10);
+  let scoutPowerMw = $state(150);
+  let zPlanesMmInput = $state('');
+  let scout3dBracket = $state(true);
+  let liveTick = $state(0);
   let viewport = $state<Viewport | null>(null);
 
+  function fmtDuration(seconds: number | null): string {
+    if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '--:--';
+    const total = Math.round(seconds);
+    const hrs = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    const mm = String(mins).padStart(2, '0');
+    const ss = String(secs).padStart(2, '0');
+    return hrs > 0 ? `${hrs}:${mm}:${ss}` : `${mm}:${ss}`;
+  }
+
+  function fmtZSummary(zs: number[]): string {
+    if (!zs.length) return '—';
+    const lo = Math.min(...zs) / 1000;
+    const hi = Math.max(...zs) / 1000;
+    return Math.abs(hi - lo) < 0.005 ? `${lo.toFixed(2)} mm` : `${lo.toFixed(2)}–${hi.toFixed(2)} mm`;
+  }
+
+  function parseZPositionsUm(): number[] | null {
+    const raw = zPlanesMmInput.trim();
+    if (!raw) {
+      if (scout3dBracket && zPosition != null) {
+        return [zPosition - 1000, zPosition, zPosition + 1000];
+      }
+      return null;
+    }
+    const vals = raw
+      .split(',')
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isFinite(n))
+      .map((mm) => mm * 1000);
+    if (vals.length === 1 && scout3dBracket) {
+      return [vals[0] - 1000, vals[0], vals[0] + 1000];
+    }
+    return vals.length > 0 ? vals : null;
+  }
+
+  $effect(() => {
+    if (!scoutRunning) return;
+    const id = setInterval(() => {
+      scoutElapsedS += 1;
+      if (scoutEtaS != null && scoutEtaS > 0) scoutEtaS = Math.max(0, scoutEtaS - 1);
+    }, 1000);
+    return () => clearInterval(id);
+  });
+
+  async function startScout() {
+    const base = `/api/stations/${encodeURIComponent(stationId)}/sessions/${encodeURIComponent(sessionId)}/instrument`;
+    try {
+      const zPositionsUm = parseZPositionsUm();
+      const res = await fetch(`${base}/scout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          exposure_ms: scoutExpMs > 0 ? scoutExpMs : null,
+          laser_power_mw: scoutPowerMw > 0 ? scoutPowerMw : null,
+          z_positions_um: zPositionsUm
+        })
+      });
+      if (!res.ok) {
+        error = `Scout failed: HTTP ${res.status}`;
+        return;
+      }
+      const initSt: {
+        latest_overview_id: string | null;
+        elapsed_s?: number;
+        eta_s?: number | null;
+        current_z_um?: number | null;
+        z_positions_um?: number[];
+      } = await res.json();
+      scoutRunning = true;
+      activeRunId = initSt.latest_overview_id;
+      scoutOnTissue = null;
+      scoutCurrentZUm = initSt.current_z_um ?? initSt.z_positions_um?.[0] ?? zPosition ?? null;
+      scoutElapsedS = initSt.elapsed_s ?? 0;
+      scoutEtaS = initSt.eta_s ?? null;
+      scoutWarnings = [];
+      scoutProgress = 'starting…';
+      await loadRuns();
+      selectedIds = initSt.latest_overview_id ? [initSt.latest_overview_id] : [];
+      const poll = async () => {
+        const stRes = await fetch(`${base}/scout`);
+        if (!stRes.ok) {
+          scoutRunning = false;
+          return;
+        }
+        const st: {
+          running: boolean;
+          rows_done: number;
+          rows_total: number;
+          current_y_um: number | null;
+          current_z_um: number | null;
+          on_tissue: boolean | null;
+          elapsed_s: number;
+          eta_s: number | null;
+          latest_overview_id: string | null;
+          warnings?: string[];
+          error: string | null;
+        } = await stRes.json();
+        scoutRunning = st.running;
+        if (st.latest_overview_id) activeRunId = st.latest_overview_id;
+        scoutOnTissue = st.on_tissue;
+        if (st.current_z_um != null) scoutCurrentZUm = st.current_z_um;
+        scoutElapsedS = st.elapsed_s;
+        scoutEtaS = st.eta_s;
+        if (st.warnings) scoutWarnings = st.warnings;
+        const yTxt = st.current_y_um != null ? ` · y=${(st.current_y_um / 1000).toFixed(1)}mm` : '';
+        scoutProgress = st.running ? `${st.rows_done}/${st.rows_total || '?'}${yTxt}` : '';
+        if (st.error) error = st.error;
+        if (st.latest_overview_id) {
+          const inRuns = runs.some((r) => r.id === st.latest_overview_id);
+          const isSelected = selectedIds.includes(st.latest_overview_id);
+          if (!inRuns || !isSelected) {
+            await loadRuns();
+            selectedIds = [st.latest_overview_id];
+          }
+        }
+        liveTick += 1;
+        if (st.running) {
+          setTimeout(() => void poll(), 1000);
+        } else {
+          await loadRuns();
+          await loadSavedRoi();
+        }
+      };
+      setTimeout(() => void poll(), 1000);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+      scoutRunning = false;
+    }
+  }
+
+  async function cancelScout() {
+    const base = `/api/stations/${encodeURIComponent(stationId)}/sessions/${encodeURIComponent(sessionId)}/instrument`;
+    await fetch(`${base}/scout/cancel`, { method: 'POST' });
+    scoutProgress = 'cancelling…';
+  }
+
   let images = $state<Record<string, { img: HTMLImageElement; rev: number }>>({});
+  let heatmapImages = $state<Record<string, { img: HTMLImageElement; rev: number }>>({});
+  const imageSeq: Record<string, number> = {};
+  const heatmapSeq: Record<string, number> = {};
 
   const OVERLAY_COLORS = ['#38bdf8', '#f472b6', '#34d399', '#fbbf24', '#a78bfa'];
 
@@ -95,6 +275,94 @@
       vmax = Math.max(vmin + 0.5, Math.round(stats.p99 * 4) / 4);
     } catch {
       // ignore transient errors
+    }
+  }
+
+  async function loadSavedRoi() {
+    try {
+      const base = `/api/stations/${encodeURIComponent(stationId)}/sessions/${encodeURIComponent(sessionId)}/instrument`;
+      const res = await fetch(`${base}/scouts/current-roi`);
+      if (!res.ok) return;
+      const data: {
+        task_id: string;
+        strips_planned: number;
+        z_min_um: number;
+        z_max_um: number;
+        strips: RoiStrip[];
+      } = await res.json();
+      roiPreview = {
+        strips_planned: data.strips_planned,
+        z_min_um: data.z_min_um,
+        z_max_um: data.z_max_um,
+        strips: data.strips ?? []
+      };
+      roiDirty = false;
+    } catch {
+      // ignore if no saved scout-roi yet
+    }
+  }
+
+  function scheduleAutoApply() {
+    userEditedRoi = true;
+    roiDirty = true;
+    if (autoApplyTimer) clearTimeout(autoApplyTimer);
+    autoApplyTimer = setTimeout(() => {
+      autoApplyTimer = null;
+      void applyConfidenceRoi();
+    }, 350);
+  }
+
+  async function applyConfidenceRoi() {
+    const rid = selectedIds[0] ?? runs[0]?.id;
+    if (!rid) return;
+    planningRoi = true;
+    planSummary = null;
+    error = null;
+    try {
+      const base = `/api/stations/${encodeURIComponent(stationId)}/sessions/${encodeURIComponent(sessionId)}/instrument`;
+      const res = await fetch(`${base}/scouts/${encodeURIComponent(rid)}/plan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          confidence,
+          margin_x_um: Math.max(0, marginXMm) * 1000,
+          margin_y_um: Math.max(0, marginYMm) * 1000,
+          margin_z_um: Math.max(0, marginZMm) * 1000,
+          edits: maskEdits.length > 0 ? maskEdits : null
+        })
+      });
+      if (!res.ok) {
+        const msg = await res.text();
+        error = `ROI plan failed: ${msg || `HTTP ${res.status}`}`;
+        return;
+      }
+      const data: {
+        task_id: string;
+        strips_planned: number;
+        x_min_um: number;
+        x_max_um: number;
+        y_min_um: number;
+        y_max_um: number;
+        z_min_um: number;
+        z_max_um: number;
+        strips: RoiStrip[];
+      } = await res.json();
+      roiPreview = {
+        strips_planned: data.strips_planned,
+        z_min_um: data.z_min_um,
+        z_max_um: data.z_max_um,
+        strips: data.strips
+      };
+      const zTxt =
+        Math.abs(data.z_max_um - data.z_min_um) < 5
+          ? `Z ${(data.z_min_um / 1000).toFixed(2)} mm`
+          : `Z ${(data.z_min_um / 1000).toFixed(2)}–${(data.z_max_um / 1000).toFixed(2)} mm`;
+      roiDirty = false;
+      planSummary = `Saved ${data.task_id}: ${data.strips_planned} strips · ${zTxt}`;
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      planningRoi = false;
     }
   }
 
@@ -143,6 +411,7 @@
     const lo = vmin;
     const hi = vmax;
     const sid = stationId;
+    const _tick = liveTick;
 
     for (const id of ids) {
       const params = new URLSearchParams({
@@ -150,29 +419,158 @@
         z_idx: String(zi),
         max_dim: String(md),
         vmin: String(lo),
-        vmax: String(hi)
+        vmax: String(hi),
+        t: String(_tick)
       });
+      const seq = (imageSeq[id] ?? 0) + 1;
+      imageSeq[id] = seq;
       const url = `/api/stations/${encodeURIComponent(sid)}/scouts/${encodeURIComponent(id)}/image?${params}`;
       const el = new globalThis.Image();
       el.crossOrigin = 'anonymous';
       el.onload = () => {
+        if (imageSeq[id] !== seq) return;
         const prevRev = images[id]?.rev ?? 0;
         images = { ...images, [id]: { img: el, rev: prevRev + 1 } };
       };
       el.src = url;
+
+      if (showHeatmap) {
+        const hmSeq = (heatmapSeq[id] ?? 0) + 1;
+        heatmapSeq[id] = hmSeq;
+        const hmParams = new URLSearchParams({
+          z_mode: mode,
+          z_idx: String(zi),
+          confidence: String(confidence),
+          max_dim: String(md),
+          t: String(_tick)
+        });
+        const hmUrl = `/api/stations/${encodeURIComponent(sid)}/scouts/${encodeURIComponent(id)}/heatmap?${hmParams}`;
+        const hmEl = new globalThis.Image();
+        hmEl.crossOrigin = 'anonymous';
+        hmEl.onload = () => {
+          if (heatmapSeq[id] !== hmSeq) return;
+          const prevRev = heatmapImages[id]?.rev ?? 0;
+          heatmapImages = { ...heatmapImages, [id]: { img: hmEl, rev: prevRev + 1 } };
+        };
+        hmEl.src = hmUrl;
+      }
     }
+  });
+
+  let roiSeq = 0;
+  $effect(() => {
+    const rid = selectedIds[0] ?? runs[0]?.id;
+    const conf = confidence;
+    const mx = Math.max(0, marginXMm) * 1000;
+    const my = Math.max(0, marginYMm) * 1000;
+    const mz = Math.max(0, marginZMm) * 1000;
+    void editVersion;
+    const editsSnapshot = maskEdits;
+    const sid = stationId;
+    const enabled = showRoi;
+    const running = scoutRunning;
+    const edited = userEditedRoi;
+    if (!enabled || !rid || running) {
+      if (!enabled) roiPreview = null;
+      return;
+    }
+    if (!edited) return;
+    const seq = ++roiSeq;
+    const params = new URLSearchParams({
+      session_id: sessionId,
+      confidence: String(conf),
+      margin_x_um: String(mx),
+      margin_y_um: String(my),
+      margin_z_um: String(mz)
+    });
+    if (editsSnapshot.length > 0) params.set('edits', JSON.stringify(editsSnapshot));
+    roiDirty = true;
+    void fetch(`/api/stations/${encodeURIComponent(sid)}/scouts/${encodeURIComponent(rid)}/roi?${params}`)
+      .then(async (res) => {
+        if (!res.ok || seq !== roiSeq) {
+          if (seq === roiSeq && res.status === 422) roiPreview = null;
+          return;
+        }
+        const data = await res.json();
+        if (seq !== roiSeq) return;
+        roiPreview = {
+          strips_planned: data.strips_planned,
+          z_min_um: data.z_min_um,
+          z_max_um: data.z_max_um,
+          strips: data.strips ?? []
+        };
+      })
+      .catch(() => {
+        // ignore transient preview errors
+      });
   });
 
   onMount(() => {
     void loadRuns();
+    void loadSavedRoi();
   });
 </script>
 
 <div class="flex h-full min-h-96 flex-col overflow-hidden rounded-md border border-line bg-panel">
   <div class="flex flex-wrap items-center justify-between gap-2 border-b border-line-faint px-3 py-2">
-    <div class="flex items-center gap-2">
+    <div class="flex flex-wrap items-center gap-2">
       <span class="text-sm font-medium text-fg">Scout Navigator</span>
       <span class="text-xs text-fg-muted">1 cm grid</span>
+      <label class="flex items-center gap-1 text-xs text-fg-muted" title="Temporary scout camera exposure (restored after scout)">
+        Exp:
+        <input type="number" min="0.5" max="200" step="1" bind:value={scoutExpMs} class="w-12 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg" />
+        ms
+      </label>
+      <label class="flex items-center gap-1 text-xs text-fg-muted" title="Temporary scout laser setpoint (restored after scout)">
+        Laser:
+        <input type="number" min="1" max="500" step="10" bind:value={scoutPowerMw} class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg" />
+        mW
+      </label>
+      <label class="flex items-center gap-1 text-xs text-fg-muted" title="Z height(s) in mm to scout (leave blank for current stage Z, or comma-separate for multiple planes)">
+        Z:
+        <input
+          type="text"
+          bind:value={zPlanesMmInput}
+          placeholder={zPosition != null ? (zPosition / 1000).toFixed(2) : 'cur'}
+          class="w-20 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
+        />
+        mm
+      </label>
+      <label class="flex cursor-pointer items-center gap-1 text-xs text-fg-muted" title="Sweep 3 Z planes (Z - 1 mm, Z, Z + 1 mm) per row and union XY tissue bounds">
+        <input type="checkbox" bind:checked={scout3dBracket} class="accent-primary" />
+        3D (±1mm)
+      </label>
+      {#if scoutRunning}
+        <div class="flex flex-wrap items-center gap-2 rounded border border-line bg-canvas px-2 py-0.5 font-mono text-xs">
+          {#if activeRunId}
+            <span class="font-medium text-fg">{activeRunId}</span>
+          {/if}
+          {#if scoutOnTissue === true}
+            <span class="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[11px] font-medium text-emerald-400">On tissue</span>
+          {:else if scoutOnTissue === false}
+            <span class="rounded bg-fg-muted/15 px-1.5 py-0.5 text-[11px] text-fg-muted">Off tissue</span>
+          {/if}
+          {#if scoutCurrentZUm != null}
+            <span class="text-fg-muted">Z {(scoutCurrentZUm / 1000).toFixed(2)} mm</span>
+          {/if}
+          <span class="text-fg-muted">Elapsed {fmtDuration(scoutElapsedS)}</span>
+          {#if scoutEtaS != null}
+            <span class="text-fg-muted">ETA ~{fmtDuration(scoutEtaS)}</span>
+          {/if}
+        </div>
+        <Button variant="quiet" size="xs" onclick={() => void cancelScout()} title="Cancel running scout">
+          <span class="text-danger">Cancel {scoutProgress}</span>
+        </Button>
+      {:else}
+        <Button
+          variant="quiet"
+          size="xs"
+          onclick={() => void startScout()}
+          title="Start gentle seeded edge-following scout from current stage position"
+        >
+          Start Scout
+        </Button>
+      {/if}
       <Button variant="quiet" size="xs" onclick={() => void loadRuns()} disabled={loading} title="Refresh scout runs">
         <RefreshCw class="size-3.5" />
       </Button>
@@ -239,6 +637,131 @@
         <input type="range" min="0.1" max="1" step="0.05" bind:value={opacity} class="w-14 accent-primary" />
       </label>
 
+      <label class="flex cursor-pointer items-center gap-1 text-fg-muted" title="Overlay predicted tissue confidence heatmap">
+        <input type="checkbox" bind:checked={showHeatmap} class="accent-primary" />
+        Heatmap
+      </label>
+
+      <label class="flex cursor-pointer items-center gap-1 text-fg-muted" title="Overlay planned ROI strips on top of the scout image">
+        <input type="checkbox" bind:checked={showRoi} class="accent-primary" />
+        ROI
+      </label>
+
+      <label class="flex items-center gap-1 text-fg-muted" title="Tissue confidence threshold for heatmap and ROI planning">
+        Conf:
+        <input
+          type="range"
+          min="0.01"
+          max="0.95"
+          step="0.01"
+          bind:value={confidence}
+          oninput={() => scheduleAutoApply()}
+          class="w-16 accent-primary"
+        />
+        <span class="font-mono text-fg">{Math.round(confidence * 100)}%</span>
+      </label>
+
+      <label class="flex items-center gap-1 text-fg-muted" title="Extra X safety margin on each side (mm)">
+        +X:
+        <input
+          type="number"
+          min="0"
+          max="10"
+          step="0.25"
+          bind:value={marginXMm}
+          oninput={() => scheduleAutoApply()}
+          class="w-12 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
+        />
+      </label>
+      <label class="flex items-center gap-1 text-fg-muted" title="Extra Y safety margin on each end (mm)">
+        +Y:
+        <input
+          type="number"
+          min="0"
+          max="10"
+          step="0.25"
+          bind:value={marginYMm}
+          oninput={() => scheduleAutoApply()}
+          class="w-12 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
+        />
+      </label>
+      <label class="flex items-center gap-1 text-fg-muted" title="Extra Z safety margin on each side (mm)">
+        +Z:
+        <input
+          type="number"
+          min="0"
+          max="5"
+          step="0.1"
+          bind:value={marginZMm}
+          oninput={() => scheduleAutoApply()}
+          class="w-12 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
+        />
+        mm
+      </label>
+
+      <Button
+        variant="quiet"
+        size="xs"
+        onclick={() => {
+          brushMode = brushMode === 'add' ? null : 'add';
+        }}
+        title="Paint extra tissue into the ROI mask"
+      >
+        <span class={brushMode === 'add' ? 'font-medium text-emerald-400' : ''}>Brush</span>
+      </Button>
+      <Button
+        variant="quiet"
+        size="xs"
+        onclick={() => {
+          brushMode = brushMode === 'erase' ? null : 'erase';
+        }}
+        title="Erase unwanted areas from the ROI mask"
+      >
+        <span class={brushMode === 'erase' ? 'font-medium text-rose-400' : ''}>Erase</span>
+      </Button>
+      {#if brushMode}
+        <label class="flex items-center gap-1 text-fg-muted" title="Brush/erase diameter in mm">
+          Size:
+          <input type="range" min="1" max="15" step="0.5" bind:value={brushSizeMm} class="w-14 accent-primary" />
+          <span class="font-mono text-fg">{brushSizeMm.toFixed(1)}mm</span>
+        </label>
+      {/if}
+      {#if maskEdits.length > 0}
+        <Button
+          variant="quiet"
+          size="xs"
+          onclick={() => {
+            maskEdits = [];
+            editVersion += 1;
+            scheduleAutoApply();
+          }}
+          title="Clear all brush and erase edits"
+        >
+          Clear Edits
+        </Button>
+      {/if}
+
+      {#if roiPreview}
+        <span class="font-mono text-[11px] text-fg-muted">
+          {roiPreview.strips_planned} strips · Z {Math.abs(roiPreview.z_max_um - roiPreview.z_min_um) < 5
+            ? `${(roiPreview.z_min_um / 1000).toFixed(2)} mm`
+            : `${(roiPreview.z_min_um / 1000).toFixed(2)}–${(roiPreview.z_max_um / 1000).toFixed(2)} mm`}
+        </span>
+      {/if}
+
+      <Button
+        variant="quiet"
+        size="xs"
+        disabled={planningRoi || scoutRunning || (selectedIds.length === 0 && runs.length === 0)}
+        onclick={() => void applyConfidenceRoi()}
+        title="Re-plan scout-roi in state.json using this confidence threshold"
+      >
+        <span class={roiDirty ? 'text-amber-300' : ''}>{planningRoi ? 'Planning…' : roiDirty ? 'Apply ROI *' : 'Apply ROI'}</span>
+      </Button>
+      {#if planSummary}
+        <span class="font-mono text-[11px] text-emerald-400">{planSummary}</span>
+      {/if}
+
       <label class="flex cursor-pointer items-center gap-1.5 text-fg">
         <input type="checkbox" bind:checked={clickToMove} class="accent-primary" />
         Click to move
@@ -251,7 +774,14 @@
       <div class="text-xs font-medium text-fg-muted">Scout Runs ({runs.length})</div>
       {#if error}
         <div class="text-xs text-danger">Failed to load: {error}</div>
-      {:else if runs.length === 0}
+      {:else if scoutWarnings.length > 0}
+        <div class="flex flex-col gap-0.5 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-300">
+          {#each scoutWarnings as w}
+            <span>{w}</span>
+          {/each}
+        </div>
+      {/if}
+      {#if !error && runs.length === 0}
         <div class="text-xs text-fg-muted">
           No scout OME-Zarr runs found yet. Run <code class="font-mono">vxl scout</code> to create one.
         </div>
@@ -273,7 +803,7 @@
             <span class="min-w-0 flex-1">
               <span class="block truncate font-medium text-fg">{run.name}</span>
               <span class="block font-mono text-[11px] text-fg-muted">
-                {run.shape[1]}Z × {run.shape[2]}Y × {run.shape[3]}X
+                {run.shape[1]}Z × {run.shape[2]}Y × {run.shape[3]}X · Z {fmtZSummary(run.z_positions)}
               </span>
             </span>
           </label>
@@ -287,6 +817,7 @@
         {orientation}
         bind:viewport
         onstageclick={(point) => {
+          if (brushMode) return;
           if (clickToMove) onMove(clampPoint(point));
         }}
       >
@@ -303,9 +834,32 @@
                 revision={loaded?.rev ?? 0}
                 color={OVERLAY_COLORS[idx % OVERLAY_COLORS.length]}
               />
+              {#if showHeatmap && heatmapImages[run.id]}
+                {@const hm = heatmapImages[run.id]}
+                <Image
+                  id={`scout-heatmap-${run.id}`}
+                  label={`${run.name} heatmap`}
+                  bounds={toStageBounds(run.bounds)}
+                  image={hm.img}
+                  revision={hm.rev}
+                  color="#f59e0b"
+                />
+              {/if}
             {/if}
           {/each}
         </Group>
+        <RoiOverlay
+          strips={roiPreview?.strips ?? []}
+          {bounds}
+          visible={showRoi && !scoutRunning}
+          {brushMode}
+          brushRadiusUm={brushSizeMm * 500}
+          bind:edits={maskEdits}
+          onStrokeEnd={() => {
+            editVersion += 1;
+            scheduleAutoApply();
+          }}
+        />
         <Position {position} {fov} {target} constrain={clampPoint} />
 
         {#snippet overlay(_view, _width, _height, cursor)}
@@ -318,7 +872,7 @@
             {/if}
             {#if position}
               <span class="text-fg-muted">
-                Stage: {(position.x / 10_000).toFixed(2)}, {(position.y / 10_000).toFixed(2)} cm
+                Stage: {(position.x / 10_000).toFixed(2)}, {(position.y / 10_000).toFixed(2)} cm{#if zPosition != null} · Z {(zPosition / 1000).toFixed(2)} mm{/if}
               </span>
             {/if}
           </div>

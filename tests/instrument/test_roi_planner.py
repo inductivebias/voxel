@@ -7,6 +7,7 @@ from vxl_records.models.acquisition import LineScan
 from vxl.instrument.roi_planner import (
     ScoutSample,
     build_envelope,
+    detect_tissue_2d_map,
     detect_tissue_samples,
     envelope_to_strips,
     format_envelope_ascii,
@@ -72,6 +73,28 @@ def test_envelope_clips_x_and_varies_z_with_tilt() -> None:
     assert task.scan is not None
     assert task.scan.strips is not None
     assert len(task.scan.strips) == len(strips)
+
+    # Densified FOV-pitch tiling covers full tissue Y span
+    dense_task = plan_roi_task(
+        task_id="brain-roi-dense",
+        profile="daq_single_camera_1",
+        envelope=env,
+        template_scan=LineScan(start=20000.0, end=130000.0, spacing=4.0, dwell_time_ms=2.5),
+        y_pitch_um=561.6,
+    )
+    assert dense_task.scan is not None
+    assert dense_task.scan.strips is not None
+    assert len(dense_task.scan.strips) > len(strips)
+
+    # 2D map detection keeps main blob and drops isolated outlier
+    blob = [
+        ScoutSample(x_um=50000.0 + i * 500.0, y_um=30000.0, z_um=16300.0, p99=32.0, bg_mean=21.0, bg_std=0.5)
+        for i in range(6)
+    ]
+    outlier = ScoutSample(x_um=120000.0, y_um=70000.0, z_um=16300.0, p99=40.0, bg_mean=21.0, bg_std=0.5)
+    kept = detect_tissue_2d_map([*blob, outlier], x_bin_um=500.0, y_step_um=4000.0)
+    assert len(kept) == 6
+    assert outlier not in kept
 
     ascii_map = format_envelope_ascii(env, x_box_um=(40000.0, 80000.0), width=20)
     assert "ROI outline" in ascii_map

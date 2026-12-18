@@ -485,14 +485,10 @@ class PyvcamDevice:
 
     def acquisition_rate_limit(self, exposure_mode: int, exposure_us: int) -> float:
         """Refresh PVCAM's setup-dependent timing without starting sensor exposure."""
+        readout = self.readout_time_s(exposure_mode)
         with self._lock:
             camera = self._camera
             out = self.expose_out_mode()
-            pvc = import_module("pyvcam.pvc")
-            pvc.setup_live(camera.handle, camera.rois, camera.exp_time, exposure_mode | out, 2, None)
-            readout = float(camera.readout_time) * 1e-6
-            if not math.isfinite(readout) or readout <= 0:
-                raise RuntimeError("PVCAM returned invalid readout timing")
             exposure = exposure_us * 1e-6
             # Kinetix First Row overlaps readout and exposure; other expose-out modes
             # are deliberately treated conservatively until their overlap is established.
@@ -506,6 +502,18 @@ class PyvcamDevice:
                     raise RuntimeError(f"PVCAM returned invalid {attr}")
                 period += delay
             return 1 / period
+
+    def readout_time_s(self, exposure_mode: int) -> float:
+        """Refresh PVCAM's setup-dependent sensor readout duration in seconds."""
+        with self._lock:
+            camera = self._camera
+            out = self.expose_out_mode()
+            pvc = import_module("pyvcam.pvc")
+            pvc.setup_live(camera.handle, camera.rois, camera.exp_time, exposure_mode | out, 2, None)
+            readout = float(camera.readout_time) * 1e-6
+            if not math.isfinite(readout) or readout <= 0:
+                raise RuntimeError("PVCAM returned invalid readout timing")
+            return readout
 
     def start_live(self, buffer_frame_count: int) -> None:
         with self._lock:
@@ -907,6 +915,19 @@ class Kinetix(Camera):
             self._exposure_us = min(max(round(exposure_time_ms * 1000), minimum_us), maximum_us)
             self._commit()
 
+    def _refresh_timing(self) -> None:
+        if not self._timing_queried:
+            self._timing_queried = True
+            mode = self._trigger_modes[TriggerMode.ON]
+            try:
+                self._timing_limit = self._device.acquisition_rate_limit(mode, self._exposure_us)
+            except (AttributeError, RuntimeError):
+                self._timing_limit = None
+            try:
+                self._readout_ms = self._device.readout_time_s(mode) * 1000
+            except (AttributeError, RuntimeError):
+                self._readout_ms = None
+
     @property
     @describe(label="Acquisition Rate Limit", units="Hz", stream=True)
     def acquisition_rate_limit_hz(self) -> float | None:
@@ -914,15 +935,18 @@ class Kinetix(Camera):
         with self._lock:
             if self._running:
                 return None  # Never expose a stale limit while settings may be queued.
-            if not self._timing_queried:
-                self._timing_queried = True
-                try:
-                    self._timing_limit = self._device.acquisition_rate_limit(
-                        self._trigger_modes[TriggerMode.ON], self._exposure_us
-                    )
-                except (AttributeError, RuntimeError):
-                    return None
+            self._refresh_timing()
             return self._timing_limit
+
+    @property
+    @describe(label="Readout Time", units="ms")
+    def readout_time_ms(self) -> float | None:
+        """SDK sensor readout duration, cached until camera settings change."""
+        with self._lock:
+            if self._running:
+                return None
+            self._refresh_timing()
+            return self._readout_ms
 
     @numeric(minimum=0.0, step=0.01)
     @describe(label="Frame Rate", units="Hz", stream=True)
@@ -986,6 +1010,7 @@ class Kinetix(Camera):
 
     def _apply_settings(self) -> None:
         self._timing_limit: float | None = None
+        self._readout_ms: float | None = None
         self._timing_queried = False
         mode = self._current_mode()
         self._device.set_readout(mode.port, mode.speed, self._gain_index)

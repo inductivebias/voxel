@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
 
+import numpy as np
 from vxl_records import LineScan, SQLiteRecords
 
 from vxl.instrument import Instrument
@@ -107,12 +108,14 @@ async def _run_scout_async(
             stdout.write(f"  [{mm:02d}:{ss:02d}] {idx:2d}/{total} y={y_um/1e3:4.1f} z={z_um/1e3:4.1f} | {bar}\n")
             stdout.flush()
 
+        strip_profiles: list[tuple[float, float, np.ndarray]] = []
         samples, envelope = await run_continuous_scout(
             stage=inst._hal.stage,
             camera=camera,
             lasers=lasers,
             cfg=cfg,
             on_row=_on_row,
+            strip_profiles_out=strip_profiles,
         )
         stdout.write(f"Collected {len(samples)} samples.\n")
         stdout.write(format_envelope_ascii(envelope, x_box_um=cfg.x_range_um) + "\n")
@@ -123,7 +126,9 @@ async def _run_scout_async(
         elif target_overview.is_dir() and not target_overview.name.endswith(".ome.zarr"):
             stamp = datetime.datetime.now(tz=datetime.UTC).strftime("%Y%m%d-%H%M%S")
             target_overview = target_overview / f"scout-{stamp}.ome.zarr"
-        out_zarr = write_overview_omezarr(samples, cfg=cfg, target=target_overview)
+        out_zarr = write_overview_omezarr(
+            samples, cfg=cfg, target=target_overview, strip_profiles=strip_profiles
+        )
         stdout.write(f"Wrote Neuroglancer overview OME-Zarr: {out_zarr}\n")
 
         if save_plan:
@@ -138,6 +143,7 @@ async def _run_scout_async(
                 profile=chosen_profile,
                 envelope=envelope,
                 template_scan=template,
+                y_pitch_um=cfg.y_fov_um * 0.9,
             )
             state_path = home / "state.json"
             updated = InstrumentState.model_validate(

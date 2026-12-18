@@ -116,6 +116,7 @@ async def test_run_continuous_scout_serpentine_no_restart(tmp_path: Path) -> Non
         z_positions_um=(16000.0,),
         speed_um_s=16667.0,
         adaptive=False,
+        edge_follow=False,
         ramp_margin_um=0.0,
         min_run_length=2,
     )
@@ -142,3 +143,42 @@ async def test_run_continuous_scout_serpentine_no_restart(tmp_path: Path) -> Non
     assert (out_zarr / "zarr.json").exists()
     arr = ts.open({"driver": "zarr3", "kvstore": {"driver": "file", "path": str(out_zarr / "0")}}).result()
     assert arr.shape == (1, 1, 3, 110)
+
+
+@pytest.mark.asyncio
+async def test_run_continuous_scout_edge_follow_and_three_axis_limits(tmp_path: Path) -> None:
+    cam = _FakeCamera()
+    stage = _FakeStage(cam)
+    stage.x.speed = 30000.0
+    stage.y.speed = 25000.0
+    stage.z.speed = 15000.0
+    stage.y.pos = 23000.0
+    laser = _FakeLaser()
+    cfg = ScoutConfig(
+        x_range_um=(20000.0, 130000.0),
+        y_range_um=(20000.0, 26000.0),
+        y_step_um=3000.0,
+        z_positions_um=(16000.0,),
+        speed_um_s=5000.0,
+        edge_follow=True,
+        z_probe_points=3,
+        min_run_length=2,
+    )
+    rows_seen: list[float] = []
+    strip_profiles: list[tuple[float, float, np.ndarray]] = []
+    samples, _env = await run_continuous_scout(
+        stage=stage,
+        camera=cam,
+        lasers=[laser],
+        cfg=cfg,
+        on_row=lambda _idx, _total, y, _z, _rs: rows_seen.append(y),
+        strip_profiles_out=strip_profiles,
+    )
+    assert stage.x.speed == 30000.0
+    assert stage.y.speed == 25000.0
+    assert stage.z.speed == 15000.0
+    assert 23000.0 in rows_seen
+    assert len(samples) > 0
+    assert len(strip_profiles) == len(samples)
+    out = write_overview_omezarr(samples, cfg=cfg, target=tmp_path / "ov", strip_profiles=strip_profiles)
+    assert (out / "zarr.json").is_file()

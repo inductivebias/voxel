@@ -4,6 +4,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 from vxl_records.models.acquisition import LineScan, ScanStrip
 
@@ -97,6 +98,57 @@ def detect_tissue_samples(
             for r_idx in run:
                 keep[r_idx] = True
     return [s for s, ok in zip(samples, keep, strict=True) if ok]
+
+
+def detect_tissue_2d_map(
+    samples: Sequence[ScoutSample],
+    *,
+    x_bin_um: float = 500.0,
+    y_step_um: float = 4000.0,
+    snr_threshold: float = 5.0,
+    min_delta: float = 3.0,
+    min_blob_cells: int = 3,
+) -> list[ScoutSample]:
+    """Detect tissue on a binned 2D `(Y, X)` map using run-wide background, closing, and largest-blob filtering."""
+    if not samples:
+        return []
+    run_bg = float(np.percentile([s.bg_mean for s in samples], 25))
+    run_std = max(float(np.median([s.bg_std for s in samples])), 0.25)
+    thresh = max(run_bg + min_delta, run_bg + snr_threshold * run_std)
+
+    xs = [s.x_um for s in samples]
+    ys = [s.y_um for s in samples]
+    x0, y0 = min(xs), min(ys)
+    nx = max(1, int(math.ceil((max(xs) - x0) / x_bin_um)) + 1)
+    ny = max(1, int(round((max(ys) - y0) / y_step_um)) + 1)
+
+    grid = np.zeros((ny, nx), dtype=np.float32)
+    for s in samples:
+        ix = min(nx - 1, max(0, int((s.x_um - x0) / x_bin_um)))
+        iy = min(ny - 1, max(0, int(round((s.y_um - y0) / y_step_um))))
+        if s.p99 > grid[iy, ix]:
+            grid[iy, ix] = float(s.p99)
+
+    mask = (grid >= thresh).astype(np.uint8)
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
+    if n_labels <= 1:
+        return []
+    keep_labels = {
+        lbl for lbl in range(1, n_labels) if int(stats[lbl, cv2.CC_STAT_AREA]) >= min_blob_cells
+    }
+    if not keep_labels:
+        # Fall back to single largest component if tissue is small.
+        keep_labels = {1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))}
+
+    kept: list[ScoutSample] = []
+    for s in samples:
+        ix = min(nx - 1, max(0, int((s.x_um - x0) / x_bin_um)))
+        iy = min(ny - 1, max(0, int(round((s.y_um - y0) / y_step_um))))
+        if int(labels[iy, ix]) in keep_labels and s.p99 >= thresh:
+            kept.append(s)
+    return kept
 
 
 def _snap_bounds(
@@ -222,6 +274,26 @@ def envelope_to_strips(
     return strips
 
 
+def _densify_envelope_y(envelope: TissueEnvelope, y_pitch_um: float, spacing_um: float) -> TissueEnvelope:
+    """Resample ``envelope`` onto a denser Stage-Y ``y_pitch_um`` grid matching camera Y FOV."""
+    ys = np.asarray(envelope.y_positions_um, dtype=np.float64)
+    if ys.size == 0 or y_pitch_um <= 0:
+        return envelope
+    n_y = max(1, math.floor((ys[-1] - ys[0]) / y_pitch_um + 1e-9) + 1)
+    dense_ys = [float(ys[0] + i * y_pitch_um) for i in range(n_y)]
+    xs_lo = np.interp(dense_ys, ys, [b[0] for b in envelope.x_bounds_um])
+    xs_hi = np.interp(dense_ys, ys, [b[1] for b in envelope.x_bounds_um])
+    zs_lo = np.interp(dense_ys, ys, [b[0] for b in envelope.z_bounds_um])
+    zs_hi = np.interp(dense_ys, ys, [b[1] for b in envelope.z_bounds_um])
+    return TissueEnvelope(
+        y_positions_um=tuple(dense_ys),
+        x_bounds_um=tuple(_snap_bounds(float(lo), float(hi), spacing_um) for lo, hi in zip(xs_lo, xs_hi, strict=True)),
+        z_bounds_um=tuple((float(lo), float(hi)) for lo, hi in zip(zs_lo, zs_hi, strict=True)),
+        z_tilt_slope_xz=envelope.z_tilt_slope_xz,
+        z_tilt_slope_yz=envelope.z_tilt_slope_yz,
+    )
+
+
 def plan_roi_task(
     *,
     task_id: str,
@@ -230,10 +302,14 @@ def plan_roi_task(
     template_scan: LineScan,
     z_fov_um: float = 624.0,
     z_overlap: float = 0.1,
+    y_pitch_um: float | None = None,
     serpentine: bool = True,
 ) -> AcquisitionTask:
     """Build an ``AcquisitionTask`` whose ``scan.strips`` follow the detected 3D tissue envelope."""
-    strips = envelope_to_strips(envelope, z_fov_um=z_fov_um, z_overlap=z_overlap, serpentine=serpentine)
+    dense_env = (
+        _densify_envelope_y(envelope, y_pitch_um, template_scan.spacing) if y_pitch_um is not None else envelope
+    )
+    strips = envelope_to_strips(dense_env, z_fov_um=z_fov_um, z_overlap=z_overlap, serpentine=serpentine)
     scan = template_scan.model_copy(
         update={
             "start": strips[0].x_start,

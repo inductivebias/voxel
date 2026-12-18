@@ -131,10 +131,12 @@
     {#if stageBounds}
       <ScoutNavigator
         stationId={instrument.stationId}
+        sessionId={instrument.sessionId}
         bounds={stageBounds}
         {travelBounds}
         orientation={stage.orientation}
         position={xyPosition}
+        zPosition={stage.z.position?.value ?? null}
         target={xyTarget}
         {fov}
         onMove={moveXY}
