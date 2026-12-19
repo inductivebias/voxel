@@ -16,7 +16,7 @@ hal:
           z_axis: ao5
     camera:
       target: vxl_drivers.cameras.egrabber.VieworksCamera
-      autosave: [exposure_time_ms, binning, pixel_format]
+      autosave: [exposure_time_ms, binning, pixel_format, gpu_bin_y, gpu_bin_x, gpu_bin_mode, gpu_pre_filter, gpu_filter_size]
       init: {pixel_size_um: "3.76,3.76", serial: MP151BDZ014}
     fw_emission:
       target: vxl.devices.axes.simulated.SimulatedDiscreteAxis

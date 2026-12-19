@@ -56,7 +56,7 @@ hal:
       devices:
         camera_1: &sim_camera
           target: vxl.devices.camera.simulated.SimulatedCamera
-          autosave: [exposure_time_ms, binning, pixel_format]
+          autosave: [exposure_time_ms, binning, pixel_format, gpu_bin_y, gpu_bin_x, gpu_bin_mode, gpu_pre_filter, gpu_filter_size]
           init:
             frame_source:
               sensor_size_px: "10640,14192"
