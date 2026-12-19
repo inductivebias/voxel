@@ -17,7 +17,10 @@ from ome_zarr_writer.preprocess import (
     _BINMODE_TO_CODE,
     _PREFILTER_TO_CODE,
     _THREADS_3D,
+    BinningMode,
+    PreFilterType,
     PreprocessConfig,
+    _cuda_mean_bin_kernel,
     _cuda_prefilter_and_bin_kernel,
     _dtype_int_bounds,
     _grid_3d,
@@ -237,9 +240,10 @@ class GpuPyramidWorkspace:
             self.d_levels[level] = cuda.device_array(shape, dtype=self.dtype)
             if level != ScaleLevel.L0:
                 self.d_f32_levels[level] = cuda.device_array(shape, dtype=np.float32)
-        self.d_xy_scratch = cuda.device_array(
-            (max(1, self.shape_l0.z), max(1, self.shape_l0.y // 2), max(1, self.shape_l0.x // 2)), dtype=np.float32
-        )
+        if self.max_level != ScaleLevel.L0:
+            self.d_xy_scratch = cuda.device_array(
+                (max(1, self.shape_l0.z), max(1, self.shape_l0.y // 2), max(1, self.shape_l0.x // 2)), dtype=np.float32
+            )
 
     def release_device_buffers(self) -> None:
         self.d_raw = None
@@ -259,18 +263,28 @@ class GpuPyramidWorkspace:
             d_l0 = self.d_levels[ScaleLevel.L0][:z0, :y0, :x0]
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", NumbaPerformanceWarning)
-                _cuda_prefilter_and_bin_kernel[_grid_3d(z0, y0, x0), _THREADS_3D](  # type: ignore[index]
-                    d_raw_view,
-                    d_l0,
-                    pp.bin_y,
-                    pp.bin_x,
-                    _PREFILTER_TO_CODE[pp.pre_filter],
-                    pp.filter_size,
-                    _BINMODE_TO_CODE[pp.bin_mode],
-                    float(pp.highpass_add),
-                    is_int,
-                    max_val_f,
-                )
+                if pp.pre_filter == PreFilterType.NONE and pp.bin_mode == BinningMode.MEAN:
+                    _cuda_mean_bin_kernel[_grid_3d(z0, y0, x0), _THREADS_3D](  # type: ignore[index]
+                        d_raw_view,
+                        d_l0,
+                        pp.bin_y,
+                        pp.bin_x,
+                        is_int,
+                        max_val_f,
+                    )
+                else:
+                    _cuda_prefilter_and_bin_kernel[_grid_3d(z0, y0, x0), _THREADS_3D](  # type: ignore[index]
+                        d_raw_view,
+                        d_l0,
+                        pp.bin_y,
+                        pp.bin_x,
+                        _PREFILTER_TO_CODE[pp.pre_filter],
+                        pp.filter_size,
+                        _BINMODE_TO_CODE[pp.bin_mode],
+                        float(pp.highpass_add),
+                        is_int,
+                        max_val_f,
+                    )
         else:
             z0, y0, x0 = block.shape
             d_l0 = self.d_levels[ScaleLevel.L0][:z0, :y0, :x0]
