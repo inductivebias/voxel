@@ -193,9 +193,9 @@ class WriterConfig(WriterSettings):
 
         v_shape = self.volume_shape
         return UIVec3D(
-            z=min(zc, max(1, v_shape.z // c_size_z)) * c_size_z,
-            y=min(yc, max(1, v_shape.y // c_size_y)) * c_size_y,
-            x=min(xc, max(1, v_shape.x // c_size_x)) * c_size_x,
+            z=min(zc, max(1, math.ceil(v_shape.z / c_size_z))) * c_size_z,
+            y=min(yc, max(1, math.ceil(v_shape.y / c_size_y))) * c_size_y,
+            x=min(xc, max(1, math.ceil(v_shape.x / c_size_x))) * c_size_x,
         )
 
     @cached_property
@@ -731,11 +731,36 @@ class DatasetWriter:
                 flush_error = flush_error or exc
         upload_error = self._drain_uploads()
         self._upload_pool.shutdown(wait=True)
+        error = flush_error or upload_error
+        if error is None and 0 < self._frames_added < self._volume_z:
+            self._trim_zarr_frame_extent(self._frames_added)
         self._log_timing_summary()
         self._write_batch_metrics()
-        error = flush_error or upload_error
         if error is not None:
             raise error
+
+    def _trim_zarr_frame_extent(self, frames_written: int) -> None:
+        """Trim each pyramid level's ``zarr.json`` Z extent to the actual frames written."""
+        if not isinstance(self._target, Path):
+            return
+        for level in self._config.max_level.levels:
+            meta_path = self._target / str(level.value) / "zarr.json"
+            if not meta_path.is_file():
+                continue
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                shape = meta.get("shape")
+                if not isinstance(shape, list) or len(shape) < 2:
+                    continue
+                trimmed = max(1, math.ceil(frames_written / level.factor))
+                if int(shape[1]) <= trimmed:
+                    continue
+                shape[1] = trimmed
+                tmp = meta_path.with_name(f".{meta_path.name}.{os.getpid()}.tmp")
+                tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                tmp.replace(meta_path)
+            except Exception:
+                log.warning("Failed to trim %s to %d frames", meta_path, frames_written, exc_info=True)
 
     def _write_batch_metrics(self) -> None:
         """Persist per-batch metrics as ``metrics.json`` inside the dataset for later analysis: each

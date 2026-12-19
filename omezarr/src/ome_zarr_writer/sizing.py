@@ -14,10 +14,10 @@ from vxlib.vector import UIVec3D
 
 from .dataset import ScaleLevel
 
-# Ring depth: at least 2, so collect overlaps downsample/flush; capped because coordination and cache
-# pressure outweigh the gains beyond it.
+# Ring depth: at least 2, so collect overlaps downsample/flush; capped at 16 so large-RAM hosts
+# can absorb multi-second NVMe writeback stalls without overrunning the camera buffer.
 MIN_SLOTS = 2
-MAX_SLOTS = 4
+MAX_SLOTS = 16
 _F32_ITEMSIZE = 4  # pyramids_3d_numba reduces into float32 regardless of the store dtype
 _GPU_ENCODE_BATCH_VRAM = 2 * 256 * 1024 * 1024  # d_sub + d_comp mini-batch cap in array/gpu.py
 

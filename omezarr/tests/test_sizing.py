@@ -5,6 +5,7 @@ a reused ring from being re-validated against a RAM figure it already spent. Bot
 production bugs, so both are pinned here.
 """
 
+import json
 from pathlib import Path
 
 import pytest
@@ -78,6 +79,7 @@ def test_ring_shm_bytes_is_linear_in_slots() -> None:
 def test_slot_bounds_are_sane() -> None:
     assert MIN_SLOTS >= 2, "one slot would serialize collect against flush"
     assert MAX_SLOTS >= MIN_SLOTS
+    assert MAX_SLOTS >= 16
 
 
 # ── Budget → depth, and the two ways it can fail ────────────────────────────────
@@ -201,3 +203,24 @@ def test_sizer_is_optional_and_falls_back_to_constructor_slots(tmp_path: Path) -
         writer.end_stack()
     finally:
         writer.close()
+
+
+@pytest.mark.slow
+def test_writer_trims_zarr_frame_extent_on_short_stack(tmp_path: Path) -> None:
+    cfg = WriterConfig(
+        volume_shape=UIVec3D(z=128, y=64, x=64),
+        voxel_size=UVec3D(z=1.0, y=0.5, x=0.5),
+        max_level=ScaleLevel.L1,
+    )
+    target = tmp_path / "short.ome.zarr"
+    writer = OMEZarrWriter(slots=MIN_SLOTS)
+    try:
+        writer.begin_stack(cfg, Local(target=target))
+        for i in range(40):
+            with writer.new_frame() as frame:
+                frame.fill(i + 1)
+        writer.end_stack()
+    finally:
+        writer.close()
+    assert json.loads((target / "0" / "zarr.json").read_text())["shape"][1] == 40
+    assert json.loads((target / "1" / "zarr.json").read_text())["shape"][1] == 20
