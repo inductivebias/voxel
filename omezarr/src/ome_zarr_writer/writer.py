@@ -914,7 +914,7 @@ class OMEZarrWriter:
         self,
         *,
         backend: ArrayWriter.Backend | None = None,
-        slots: int = 4,  # ring depth = max batches in flight (caller sizes from its RAM share)
+        slots: int = 16,  # ring depth = max batches in flight (caller sizes from its RAM share)
     ) -> None:
         self._backend = backend
         self._slots = slots
