@@ -1,11 +1,14 @@
 import asyncio
 import json
+import math
 import time
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock
 
+import numpy as np
 import pytest
 from vxl_records import (
     AcquisitionStatus,
@@ -22,8 +25,9 @@ from vxl_records import (
 )
 from vxl_records.models.acquisition import YScanRows, ZScanPlanes
 
-from vxl.devices.camera import CaptureState
-from vxl.devices.daq.clocked import EdgeDivision, GenerationCountDiscrepancy
+from vxl.devices.camera import CaptureState, FrameNumbers
+from vxl.devices.camera.base import TriggerMode
+from vxl.devices.daq.clocked import EdgeDivision, GenerationCountDiscrepancy, Signals
 from vxl.devices.daq.recording.base import RecordedPass
 from vxl.instrument import (
     AcquisitionPhase,
@@ -41,17 +45,21 @@ from vxl.instrument import (
 )
 from vxl.instrument.config import TaskPatch
 from vxl.instrument.core import _warn_frame_shortfalls
+from vxl.instrument.scanning import FreeRunPlan
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from vxl_records import AcquisitionManifest
+    from vxl_records import AcquisitionManifest, PlannedVolume
 
     from vxl.devices.axes import ContinuousAxisHandle
     from vxl.instrument.core import Channel
     from vxl.instrument.scanning import ContinuousPass
 
 STORAGE = StorageSpec(path=PurePosixPath("run"))
+# The simulated recorder's free-run camera period and stage TTL delay after each boundary.
+FRAME_PERIOD_S = 0.01
+TTL_DELAY_S = 0.0002
 
 
 @pytest.fixture
@@ -75,7 +83,17 @@ def instrument_config(instrument_config: InstrumentConfig, scan_options: dict[st
             "missing_frames": options.get("missing_frames"),
         },
     }
-    config["hal"]["continuous_scan"] = {"generator": "daq", "recorder": "scan_recorder", "axis": axis}
+    config["hal"]["continuous_scan"] = {
+        "generator": "daq",
+        "recorder": "scan_recorder",
+        "axis": axis,
+        "mode": options.get("mode", "triggered"),
+    }
+    if (free_run := options.get("free_run")) is not None:
+        config["hal"]["continuous_scan"].update(mode="free_run", ttl_line="port0/line0", **free_run)
+        devices["scan_recorder"]["init"].update(
+            clock_lines=["port0/line0"], frame_period_s={"camera_1": FRAME_PERIOD_S}, ttl_delay_s=TTL_DELAY_S
+        )
     for profile in config["default"]["imaging"]["profiles"].values():
         profile["z_step"] = options.get("z_step", 80.0)
         profile["sync"]["daq"].update(duration="65 ms", rest_time="15 ms")
@@ -150,7 +168,12 @@ def record_paced_starts(instrument: Instrument, monkeypatch: pytest.MonkeyPatch)
 
 @pytest.mark.parametrize(
     "scan_options",
-    [{}, {"markers": {"camera_1": "pfi4", "camera_2": "pfi0"}, "missing_frames": {"camera_2": [0, 1]}}],
+    [
+        {},
+        {"markers": {"camera_1": "pfi4", "camera_2": "pfi0"}, "missing_frames": {"camera_2": [0, 1]}},
+        {"mode": "free_run"},
+    ],
+    ids=["triggered", "missing-camera-2-frames", "legacy-z-on-free-run-instrument"],
     indirect=True,
 )
 async def test_continuous_acquisition_captures_one_paced_pass_and_records_every_frame_position(
@@ -488,6 +511,113 @@ async def test_line_preflight_refuses_wrong_axis_or_moved_hold_before_capture(
     assert not await records.acquisitions.list_manifests()
     assert await instrument._hal.stage.x.get_position() == 0
     assert writer.batches == []
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "mode": "free_run"}], indirect=True)
+async def test_free_run_line_without_dwell_time_is_refused_before_motion(
+    opened_instrument: Instrument, records: SQLiteRecords, writer: _Writer
+) -> None:
+    instrument = opened_instrument
+    await add_line(instrument)
+    task = instrument.state.value.plan[0]
+    assert task.scan is not None
+    # Automatic camera timing is deferred until the profile is applied; a missing dwell time is not.
+    await instrument.update_task(task.id, TaskPatch(scan=task.scan.model_copy(update={"camera_rate_fraction": 0.95})))
+    with pytest.raises(OperationRejectedError, match="need a dwell time"):
+        await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    assert not await records.acquisitions.list_manifests()
+    assert await instrument._hal.stage.x.get_position() == 0
+    assert writer.batches == []
+
+
+async def add_free_run_line(instrument: Instrument, *, dwell_time_ms: float = 100.0) -> None:
+    await add_line(instrument)
+    task = instrument.state.value.plan[0]
+    assert task.scan is not None
+    await instrument.update_task(
+        task.id, TaskPatch(scan=task.scan.model_copy(update={"dwell_time_ms": dwell_time_ms, "runway_s": 1.0}))
+    )
+
+
+def report_ttl_sample_rate(instrument: Instrument, monkeypatch: pytest.MonkeyPatch, rate_hz: float) -> None:
+    """Pin the DI sample rate the recorder reports, so planner limits can be placed exactly."""
+    props = instrument._hal.recorders["scan_recorder"].props
+    original = props.get_value
+
+    async def get_value(name: str) -> object:
+        return rate_hz if name == "sample_rate_hz" else await original(name)
+
+    monkeypatch.setattr(props, "get_value", get_value)
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "mode": "free_run"}], indirect=True)
+async def test_free_run_line_plans_speed_from_dwell_and_bounds_frames_per_camera(
+    opened_instrument: Instrument, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instrument = opened_instrument
+    await add_free_run_line(instrument, dwell_time_ms=100.0)
+    report_ttl_sample_rate(instrument, monkeypatch, 10_000.0)
+    rate_hz = await instrument._hal.cameras["camera_1"].props.get_value("acquisition_rate_limit_hz")
+
+    planned, violations = await instrument._plan_volume_pass(instrument.planned_volumes.value[0])
+
+    assert violations == []
+    assert planned is not None
+    assert planned.free_run is not None
+    assert planned.speed == pytest.approx(800.0), "80 um per 100 ms dwell"
+    assert planned.free_run.n_planes == 2
+    assert planned.free_run.ttl_division.cycles == 3
+    assert planned.free_run.ttl_division.divider == 4
+    assert planned.free_run.max_frames == {"camera_1": math.ceil(rate_hz * planned.timeout_s)}
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "mode": "free_run"}], indirect=True)
+async def test_free_run_line_is_refused_when_the_recorder_does_not_report_its_sample_rate(
+    opened_instrument: Instrument, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instrument = opened_instrument
+    await add_free_run_line(instrument)
+    props = instrument._hal.recorders["scan_recorder"].props
+    original = props.get_value
+
+    async def get_value(name: str) -> object:
+        if name == "sample_rate_hz":
+            raise KeyError(name)
+        return await original(name)
+
+    monkeypatch.setattr(props, "get_value", get_value)
+
+    planned, violations = await instrument._plan_volume_pass(instrument.planned_volumes.value[0])
+
+    assert planned is None
+    assert any("sample_rate_hz" in violation for violation in violations), violations
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "free_run": {}}], indirect=True)
+async def test_free_run_line_plans_from_dwell_and_captures_through_the_free_run_path(
+    opened_instrument: Instrument, records: SQLiteRecords, free_running_camera: "_FreeRunningCamera", tmp_path: Path
+) -> None:
+    instrument = opened_instrument
+    await add_free_run_line(instrument, dwell_time_ms=100.0)
+    planned, violations = await instrument._plan_volume_pass(instrument.planned_volumes.value[0])
+    assert violations == []
+    assert planned is not None
+    assert planned.free_run is not None
+
+    started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=30)
+
+    manifest = await records.acquisitions.get(started.id)
+    assert manifest.status is AcquisitionStatus.COMPLETED, manifest
+    assert free_running_camera.opened_frames == [planned.free_run.max_frames["camera_1"]], "writer sized by the planner"
+    assert free_running_camera.batches == [(planned.free_run.max_frames["camera_1"], TriggerMode.OFF)]
+    (scan_path,) = (tmp_path / "data").rglob("scan.json")
+    block = json.loads(scan_path.read_text())["free_run"]
+    assert block["dwell_time_ms"] == pytest.approx(100.0), "the operator's dwell reaches scan.json"
+    assert block["plane_spacing_um"] == pytest.approx(80.0)
+    assert block["stage_speed_um_s"] == pytest.approx(800.0)
+    with np.load(scan_path.parent / block["events_file"]) as events:
+        assert len(events["virtual_ttl_s"]) == planned.free_run.n_planes + 1, "a TTL on every plane boundary"
 
 
 @pytest.mark.parametrize("scan_options", [{"axis": "x"}], indirect=True)
@@ -1295,3 +1425,259 @@ async def test_cancel_during_z_positioning_halts_z(opened_instrument, records, w
     assert manifest.status is AcquisitionStatus.CANCELLED
     halt.assert_awaited_once()
     assert not writer.batches
+
+
+class _FreeRunningCamera:
+    """Stands in for a free-running camera's writer: frames keep arriving until ``stop_batch``.
+
+    ``delivered`` are the camera's frame numbers for the frames that reach the writer.
+    """
+
+    def __init__(self, root: Path, delivered: list[int]) -> None:
+        self._root = root
+        self.delivered = delivered
+        self.opened_frames: list[int] = []
+        self.batches: list[tuple[int, TriggerMode]] = []
+        self._stopped = False
+        self._closing = False
+
+    async def check_writable(self, _storage: StorageSpec) -> None:
+        return
+
+    async def open_stack(
+        self, *, storage: StorageSpec, subpath: PurePosixPath, num_frames: int, **_kwargs: object
+    ) -> LocalLocation:
+        self.opened_frames.append(num_frames)
+        self._closing = False
+        target = self._root / storage.path.as_posix() / f"{subpath.as_posix()}.ome.zarr"
+        return LocalLocation(role=LocationRole.DESTINATION, status=LocationStatus.WRITING, host="h", path=str(target))
+
+    async def begin_batch(self, num_frames: int, trigger_mode: TriggerMode = TriggerMode.ON) -> None:
+        self.batches.append((num_frames, trigger_mode))
+        self._stopped = False
+
+    async def stop_batch(self) -> None:
+        self._stopped = True
+
+    async def capture_state(self) -> CaptureState:
+        if self._closing:
+            return CaptureState.CLOSED
+        return CaptureState.DONE if self._stopped else CaptureState.COLLECTING
+
+    async def captured_frames(self) -> int:
+        return len(self.delivered)
+
+    async def dropped_frames(self) -> int:
+        return self.delivered[-1] - len(self.delivered)
+
+    async def frame_numbers(self) -> FrameNumbers:
+        return FrameNumbers(numbers=list(self.delivered), source="camera")
+
+    async def close_stack(self) -> None:
+        self._closing = True
+
+    async def release_writer(self) -> None:
+        return
+
+
+DELIVERED = [n for n in range(1, 26) if n not in (5, 9)]
+MAX_FRAMES = 500
+
+
+@pytest.fixture
+async def free_running_camera(
+    opened_instrument: Instrument, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> _FreeRunningCamera:
+    fake = _FreeRunningCamera(tmp_path / "data", list(DELIVERED))
+    camera = opened_instrument._hal.cameras["camera_1"]
+    for name in (
+        "check_writable",
+        "open_stack",
+        "begin_batch",
+        "stop_batch",
+        "capture_state",
+        "captured_frames",
+        "dropped_frames",
+        "frame_numbers",
+        "close_stack",
+        "release_writer",
+    ):
+        monkeypatch.setattr(camera, name, getattr(fake, name))
+    return fake
+
+
+def plan_free_run(instrument: Instrument, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin a free-run plan on the triggered pass (one plane per planned frame) so capture tests control it exactly."""
+    original = instrument._plan_volume_pass
+
+    async def plan(volume: "PlannedVolume") -> "tuple[ContinuousPass | None, list[str]]":
+        planned, violations = await original(volume)
+        if planned is None:
+            return None, violations
+        free = FreeRunPlan(
+            plane_spacing=volume.z_step,
+            dwell_time_s=volume.z_step / planned.speed,
+            n_planes=volume.frames_total,
+            max_frames={"camera_1": MAX_FRAMES},
+            ttl_division=planned.division.model_copy(update={"cycles": volume.frames_total + 1}),
+            warnings=("dwell is under two frame periods",),
+        )
+        return replace(planned, free_run=free), violations
+
+    monkeypatch.setattr(instrument, "_plan_volume_pass", plan)
+
+
+@pytest.mark.parametrize("scan_options", [{"free_run": {}}], indirect=True)
+async def test_free_run_pass_writes_every_frame_time_ttl_and_drop_per_the_contract(
+    opened_instrument: Instrument,
+    records: SQLiteRecords,
+    free_running_camera: _FreeRunningCamera,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    instrument = opened_instrument
+    plan_free_run(instrument, monkeypatch)
+    divisions = record_paced_starts(instrument, monkeypatch)
+    generator = instrument._hal.signal_generators["daq"]
+    profile_signals = instrument._store.value.imaging.profiles["single_gfp"].sync["daq"]
+    loaded: list[Signals] = []
+    load = generator.load
+
+    async def record_load(signals: Signals) -> None:
+        loaded.append(signals)
+        await load(signals)
+
+    monkeypatch.setattr(generator, "load", record_load)
+    await add_task(instrument)
+
+    started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=20)
+
+    manifest = await records.acquisitions.get(started.id)
+    assert manifest.status is AcquisitionStatus.COMPLETED
+    assert any("2 frames dropped (frame numbers 5, 9)" in w for w in manifest.volumes[0].warnings)
+    assert "dwell is under two frame periods" in manifest.volumes[0].warnings, "planner warnings are kept"
+    assert free_running_camera.opened_frames == [MAX_FRAMES], "the S1 writer is sized to the plan's frame bound"
+    assert free_running_camera.batches == [(MAX_FRAMES, TriggerMode.OFF)], "the camera runs on its own timer"
+    volume = tmp_path / "data/run/volumes/000001/single_gfp"
+    scan = json.loads((volume / "scan.json").read_text())
+    assert scan["mode"] == "free_run"
+    block = scan["free_run"]
+    assert {key: value for key, value in block.items() if key != "cameras"} == {
+        "events_file": "scan_events.npz",
+        "time_base": "daq",
+        "plane_spacing_um": 80.0,
+        "dwell_time_ms": pytest.approx(80.0),
+        "stage_speed_um_s": pytest.approx(1000.0),
+        "scan_axis": "z",
+        "scan_direction": 1,
+        "ttl_source": "di",
+        "di_ttl_count": 3,
+        "sync": "independent",
+        "output_frame": "stage",
+    }
+    camera = block["cameras"]["camera_1"]
+    assert camera["channel"] == "gfp"
+    assert (camera["frames_delivered"], camera["frames_dropped"], camera["frames_untimed"]) == (23, 2, 0)
+    assert camera["exposure_time_ms"] == 10
+    assert camera["calibration"]["source"] == "nominal"
+    assert scan["recorded"]["cameras"]["camera_1"]["undelivered_after_last"] > 0, "frames in flight at stop"
+
+    with np.load(volume / "scan_events.npz") as events:
+        ttl, virtual = events["ttl_s"], events["virtual_ttl_s"]
+        assert len(virtual) == 3, "boundaries at 1000, 1080 and 1160 um"
+        assert np.all(np.diff(ttl) > 0)
+        assert ttl == pytest.approx(virtual + TTL_DELAY_S), "the DI TTLs trail the encoder by the divider delay"
+        assert np.diff(virtual) == pytest.approx(0.08, abs=1e-3), "80 um at 1 mm/s"
+        encoder_t, encoder_um = events["encoder_t_s"], events["encoder_um"]
+        assert np.all(np.diff(encoder_t) > 0)
+        assert np.all(np.diff(encoder_um) >= 0)
+        held = encoder_um[np.searchsorted(encoder_t, virtual, side="right") - 1]
+        assert held.tolist() == [1000.0, 1080.0, 1160.0], "the trace places each TTL on its boundary"
+        start, end = events["camera_1/frame_start_s"], events["camera_1/frame_end_s"]
+        numbers = events["camera_1/frame_number"]
+        assert numbers.tolist() == DELIVERED, "S1 frame i is the camera's frame numbers[i]"
+        assert len(start) == len(end) == 23
+        assert np.all(np.diff(start) > 0), "frame starts increase with the S1 index"
+        assert start == pytest.approx((10 + (numbers - 1) * FRAME_PERIOD_S * 1e4) / 1e4), "each on its own edge"
+        assert end - start == pytest.approx(0.010), "the nominal Expose Out time"
+        assert events["camera_1/dropped_frame_number"].tolist() == [5, 9]
+    assert [drop["frame_number"] for drop in scan["recorded"]["cameras"]["camera_1"]["drops"]] == [5, 9]
+
+    def kind(signals: Signals) -> str:
+        arrays = signals.arrays()
+        if signals == profile_signals:
+            return "profile"
+        if np.all(arrays["laser_488"] == 5.0) and np.all(arrays["camera_1"] == 0.0):
+            return "held"  # the laser gate high for the whole pass; the free-running camera never triggered
+        return "rest" if all(np.all(array == 0.0) for array in arrays.values()) else "other"
+
+    assert [kind(signals) for signals in loaded][-3:] == ["held", "rest", "profile"], (
+        "gates are held high for the pass, returned to rest, then the profile's signals are restored"
+    )
+    assert [division.cycles for division in divisions] == [3], "the divider paces one TTL per boundary"
+    assert await generator.get_loaded() == profile_signals, "the profile's signals are restored after the pass"
+    recorder = instrument._hal.recorders["scan_recorder"]
+    assert await recorder.get_state() == "idle"
+    assert await instrument._hal.stage.scanning_axis.props.get_value("scan_mode") == "IDLE"
+
+
+@pytest.mark.parametrize("scan_options", [{"free_run": {"stop_on_frame_drop": True}}], indirect=True)
+async def test_free_run_pass_can_stop_at_the_first_drop_and_keeps_its_evidence(
+    opened_instrument: Instrument,
+    records: SQLiteRecords,
+    free_running_camera: _FreeRunningCamera,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    instrument = opened_instrument
+    plan_free_run(instrument, monkeypatch)
+    await add_task(instrument)
+
+    started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=20)
+
+    manifest = await records.acquisitions.get(started.id)
+    assert manifest.status is AcquisitionStatus.FAILED
+    volume = tmp_path / "data/run/volumes/000001/single_gfp"
+    failure = json.loads((volume / "scan_failure.json").read_text())
+    assert "stop_on_frame_drop" in failure["error"]
+    assert failure["free_run"]["cameras"]["camera_1"]["frames_dropped"] == 2
+    with np.load(volume / "scan_events.npz") as events:
+        assert events["camera_1/dropped_frame_number"].tolist() == [5, 9]
+    assert free_running_camera.batches == [(MAX_FRAMES, TriggerMode.OFF)]
+    enabled = [await laser.props.get_value("is_output_enabled") for laser in instrument._hal.lasers.values()]
+    assert not any(enabled), "laser output is inhibited after the failed pass"
+
+
+@pytest.mark.parametrize("scan_options", [{"free_run": {}}], indirect=True)
+@pytest.mark.usefixtures("free_running_camera")
+async def test_free_run_pass_saves_its_time_tags_when_a_camera_fails_to_stop(
+    opened_instrument: Instrument,
+    records: SQLiteRecords,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    instrument = opened_instrument
+    plan_free_run(instrument, monkeypatch)
+    await add_task(instrument)
+
+    async def stuck() -> None:
+        raise TimeoutError("camera did not stop")
+
+    monkeypatch.setattr(instrument._hal.cameras["camera_1"], "stop_batch", stuck)
+
+    started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=20)
+
+    manifest = await records.acquisitions.get(started.id)
+    assert manifest.status is AcquisitionStatus.FAILED
+    volume = tmp_path / "data/run/volumes/000001/single_gfp"
+    failure = json.loads((volume / "scan_failure.json").read_text())
+    assert "camera did not stop" in failure["error"]
+    with np.load(volume / "scan_events.npz") as events:
+        assert len(events["virtual_ttl_s"]) == 3, "the stage time-tags survive the failed stop"
+        assert events["camera_1/dropped_frame_number"].tolist() == [5, 9]
+    enabled = [await laser.props.get_value("is_output_enabled") for laser in instrument._hal.lasers.values()]
+    assert not any(enabled), "laser output is inhibited after the failed stop"
+    assert await instrument._hal.recorders["scan_recorder"].get_state() == "idle"

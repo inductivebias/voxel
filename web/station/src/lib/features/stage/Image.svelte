@@ -108,10 +108,8 @@
   {#if image}
     <KonvaImage
       {image}
-      x={context.orientation.x > 0 ? bounds.minX : bounds.maxX}
-      y={context.orientation.y > 0 ? bounds.maxY : bounds.minY}
-      scaleX={context.orientation.x}
-      scaleY={-context.orientation.y}
+      x={bounds.minX}
+      y={bounds.minY}
       width={bounds.maxX - bounds.minX}
       height={bounds.maxY - bounds.minY}
       listening={false}

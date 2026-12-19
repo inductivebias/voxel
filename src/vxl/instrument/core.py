@@ -35,10 +35,11 @@ from vxlib.schema import FrozenModel
 
 from rigup import DeviceHandle, DeviceInterface, DeviceProps, PropResults, Result
 from vxl.devices.axes import ContinuousAxisHandle, StepMode, TTLStepperConfig
-from vxl.devices.camera import CameraHandle, CaptureState, SensorROI
+from vxl.devices.axes.continuous import ContinuousScanInfo
+from vxl.devices.camera import CameraHandle, CaptureState, FrameNumbers, SensorROI
 from vxl.devices.camera.base import SnapshotFrameInfo, TriggerMode
-from vxl.devices.daq.clocked import GenerationCountDiscrepancy, Signals
-from vxl.devices.daq.recording import RecordedPass, RecorderArm
+from vxl.devices.daq.clocked import EdgePacing, GenerationCountDiscrepancy, Signals
+from vxl.devices.daq.recording import FreeRunArm, FreeRunRecording, PositionRecorderHandle, RecordedPass, RecorderArm
 from vxl.hal import HAL, ContinuousScan, HardwareTopology
 from vxl.preview import PreviewLayer, PreviewSourceEmission, PreviewViewport, preview_source_header
 from vxl.preview.protocol import StagePosition
@@ -70,11 +71,21 @@ from .errors import (
     Violation,
     ViolationLoc,
 )
+from .free_run import (
+    EVENTS_FILE,
+    FreeRunOutputs,
+    FreeRunPassInfo,
+    free_run_outputs,
+    frozen_sweeps,
+    held_gate_signals,
+    rest_signals,
+    write_events,
+)
 from .jog import StageJog
 from .laser_telemetry import LaserPowerRecorder
 from .metadata import ExperimentMetadata, resolve_metadata_class
 from .planning import resolve_xy, resolve_z
-from .scanning import ContinuousPass, plan_continuous_pass
+from .scanning import ContinuousPass, FreeRunPlan, plan_continuous_pass, plan_free_run_pass
 from .snr import CameraSnrAnalysis, SnrReportResult, read_snr_report_html, render_snr_html_report
 from .store import PROMOTABLE_FIELDS, InstrumentStore
 
@@ -163,6 +174,21 @@ def _complete_trigger_loopbacks(recorded: RecordedPass, cameras: set[str], frame
     return matching_lines >= len(cameras)
 
 
+async def _nominal_calibration(camera: CameraHandle) -> dict[str, Any]:
+    """Uncalibrated row timing: no Expose Out delay, and the line time from the readout time over the rows."""
+    line_time_s = 0.0
+    with suppress(Exception):
+        readout_ms = await camera.props.get_value("readout_time_ms")
+        try:
+            size = await camera.props.get_value("output_frame_size_px")
+        except Exception:
+            size = await camera.props.get_value("frame_size_px")
+        rows = size["y"] if isinstance(size, Mapping) else size.y
+        if readout_ms is not None and rows:
+            line_time_s = float(readout_ms) / 1000 / int(rows)
+    return {"delta_s": 0.0, "line_time_s": line_time_s, "readout_order": "top_down", "source": "nominal"}
+
+
 async def _gather_hardware[T](*calls: Awaitable[T]) -> list[T]:
     """Finish every hardware call before reporting failures, so cleanup cannot race preparation."""
     results = await asyncio.gather(*calls, return_exceptions=True)
@@ -174,6 +200,8 @@ async def _gather_hardware[T](*calls: Awaitable[T]) -> list[T]:
 # How long a continuous pass may sit stopped short of its frames before it fails.
 _PASS_STOP_GRACE_S = 1.0
 _RECORDER_FINISH_TIMEOUT_S = 5.0
+# How long free-running cameras may take to end their batch after stop_batch.
+_FREE_RUN_STOP_TIMEOUT_S = 15.0
 DEFAULT_DARK_FRAME_POST_SCAN_THRESHOLD_S = 600.0
 
 
@@ -244,6 +272,8 @@ class _PassProgress:
     moving_y: bool = False
     moving_z: bool = False
     finished: bool = False
+    gates_held: bool = False
+    """A free-run pass loaded held laser gates that must return to rest."""
 
 
 def _write_json(target: Path | S3Path, payload: Mapping[str, Any]) -> None:
@@ -376,6 +406,13 @@ class Illumination:
     async def disable_laser_output(self) -> None:
         """Inhibit output while retaining source permission."""
         await self.laser.call("output_disable")
+
+
+def _error_text(error: BaseException) -> str:
+    """An error's message, with an exception group's member messages in place of its summary."""
+    if isinstance(error, BaseExceptionGroup):
+        return "; ".join(_error_text(member) for member in error.exceptions)
+    return str(error)
 
 
 class Instrument:
@@ -1526,6 +1563,7 @@ class Instrument:
         if generator is None:
             violation("generator", f"'{scan.generator}' is not a signal generator.", (*loc, "generator"))
         elif pacing is None:
+            # Free-run passes need it too: the planner places plane boundaries on divided encoder edges.
             violation("edge_pacing", f"Signal generator '{scan.generator}' has no edge source.", (*loc, "generator"))
         recorder = self._hal.recorders.get(scan.recorder)
         markers: dict[str, str] = {}
@@ -2109,6 +2147,40 @@ class Instrument:
         fovs = self.profile_fovs.value
         planned_volumes = []
         for task in state.plan:
+            if task.scan is not None and task.scan.strips is not None:
+                pairs = (
+                    ((strip, profile) for strip in task.scan.strips for profile in task.profiles)
+                    if task.iteration is IterationOrder.POSITION_MAJOR
+                    else ((strip, profile) for profile in task.profiles for strip in task.scan.strips)
+                )
+                for strip, profile in pairs:
+                    routes = state.resolve_routes(self._hal.topology, x=strip.x_start, y=strip.y)
+                    strip_scan = task.scan.model_copy(
+                        update={
+                            "start": strip.x_start,
+                            "end": strip.x_end,
+                            "y_stack": None,
+                            "z_stack": None,
+                            "strips": [strip],
+                        }
+                    )
+                    planned_volumes.append(
+                        PlannedVolume(
+                            task=task.id,
+                            profile=profile,
+                            x=strip.x_start,
+                            y=strip.y,
+                            z_start=strip.z,
+                            z_step=task.scan.spacing,
+                            scan=strip_scan,
+                            scan_direction=strip.direction,
+                            z_end=strip.z,
+                            routes=routes,
+                            acquire_dark_frames=task.acquire_dark_frames,
+                            dark_frame_count=task.dark_frame_count,
+                        )
+                    )
+                continue
             bounds = [bound for profile_id in task.profiles for bound in fovs.get(profile_id, {}).values()]
             tile_width = min((bound.width for bound in bounds), default=0.0)
             tile_height = min((bound.height for bound in bounds), default=0.0)
@@ -2118,26 +2190,38 @@ class Instrument:
                 height=tile_height,
                 traversal=task.traversal,
             )
+            y_directions: dict[int, Literal[1, -1]] = {}
             if task.scan is not None and task.scan.y_stack is not None:
                 positions = [Point2D(x=task.xy.points[0].x, y=y) for y in task.scan.y_stack.positions]
+                if task.scan.y_stack.serpentine:
+                    y_directions = {i: (-1 if i % 2 else 1) for i in range(len(positions))}
             resolved = [
                 (
                     point,
                     resolve_z(task.z, point),
                     state.resolve_routes(self._hal.topology, x=point.x, y=point.y),
+                    y_directions.get(idx, 1),
                 )
-                for point in positions
+                for idx, point in enumerate(positions)
             ]
             if task.scan is not None and task.scan.z_stack is not None:
                 resolved = [
-                    (point, ZRange(start=plane, end=plane), routes)
+                    (point, ZRange(start=plane, end=plane), routes, direction)
                     for plane in task.scan.z_stack.positions
-                    for point, _hold, routes in resolved
+                    for point, _hold, routes, direction in resolved
                 ]
             if task.iteration is IterationOrder.POSITION_MAJOR:
-                ordered = ((point, z, routes, profile) for point, z, routes in resolved for profile in task.profiles)
+                ordered = (
+                    (point, z, routes, direction, profile)
+                    for point, z, routes, direction in resolved
+                    for profile in task.profiles
+                )
             else:
-                ordered = ((point, z, routes, profile) for profile in task.profiles for point, z, routes in resolved)
+                ordered = (
+                    (point, z, routes, direction, profile)
+                    for profile in task.profiles
+                    for point, z, routes, direction in resolved
+                )
             planned_volumes.extend(
                 PlannedVolume(
                     task=task.id,
@@ -2147,12 +2231,13 @@ class Instrument:
                     z_start=z.start,
                     z_step=task.scan.spacing if task.scan else state.imaging.profiles[profile].z_step,
                     scan=task.scan,
+                    scan_direction=1 if direction >= 0 else -1,
                     z_end=z.end,
                     routes=routes,
                     acquire_dark_frames=task.acquire_dark_frames,
                     dark_frame_count=task.dark_frame_count,
                 )
-                for point, z, routes, profile in ordered
+                for point, z, routes, direction, profile in ordered
             )
         return planned_volumes
 
@@ -2524,7 +2609,14 @@ class Instrument:
             if planned is None and num_frames > 1:
                 await scanning_axis.configure_ttl_stepper(TTLStepperConfig(step_mode=StepMode.RELATIVE))
                 await scanning_axis.queue_relative_move(volume.z_step)
-            manifest = await self._open_stacks(manifest, volume_index, subpath, channels, darkfield=darkfield)
+            frames = (
+                {ch_id: planned.free_run.max_frames[self._channel_config(ch_id).detection] for ch_id in channels}
+                if planned is not None and planned.free_run is not None
+                else None
+            )
+            manifest = await self._open_stacks(
+                manifest, volume_index, subpath, channels, darkfield=darkfield, frames=frames
+            )
             await self._update_acquisition(manifest, phase=AcquisitionPhase.CAPTURING)
 
             if planned is not None and progress is not None:
@@ -2660,8 +2752,13 @@ class Instrument:
         channels: Mapping[str, Channel],
         *,
         darkfield: _DarkfieldTracker | None = None,
+        frames: Mapping[str, int] | None = None,
     ) -> AcquisitionManifest:
-        """Open every channel's dataset for the volume and register where each is written."""
+        """Open every channel's dataset for the volume and register where each is written.
+
+        ``frames`` sizes each channel's dataset instead of the volume's frame count, as the bound
+        on a free-running camera's frames.
+        """
         volume = manifest.volumes[volume_index]
         settings = self._store.value.output
 
@@ -2698,7 +2795,7 @@ class Instrument:
                 ch.camera.open_stack(
                     storage=manifest.storage,
                     subpath=subpath / ch_id,
-                    num_frames=volume.frames_total,
+                    num_frames=volume.frames_total if frames is None else frames[ch_id],
                     z_step=volume.z_step,
                     magnification=self._hal.topology.detection[self._channel_config(ch_id).detection].magnification,
                     settings=settings,
@@ -2730,12 +2827,11 @@ class Instrument:
         for volume in volumes:
             if not self._uses_continuous(volume):
                 continue
-            # Automatic timing must be queried after this volume's profile has been applied.
-            if (
-                volume.scan is not None
-                and volume.scan.target_frame_rate_hz is None
-                and volume.scan.camera_rate_fraction is not None
-            ):
+            if self._free_runs(volume) and volume.scan is not None and volume.scan.dwell_time_ms is None:
+                found[f"Task '{volume.task}': free-run line scans need a dwell time (dwell_time_ms)"] = None
+                continue
+            # Camera timing must be queried after this volume's profile has been applied.
+            if volume.scan is not None and self._needs_applied_timing(volume):
                 scan = self._hal.topology.continuous_scan
                 if scan is None or scan.axis != volume.scan.axis:
                     found["X-Scan axis must match the configured encoder axis"] = None
@@ -2755,7 +2851,7 @@ class Instrument:
             ("z", volume.z_start, volume.scan.z_stack),
             ("y", volume.y, volume.scan.y_stack),
         ):
-            if stack is None:
+            if stack is None and volume.scan.strips is None:
                 continue
             axis = getattr(self._hal.stage, name)
             if abs(await axis.get_position() - target) <= 1e-6:
@@ -2806,6 +2902,19 @@ class Instrument:
         scan = self._hal.topology.continuous_scan
         return volume.scan is not None or (scan is not None and scan.axis == "z")
 
+    def _needs_applied_timing(self, volume: PlannedVolume) -> bool:
+        """Whether planning queries camera timing, which is valid only once the volume's profile is applied."""
+        if volume.scan is None:
+            return False
+        if self._free_runs(volume):
+            return volume.scan.dwell_time_ms is not None
+        return volume.scan.target_frame_rate_hz is None and volume.scan.camera_rate_fraction is not None
+
+    def _free_runs(self, volume: PlannedVolume) -> bool:
+        """Line tasks on a free-run instrument free-run; legacy Z volumes always stay triggered."""
+        scan = self._hal.topology.continuous_scan
+        return volume.scan is not None and scan is not None and scan.mode == "free_run"
+
     def _volume_scan_axis(self, volume: PlannedVolume) -> ContinuousAxisHandle:
         return getattr(self._hal.stage, volume.scan.axis if volume.scan else "z")
 
@@ -2818,8 +2927,10 @@ class Instrument:
                 continue
             axis = getattr(self._hal.stage, name)
             position = await axis.get_position()
-            stacked = (name == "y" and volume.scan.y_stack is not None) or (
-                name == "z" and volume.scan.z_stack is not None
+            stacked = (
+                volume.scan.strips is not None
+                or (name == "y" and volume.scan.y_stack is not None)
+                or (name == "z" and volume.scan.z_stack is not None)
             )
             repositioned = stacked and not positioned
             if stacked:
@@ -2830,10 +2941,9 @@ class Instrument:
                 violations.append(f"held {name.upper()} must already be stationary at {target:g} µm (now {position:g})")
         return violations
 
-    async def _camera_scan_rate(
-        self, profile: ProfileConfig, fraction: float, speed_tolerance: float
-    ) -> tuple[float | None, list[str]]:
-        rates: list[float] = []
+    async def _camera_rate_limits(self, profile: ProfileConfig) -> tuple[dict[str, float], list[str]]:
+        """Each profile camera's acquisition rate limit at its applied settings, or why it is unavailable."""
+        rates: dict[str, float] = {}
         errors: list[str] = []
         camera_ids = sorted({self._channel_config(uid).detection for uid in profile.channels})
         results = await asyncio.gather(
@@ -2846,10 +2956,86 @@ class Instrument:
             elif limit is None or not math.isfinite(float(limit)) or float(limit) <= 0:
                 errors.append(f"camera '{camera_id}' has no valid acquisition timing")
             else:
-                rates.append(float(limit))
+                rates[camera_id] = float(limit)
         if errors or not rates:
-            return None, errors or ["scan profile has no camera timing"]
-        return min(rates) * fraction / (1 + speed_tolerance), []
+            return {}, errors or ["scan profile has no camera timing"]
+        return rates, []
+
+    async def _camera_scan_rate(
+        self, profile: ProfileConfig, fraction: float, speed_tolerance: float
+    ) -> tuple[float | None, list[str]]:
+        rates, errors = await self._camera_rate_limits(profile)
+        if errors:
+            return None, errors
+        return min(rates.values()) * fraction / (1 + speed_tolerance), []
+
+    async def _ttl_sample_rate(self, scan: ContinuousScan) -> tuple[float | None, list[str]]:
+        """The recorder's DI sample rate, which bounds how short a stage TTL pulse it can see."""
+        try:
+            rate = float(await self._hal.recorders[scan.recorder].props.get_value("sample_rate_hz"))
+        except Exception as error:
+            return None, [f"recorder '{scan.recorder}' does not report its DI sample rate (sample_rate_hz): {error}"]
+        if not math.isfinite(rate) or rate <= 0:
+            return None, [f"recorder '{scan.recorder}' reports an invalid DI sample rate {rate:g} Hz"]
+        return rate, []
+
+    async def _scan_capabilities(
+        self, volume: PlannedVolume, scan: ContinuousScan
+    ) -> tuple[ContinuousScanInfo, EdgePacing, tuple[float, float]]:
+        axis = self._volume_scan_axis(volume)
+        info = await axis.get_continuous_scan_info()
+        pacing = await self._hal.signal_generators[scan.generator].get_edge_pacing()
+        if info is None or pacing is None:
+            raise RuntimeError("the continuous-scan axis and generator lost the capabilities checked at startup")
+        return info, pacing, (await axis.get_lower_limit(), await axis.get_upper_limit())
+
+    async def _plan_free_run_pass(
+        self, volume: PlannedVolume, scan: ContinuousScan, profile: ProfileConfig
+    ) -> tuple[ContinuousPass | None, list[str]]:
+        """Plan a free-run line pass: its speed comes from the task's dwell time, not from camera timing."""
+        if volume.scan is None or volume.scan.dwell_time_ms is None:
+            return None, ["free-run line scans need a dwell time (dwell_time_ms)"]
+        violations = await self._hold_violations(volume)
+        rates, timing_errors = await self._camera_rate_limits(profile)
+        violations.extend(timing_errors)
+        ttl_rate, ttl_errors = await self._ttl_sample_rate(scan)
+        violations.extend(ttl_errors)
+        if set(profile.sync) != {scan.generator}:
+            violations.append(f"line scan profile must sync exactly generator '{scan.generator}'")
+        elif self._has_stage_waveforms(profile.sync[scan.generator]):
+            violations.append("line scan profiles must not contain stage-step waveforms")
+        elif frozen := frozen_sweeps(
+            profile.sync[scan.generator], gates=set(profile.lasers), cameras=set(self._hal.cameras)
+        ):
+            violations.append(
+                f"free-run holds every output but the laser gates still, so {', '.join(frozen)} would stop sweeping; "
+                "use a profile without those waveforms"
+            )
+        if violations or ttl_rate is None:
+            return None, violations
+        info, pacing, limits = await self._scan_capabilities(volume, scan)
+        planned, violations = plan_free_run_pass(
+            start=volume.scan.end if volume.scan_direction == -1 else volume.scan.start,
+            spacing=volume.scan.spacing,
+            planes=volume.frames_total,
+            dwell_time_s=volume.scan.dwell_time_ms / 1000,
+            frame_rates_hz=rates,
+            ttl_sample_rate_hz=ttl_rate,
+            scan=scan,
+            info=info,
+            pacing=pacing,
+            limits=limits,
+            runway_s=volume.scan.runway_s,
+            direction=volume.scan_direction,
+        )
+        if planned is not None and planned.free_run is not None:
+            for warning in planned.free_run.warnings:
+                logger.warning("Task '%s' / profile '%s': %s", volume.task, volume.profile, warning)
+        return planned, violations
+
+    def _has_stage_waveforms(self, signals: Signals) -> bool:
+        stage = self._hal.topology.stage
+        return bool({stage.x, stage.y, stage.z}.intersection(signals.waveforms))
 
     async def _plan_volume_pass(self, volume: PlannedVolume) -> tuple[ContinuousPass | None, list[str]]:
         scan = self._hal.topology.continuous_scan
@@ -2858,6 +3044,8 @@ class Instrument:
         if volume.scan is not None and volume.scan.axis != scan.axis:
             return None, [f"the DAQ encoder is configured for {scan.axis.upper()}, not {volume.scan.axis.upper()}"]
         profile = self._store.value.imaging.profiles[volume.profile]
+        if self._free_runs(volume):
+            return await self._plan_free_run_pass(volume, scan, profile)
         violations = await self._hold_violations(volume)
         camera_rate = volume.scan.target_frame_rate_hz if volume.scan is not None else None
         if volume.scan is not None and camera_rate is None and volume.scan.camera_rate_fraction is not None:
@@ -2870,11 +3058,7 @@ class Instrument:
         violations.extend(await self._scan_signal_violations(volume, profile, scan, camera_rate))
         if violations:
             return None, violations
-        axis = self._volume_scan_axis(volume)
-        info = await axis.get_continuous_scan_info()
-        pacing = await self._hal.signal_generators[scan.generator].get_edge_pacing()
-        if info is None or pacing is None:
-            raise RuntimeError("the continuous-scan axis and generator lost the capabilities checked at startup")
+        info, pacing, limits = await self._scan_capabilities(volume, scan)
         return plan_continuous_pass(
             z_start=volume.scan.start if volume.scan else volume.z_start,
             z_step=volume.z_step,
@@ -2885,7 +3069,7 @@ class Instrument:
             scan=scan,
             info=info,
             pacing=pacing,
-            limits=(await axis.get_lower_limit(), await axis.get_upper_limit()),
+            limits=limits,
         )
 
     async def _scan_signal_violations(
@@ -2894,8 +3078,7 @@ class Instrument:
         if volume.scan is None or (signals := profile.sync.get(scan.generator)) is None:
             return []
         violations: list[str] = []
-        stage_ids = {self._hal.topology.stage.x, self._hal.topology.stage.y, self._hal.topology.stage.z}
-        if stage_ids.intersection(signals.waveforms):
+        if self._has_stage_waveforms(signals):
             violations.append("line scan profiles must not contain stage-step waveforms")
         period = float(signals.duration) + float(signals.rest_time)
         if volume.scan.target_frame_rate_hz is not None:
@@ -2955,11 +3138,32 @@ class Instrument:
         darkfield: _DarkfieldTracker | None = None,
         volume_index: int = 0,
     ) -> list[str]:
-        """Capture every frame of the volume in one constant-speed pass and record where each was taken.
+        """Capture the volume in one constant-speed pass: free-running when the plan has a free-run part.
+
+        The plan decides, not the instrument's mode: legacy Z volumes stay triggered on a free-run instrument.
+        ``progress`` tells teardown what to undo if any step fails.
+        """
+        capture = self._capture_free_run if planned.free_run is not None else self._capture_triggered
+        return await capture(
+            manifest, volume, subpath, channels, planned, progress, darkfield=darkfield, volume_index=volume_index
+        )
+
+    async def _capture_triggered(
+        self,
+        manifest: AcquisitionManifest,
+        volume: PlannedVolume,
+        subpath: PurePosixPath,
+        channels: Mapping[str, Channel],
+        planned: ContinuousPass,
+        progress: "_PassProgress",
+        *,
+        darkfield: _DarkfieldTracker | None = None,
+        volume_index: int = 0,
+    ) -> list[str]:
+        """Capture every frame of the volume in one encoder-paced pass and record where each was taken.
 
         Recording and the cameras are armed before the generator, and the generator before motion, so the
-        first encoder edge after the move starts is the first edge everything counts. ``progress`` tells
-        teardown what to undo if any step fails.
+        first encoder edge after the move starts is the first edge everything counts.
         """
         scan = self._continuous_scan()
         axis = self._volume_scan_axis(volume)
@@ -3104,6 +3308,339 @@ class Instrument:
             logger.warning("Continuous scan completed with warnings: %s", "; ".join(recorded.warnings))
         return recorded.warnings
 
+    async def _capture_free_run(
+        self,
+        manifest: AcquisitionManifest,
+        volume: PlannedVolume,
+        subpath: PurePosixPath,
+        channels: Mapping[str, Channel],
+        planned: ContinuousPass,
+        progress: "_PassProgress",
+        *,
+        darkfield: _DarkfieldTracker | None = None,
+        volume_index: int = 0,
+    ) -> list[str]:
+        """Capture one free-run pass and time-tag every frame on the recorder's clock.
+
+        The recorder is armed first so it counts every exposure; then the laser gates are held high,
+        each camera starts on its internal trigger (with ``camera_1_leads``, the profile's first
+        camera free-runs and the others wait for the triggers its Expose Out restarts), and the axis
+        moves. Each camera streams into its dataset until the axis stops, keeping on through dropped
+        frames unless ``stop_on_frame_drop`` is set. Afterwards every frame is placed on its exposure
+        by frame number and ``scan.json`` and ``scan_events.npz`` record the pass.
+        """
+        scan = self._continuous_scan()
+        if (free := planned.free_run) is None:
+            raise RuntimeError("a free-run continuous scan needs a free-run plan")
+        axis = self._volume_scan_axis(volume)
+        generator = self._hal.signal_generators[scan.generator]
+        recorder = self._hal.recorders[scan.recorder]
+        info = await axis.get_continuous_scan_info()
+        if info is None:
+            raise RuntimeError(f"stage {scan.axis} axis cannot scan continuously")
+        profile = self._store.value.imaging.profiles[volume.profile]
+        # Each camera's S1 dataset, in profile channel order; the first camera leads when synchronized.
+        camera_channels: dict[str, str] = {}
+        for ch_id in channels:
+            camera_channels.setdefault(self._channel_config(ch_id).detection, ch_id)
+        camera_ids = list(camera_channels)
+        if missing := sorted(set(camera_ids) - set(free.max_frames)):
+            raise RuntimeError(f"the free-run plan has no frame bound for cameras {missing}")
+        cameras = {camera_id: self._hal.cameras[camera_id] for camera_id in camera_ids}
+        followers = camera_ids[1:] if scan.camera_sync == "camera_1_leads" else []
+        exposure_s = {
+            camera_id: float(await camera.props.get_value("exposure_time_ms")) / 1000
+            for camera_id, camera in cameras.items()
+        }
+        direction: Literal[1, -1] = 1 if planned.end >= planned.start else -1
+        start = (
+            (volume.scan.end if direction == -1 else volume.scan.start)
+            if volume.scan is not None
+            else volume.z_start
+        )
+
+        progress.prepared = True
+        prepared = await axis.prepare_continuous_scan(planned.start, planned.speed)
+        if planned.window is not None:
+            await axis.arm_scan_window(*planned.window)
+        progress.recording = True
+        await recorder.arm_free_run(
+            FreeRunArm(
+                filter_s=free.ttl_division.filter_s,
+                origin=prepared["origin"],
+                edge_spacing=info.edge_spacing,
+                speed=planned.speed,
+                plane_spacing=free.plane_spacing,
+                first_boundary=start,
+                n_planes=free.n_planes,
+                direction=direction,
+                ttl_line=scan.ttl_line,
+                max_frames={camera_id: free.max_frames[camera_id] for camera_id in camera_ids},
+                expose_out_s=exposure_s,
+                # Twice the X4 counts of the whole travel absorbs dither at rest and at the ends.
+                max_trace_entries=2 * math.ceil(abs(planned.end - planned.start) / (info.edge_spacing / 4)) + 100_000,
+            )
+        )
+        progress.gates_held = True
+        await generator.load(
+            held_gate_signals(profile.sync[scan.generator], gates=set(profile.lasers), keep=set(followers))
+        )
+        await _gather_hardware(*(ch.enable_laser_output() for ch in self._profile_lasers(profile)))
+        await _gather_hardware(*(cameras[cid].begin_batch(free.max_frames[cid], TriggerMode.ON) for cid in followers))
+        # A DI TTL comes from the generator's encoder divider, which plays one held cycle per TTL.
+        pacing: dict[str, Any] = {}
+        if scan.ttl_line is not None and not followers:
+            pacing = await generator.start_paced(free.ttl_division)
+        else:
+            await generator.start()
+        leaders = [camera_id for camera_id in camera_ids if camera_id not in followers]
+        await _gather_hardware(*(cameras[cid].begin_batch(free.max_frames[cid], TriggerMode.OFF) for cid in leaders))
+        await recorder.mark_motion()
+        progress.moving = True
+        await axis.start_continuous_scan(planned.end)
+        try:
+            await self._await_free_run_pass(cameras, axis, planned, manifest, stop_on_drop=scan.stop_on_frame_drop)
+        except Exception as capture_error:
+            await _disable_lasers_and_halt(self._all_lasers(), axis, halt=True)
+            try:
+                recording, numbers, _, _ = await self._end_free_run(cameras, followers, axis, recorder, progress)
+                outputs = await self._free_run_outputs(volume, planned, free, recording, numbers, camera_channels)
+                report = {"error": _error_text(capture_error), "prepared": prepared, "pacing": pacing}
+                await self._write_free_run(manifest, subpath, outputs, report, name="scan_failure.json")
+            except Exception:
+                logger.exception("Could not save free-run scan failure diagnostics; teardown retries cleanup")
+            raise
+
+        recording, numbers, rest_warnings, stop_errors = await self._end_free_run(
+            cameras, followers, axis, recorder, progress
+        )
+        outputs = await self._free_run_outputs(volume, planned, free, recording, numbers, camera_channels)
+        if stop_errors:
+            report = {"error": "; ".join(map(_error_text, stop_errors)), "prepared": prepared, "pacing": pacing}
+            await self._write_free_run(manifest, subpath, outputs, report, name="scan_failure.json")
+            raise stop_errors[0]
+        final, final_error = await self._finish_scan_axis(axis, planned, progress)
+        record = {
+            "task": volume.task,
+            "profile": volume.profile,
+            "axis": getattr(self._hal.topology.stage, volume.scan.axis if volume.scan else "z"),
+            "line_scan": volume.scan.model_dump() if volume.scan else None,
+            "darkfield": (
+                darkfield.volume_meta(volume_index, volume.profile, list(channels)) if darkfield is not None else None
+            ),
+            "plan": {
+                "window": planned.window,
+                "start": planned.start,
+                "end": planned.end,
+                "speed": planned.speed,
+                "ttl_division": free.ttl_division.model_dump(),
+                "n_planes": free.n_planes,
+                "max_frames": free.max_frames,
+                "warnings": list(free.warnings),
+            },
+            "scan_info": info.model_dump(),
+            "pacing": pacing,
+            "prepared": prepared,
+            "final": final,
+        }
+        await self._write_free_run(manifest, subpath, outputs, record, name="scan.json")
+        await self._update_acquisition(
+            manifest, frames_captured=min((len(numbers[cid].numbers) for cid in camera_ids), default=0)
+        )
+        if final_error is not None:
+            raise final_error
+        if outputs.errors:
+            raise RuntimeError("Free-run pass is invalid: " + "; ".join(outputs.errors))
+        warnings = [*free.warnings, *rest_warnings, *outputs.warnings]
+        if warnings:
+            logger.warning("Free-run pass completed with warnings: %s", "; ".join(warnings))
+        return warnings
+
+    async def _write_free_run(
+        self,
+        manifest: AcquisitionManifest,
+        subpath: PurePosixPath,
+        outputs: FreeRunOutputs,
+        record: Mapping[str, Any],
+        *,
+        name: str,
+    ) -> None:
+        """Write ``scan_events.npz`` and the scan record ``name`` with its free-run block beside the datasets."""
+        target = self._system.resolve_storage(manifest.storage, subpath).target
+        await asyncio.to_thread(write_events, target / EVENTS_FILE, outputs.events)
+        payload = {**record, "mode": "free_run", "free_run": outputs.block, "recorded": outputs.summary}
+        await asyncio.to_thread(_write_json, target / name, payload)
+
+    async def _await_free_run_pass(
+        self,
+        cameras: Mapping[str, CameraHandle],
+        axis: ContinuousAxisHandle,
+        planned: ContinuousPass,
+        manifest: AcquisitionManifest,
+        *,
+        stop_on_drop: bool,
+    ) -> None:
+        """Wait for the axis to finish the pass while every camera keeps collecting.
+
+        Raises:
+            RuntimeError: A camera failed or reached its frame bound before the axis stopped, or
+                dropped a frame while ``stop_on_drop`` is set.
+            TimeoutError: The axis is still moving after the planned timeout.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + planned.timeout_s
+        progress_camera = next(iter(cameras.values()))
+        last_count = -1
+        while await axis.continuous_scan_moving():
+            states = await asyncio.gather(*(camera.capture_state() for camera in cameras.values()))
+            for camera_id, state in zip(cameras, states, strict=True):
+                if state is not CaptureState.COLLECTING:
+                    raise RuntimeError(
+                        f"camera '{camera_id}' stopped collecting ({state}) before the pass ended; "
+                        "its frame bound is too small for this pass"
+                    )
+            if stop_on_drop:
+                for camera_id, camera in cameras.items():
+                    if dropped := await camera.dropped_frames():
+                        raise RuntimeError(
+                            f"camera '{camera_id}' dropped {dropped} frames and stop_on_frame_drop is set"
+                        )
+            if (count := await progress_camera.captured_frames()) != last_count:
+                await self._update_acquisition(manifest, frames_captured=count)
+                last_count = count
+            if loop.time() > deadline:
+                raise TimeoutError(f"the free-run pass did not finish within {planned.timeout_s:g} s")
+            await asyncio.sleep(0.05)
+
+    async def _finish_scan_axis(
+        self, axis: ContinuousAxisHandle, planned: ContinuousPass, progress: "_PassProgress"
+    ) -> tuple[Any, Exception | None]:
+        """The axis's final readback, or the error finishing raised; the caller raises it once evidence is saved."""
+        try:
+            final = await axis.finish_continuous_scan(planned.end)
+        except Exception as error:
+            return {"error": str(error)}, error
+        progress.finished = True
+        return final, None
+
+    async def _end_free_run(
+        self,
+        cameras: Mapping[str, CameraHandle],
+        followers: Sequence[str],
+        axis: ContinuousAxisHandle,
+        recorder: PositionRecorderHandle,
+        progress: "_PassProgress",
+    ) -> tuple[FreeRunRecording, dict[str, FrameNumbers], list[str], list[Exception]]:
+        """Stop the cameras, inhibit light, return the gates to rest, and collect the recording.
+
+        Followers stop before the leader so none waits for a trigger that never comes. A camera that fails to
+        stop does not end the shutdown: light is still inhibited and the recording still collected, so the
+        caller can save the pass's time-tags before raising the returned stop errors.
+        """
+        leaders = [camera_id for camera_id in cameras if camera_id not in followers]
+        stop_errors: list[Exception] = []
+        for group in (list(followers), leaders):
+            try:
+                await _gather_hardware(*(cameras[camera_id].stop_batch() for camera_id in group))
+                await self._await_cameras_done([cameras[camera_id] for camera_id in group])
+            except Exception as error:
+                stop_errors.append(error)
+        # Inhibit emission before potentially waiting for serial retries while closing the window.
+        await self._inhibit_laser_outputs()
+        await axis.disarm_scan_window()
+        await self._stop_signal_generators()
+        rest_warnings = await self._rest_scan_generator()
+        progress.gates_held = False
+        recording = await recorder.finish_free_run(_RECORDER_FINISH_TIMEOUT_S)
+        progress.recording = False
+        numbers = {camera_id: await camera.frame_numbers() for camera_id, camera in cameras.items()}
+        return recording, numbers, rest_warnings, stop_errors
+
+    async def _await_cameras_done(self, cameras: Sequence[CameraHandle]) -> None:
+        """Wait until every camera's batch has ended; a camera whose capture failed has ended too."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _FREE_RUN_STOP_TIMEOUT_S
+        while True:
+            states = await asyncio.gather(*(camera.capture_state() for camera in cameras), return_exceptions=True)
+            if all(state is CaptureState.DONE or isinstance(state, BaseException) for state in states):
+                return
+            if loop.time() > deadline:
+                raise TimeoutError(f"free-running cameras did not stop within {_FREE_RUN_STOP_TIMEOUT_S:g} s")
+            await asyncio.sleep(0.02)
+
+    async def _release_held_gates(self, progress: "_PassProgress | None") -> list[Exception]:
+        """Return held free-run laser gates to rest; report rather than raise a failure."""
+        if progress is None or not progress.gates_held:
+            return []
+        try:
+            for warning in await self._rest_scan_generator():
+                logger.warning("cleanup: %s", warning)
+        except Exception as error:
+            logger.exception("cleanup: returning the laser gates to rest failed")
+            return [error]
+        progress.gates_held = False
+        return []
+
+    async def _rest_scan_generator(self) -> list[str]:
+        """Play one rest cycle so held lines return to rest, then reload the profile's signals.
+
+        Returns a warning instead when the generator cannot play a single cycle (an input-triggered
+        generator); its lines then hold their last level until its next cycle, with laser output
+        already inhibited.
+        """
+        scan = self._continuous_scan()
+        generator = self._hal.signal_generators[scan.generator]
+        signals = self.active_profile.sync[scan.generator]
+        warnings: list[str] = []
+        await generator.stop()
+        await generator.load(rest_signals(signals))
+        try:
+            await generator.start(1)
+            await generator.wait_until_done(float(signals.duration) + float(signals.rest_time) + 1.0)
+        except (NotImplementedError, RuntimeError, ValueError) as error:
+            warnings.append(
+                f"generator '{scan.generator}' could not play a rest cycle ({error}); its lines hold their "
+                "last level until its next cycle"
+            )
+        finally:
+            await generator.stop()
+            await generator.load(signals)
+        return warnings
+
+    async def _free_run_outputs(
+        self,
+        volume: PlannedVolume,
+        planned: ContinuousPass,
+        free: FreeRunPlan,
+        recording: FreeRunRecording,
+        numbers: Mapping[str, FrameNumbers],
+        camera_channels: Mapping[str, str],
+    ) -> FreeRunOutputs:
+        scan = self._continuous_scan()
+        exposure_s: dict[str, float] = {}
+        calibration: dict[str, dict[str, Any]] = {}
+        for camera_id in camera_channels:
+            camera = self._hal.cameras[camera_id]
+            exposure_s[camera_id] = float(await camera.props.get_value("exposure_time_ms")) / 1000
+            calibration[camera_id] = await _nominal_calibration(camera)
+        return free_run_outputs(
+            recording,
+            numbers,
+            info=FreeRunPassInfo(
+                plane_spacing_um=free.plane_spacing,
+                dwell_time_ms=free.dwell_time_s * 1000,
+                stage_speed_um_s=planned.speed,
+                scan_axis=volume.scan.axis if volume.scan is not None else scan.axis,
+                scan_direction=1 if planned.end >= planned.start else -1,
+                ttl_source="di" if scan.ttl_line is not None else "virtual",
+                sync=scan.camera_sync,
+                output_frame="stage",
+            ),
+            channels=camera_channels,
+            exposure_s=exposure_s,
+            calibration=calibration,
+        )
+
     async def _await_pass(
         self,
         channels: Mapping[str, Channel],
@@ -3229,6 +3766,7 @@ class Instrument:
         except Exception as error:
             logger.exception("cleanup: stopping signal generators failed")
             errors.append(error)
+        errors.extend(await self._release_held_gates(progress))
         if unfinished and progress is not None:
             errors.extend(await self._abort_pass(progress, scanning_axis))
         try:

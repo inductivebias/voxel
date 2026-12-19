@@ -21,7 +21,7 @@ from pathlib import Path
 
 import numpy as np
 from cloudpathlib import S3Path
-from numba import jit, prange
+from numba import jit, njit, prange
 from vxlib.vector import UIVec3D, Vec3D
 
 from ome_zarr_writer.array import ArrayWriter
@@ -63,6 +63,19 @@ def deskewed_width(width: int, depth: int, shear_factor: float) -> int:
         raise ValueError(f"shear_factor must be finite, got {shear_factor}")
     max_abs_shift = abs((depth - 1) * float(shear_factor))
     return width + math.ceil(max_abs_shift)
+
+
+@njit(cache=True, inline="always")
+def two_tap(coord: float) -> tuple[int, float, float]:
+    """Taps of 2-tap linear interpolation at fractional `coord`: `(i0, w0, w1)` with weight `w0` at
+    `i0 = floor(coord)` and `w1 = coord - i0` at `i0 + 1`.
+
+    Splatting a sample at `coord` with these taps and gathering an output at `coord` from its two
+    neighbours with them are the same linear interpolation.
+    """
+    i0 = math.floor(coord)
+    w1 = coord - i0
+    return i0, 1.0 - w1, w1
 
 
 @jit(nopython=True, parallel=True, cache=True)
@@ -126,8 +139,7 @@ def deskew_slice(
     if plane.ndim != 2:
         raise ValueError(f"Expected 2D plane (Y, X), got {plane.ndim}D with shape {plane.shape}")
     height, width = plane.shape
-    k = math.floor(shift_x)
-    frac = float(shift_x - k)
+    k, _, frac = two_tap(float(shift_x))
     min_width = k + width + (1 if frac > 0.0 else 0)
     if k < 0:
         raise ValueError(f"shift_x must be non-negative, got {shift_x}")
@@ -166,33 +178,44 @@ def deskew_volume(
     return out
 
 
-def _physical_anchor(meta: OmeZarrDataset) -> Vec3D:
-    """Compose the L0 CZYX transform; reject geometry the X-only resampler cannot preserve."""
+def l0_physical_matrix(meta: OmeZarrDataset) -> np.ndarray:
+    """Compose the L0 CZYX index-to-physical transform as a 5 x 5 homogeneous matrix.
+
+    Raises:
+        ValueError: if the dataset is not single-channel CZYX with inline scale, translation, and
+            affine transforms on L0 (path 0).
+    """
     multiscales = meta.group.attributes.ome.multiscales
     if not multiscales:
-        raise ValueError("Deskewing requires multiscales geometry")
+        raise ValueError("Dataset has no multiscales geometry")
     shape = meta.arrays[ScaleLevel.L0].shape
     if len(shape) != 4 or shape[0] != 1 or [str(axis.name) for axis in multiscales[0].axes] != ["c", "z", "y", "x"]:
-        raise ValueError("Deskewing currently requires a single-channel CZYX dataset")
+        raise ValueError("Only single-channel CZYX datasets are supported")
     if multiscales[0].datasets[0].path != "0":
-        raise ValueError("Deskewing requires L0 (path 0) as the first resolution level")
+        raise ValueError("L0 (path 0) must be the first resolution level")
     matrix = np.eye(5)
     for transform in multiscales[0].datasets[0].sequence.transformations:
         step = np.eye(5)
         if isinstance(transform, ScaleTransform):
             if transform.scale is None or len(transform.scale) != 4:
-                raise ValueError("Deskewing requires an inline CZYX scale")
+                raise ValueError("L0 must have an inline CZYX scale")
             step[np.arange(4), np.arange(4)] = transform.scale
         elif isinstance(transform, TranslationTransform):
             if transform.translation is None or len(transform.translation) != 4:
-                raise ValueError("Deskewing requires an inline CZYX translation")
+                raise ValueError("L0 must have an inline CZYX translation")
             step[:4, 4] = transform.translation
         elif isinstance(transform, AffineTransform):
             affine = np.asarray(transform.affine)
             if affine.shape != (4, 5):
-                raise ValueError("Deskewing requires a CZYX affine transform")
+                raise ValueError("L0 affine must be a CZYX (4 x 5) matrix")
             step[:4, :] = affine
         matrix = step @ matrix
+    return matrix
+
+
+def _physical_anchor(meta: OmeZarrDataset) -> Vec3D:
+    """L0 physical origin; reject geometry the X-only resampler cannot preserve."""
+    matrix = l0_physical_matrix(meta)
     voxel = meta.voxel_size
     supported = np.diag([1.0, voxel.z, voxel.y, voxel.x])
     supported[3, 1] = matrix[3, 1]

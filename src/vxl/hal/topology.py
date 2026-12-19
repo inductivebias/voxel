@@ -163,9 +163,15 @@ class OpticalRouting(RootModel[dict[Annotated[str, identifier("Routing dimension
 class ContinuousScan(FrozenModel):
     """Encoder wiring for continuous line tasks and legacy Z-volume scans.
 
-    ``axis`` identifies the physical stage axis exporting its encoder. The generator divides its edges
-    into camera cycles and the recorder latches exposure positions. Speed is task sampling (or legacy
-    ``z_step``) divided by the profile's ``duration + rest_time``. Default Z preserves legacy behavior.
+    ``axis`` identifies the physical stage axis exporting its encoder. In ``triggered`` mode the generator
+    divides its edges into camera cycles and the recorder latches exposure positions. Speed is task sampling
+    (or legacy ``z_step``) divided by the profile's ``duration + rest_time``. Default Z preserves legacy
+    behavior.
+
+    In ``free_run`` mode, line tasks run their cameras on internal timers and the divided encoder edges
+    only mark plane boundaries (stage TTLs); each line task's ``dwell_time_ms`` sets the speed. Legacy
+    Z volumes, which have no line task, stay triggered. ``ttl_line`` and ``camera_sync`` apply only to
+    free-run line tasks.
     """
 
     axis: Literal["x", "y", "z"] = "z"
@@ -177,6 +183,24 @@ class ContinuousScan(FrozenModel):
     rearm_margin_s: float = Field(default=0.001, ge=0, description="Idle time each cycle needs before the next trigger")
     speed_tolerance: float = Field(
         default=0.05, ge=0, lt=1, description="Fraction by which the axis may run faster than the planned speed"
+    )
+    mode: Literal["triggered", "free_run"] = Field(
+        default="triggered",
+        description="triggered: encoder edges trigger every camera frame; free_run: cameras free-run and "
+        "encoder-derived stage TTLs mark plane boundaries",
+    )
+    ttl_line: str | None = Field(
+        default=None,
+        description="Recorder DI line carrying the divided-encoder stage TTL in free-run mode; "
+        "None records encoder-derived (virtual) TTLs only",
+    )
+    camera_sync: Literal["independent", "camera_1_leads"] = Field(
+        default="independent",
+        description="Free-run camera timing: each camera on its own timer, or camera 1's exposure output "
+        "triggering the others",
+    )
+    stop_on_frame_drop: bool = Field(
+        default=False, description="Free-run only: fail the pass at the first dropped frame instead of recording it"
     )
 
 
@@ -268,7 +292,7 @@ class HardwareTopology(RigConfig, frozen=True):
         if (scan := self.continuous_scan) is None:
             return []
         devices = self.device_uids
-        return [
+        violations = [
             Violation(
                 code="hal.continuous_scan.device_missing",
                 msg=f"Continuous scan {role} '{uid}' is not a configured device.",
@@ -277,6 +301,19 @@ class HardwareTopology(RigConfig, frozen=True):
             for role, uid in (("generator", scan.generator), ("recorder", scan.recorder))
             if uid not in devices
         ]
+        if scan.mode == "free_run" and scan.camera_sync == "camera_1_leads":
+            # An input-triggered generator cannot play a rest cycle after the pass, so the laser gate lines would
+            # stay at their held-high level with only the lasers' software disable between them and emission.
+            # Allow this once the rest levels can be written with a static output task.
+            violations.append(
+                Violation(
+                    code="hal.continuous_scan.camera_sync",
+                    msg="camera_1_leads is not available yet: after the pass the laser gate lines cannot be "
+                    "returned to rest.",
+                    loc=(*loc, "continuous_scan", "camera_sync"),
+                )
+            )
+        return violations
 
     def _stage_violations(self, loc: ViolationLoc) -> list[Violation]:
         devices = self.device_uids

@@ -219,6 +219,33 @@ _cuda_reduce_block = _make_block_reducer(cuda.jit(device=True, fastmath=True))
 
 
 @cuda.jit(fastmath=True)
+def _cuda_mean_bin_kernel(
+    vol_in: Any,
+    vol_out: Any,
+    bin_y: int,
+    bin_x: int,
+    is_int: int,
+    max_val: float,
+) -> None:
+    """Fast scalar-only mean-binning kernel without local-memory scratch arrays."""
+    xo, yo, z = cuda.grid(3)  # type: ignore[misc]
+    z_out, y_out, x_out = vol_out.shape
+    if z >= z_out or yo >= y_out or xo >= x_out:
+        return
+    y0 = yo * bin_y
+    x0 = xo * bin_x
+    acc = 0.0
+    for dy in range(bin_y):
+        for dx in range(bin_x):
+            acc += float(vol_in[z, y0 + dy, x0 + dx])
+    res = acc / float(bin_y * bin_x)
+    if is_int == 1:
+        r = math.floor(res + 0.5)
+        res = 0.0 if r < 0.0 else (max_val if r > max_val else r)  # noqa: FURB136
+    vol_out[z, yo, xo] = res
+
+
+@cuda.jit(fastmath=True)
 def _cuda_prefilter_and_bin_kernel(
     vol_in: Any,
     vol_out: Any,

@@ -11,10 +11,12 @@ from uuid import UUID
 
 from .check import run_check
 from .node import serve as serve_node
+from .resample import run_resample
+from .scout import run_scout
 from .station import import_catalog
 from .station import initialize as initialize_station
 
-_COMMANDS = {"check", "serve", "web", "qt", "node", "station"}
+_COMMANDS = {"check", "serve", "web", "qt", "node", "station", "resample", "scout"}
 _DEFAULT_HOST = "127.0.0.1"
 
 
@@ -49,6 +51,53 @@ def build_parser() -> argparse.ArgumentParser:
         "import-catalog",
         help="import the legacy file catalog into records.sqlite3 without modifying its files",
     )
+
+    resample = commands.add_parser("resample", help="resample a stored free-run pass onto its stage planes")
+    resample.add_argument("pass_dir", type=Path, help="pass directory holding scan.json and the S1 datasets")
+    resample.add_argument("--output", "-o", type=Path, help="output directory (default: <pass_dir>/resampled)")
+    resample.add_argument(
+        "--camera", action="append", default=[], dest="cameras", help="camera id to resample (repeatable; default all)"
+    )
+    resample.add_argument(
+        "--frame", choices=["stage", "camera"], dest="output_frame", help="C1 frame (default: the pass's output_frame)"
+    )
+    resample.add_argument(
+        "--angle-deg",
+        type=float,
+        dest="sheet_angle_deg",
+        help="sheet angle to the motion; keeps the S1 shear's direction (default: S1 shear affine)",
+    )
+    resample.add_argument(
+        "--voxel-size", type=float, nargs=2, metavar=("Y", "X"), help="stage-frame C1 row and column size (um)"
+    )
+    resample.add_argument("--cval", type=float, default=0.0, help="value for voxels no exposure observed")
+
+    scout = commands.add_parser("scout", help="run a fast continuous no-Zarr scout and plan a clipped ScanStrip ROI")
+    scout.add_argument("instrument", help="instrument name (under ~/.voxel/instruments) or .voxel directory path")
+    scout.add_argument("--profile", dest="profile_id", help="imaging profile id (default: first profile)")
+    scout.add_argument(
+        "--x", type=float, nargs=2, default=[20000.0, 130000.0], metavar=("START", "END"), help="X range (um)"
+    )
+    scout.add_argument(
+        "--y", type=float, nargs=2, default=[20000.0, 82000.0], metavar=("START", "END"), help="Y range (um)"
+    )
+    scout.add_argument("--y-step", type=float, default=4000.0, help="Y step (um)")
+    scout.add_argument("--coarse-y-step", type=float, default=6000.0, help="Pass 1 coarse Y step (um)")
+    scout.add_argument("--edge-band", type=float, default=5000.0, help="narrow-band half-width around edges (um)")
+    scout.add_argument("--adaptive", action="store_true", dest="adaptive", help="enable 2-pass narrow-band contouring")
+    scout.add_argument("--z", type=float, nargs="+", default=[16000.0, 16620.4], help="coarse Z plane(s) (um)")
+    scout.add_argument("--speed", type=float, default=15000.0, help="X scout speed (um/s)")
+    scout.add_argument("--accel", type=float, default=10000.0, help="X scout acceleration (um/s^2)")
+    scout.add_argument("--snr", type=float, default=8.0, help="tissue SNR threshold")
+    scout.add_argument("--min-delta", type=float, default=5.0, help="minimum p99 - bg counts")
+    scout.add_argument("--min-run", type=int, default=3, help="minimum consecutive tissue samples in X")
+    scout.add_argument(
+        "--no-save-plan", action="store_false", dest="save_plan", help="print ASCII map without writing state.json"
+    )
+    scout.add_argument("--task-id", default="scout-roi", help="task id to save into state.json")
+    scout.add_argument("--spacing", type=float, default=4.0, help="planned ROI X spacing (um)")
+    scout.add_argument("--dwell-ms", type=float, default=2.5, help="planned ROI dwell time (ms)")
+    scout.add_argument("--overview-out", type=Path, help="optional OME-Zarr path for Neuroglancer 3D navigation")
     return parser
 
 
@@ -114,6 +163,44 @@ def run(
         if args.station_command == "import-catalog":
             return import_catalog(output=output, errors=errors)
         raise AssertionError(f"Unhandled station command: {args.station_command}")
+
+    if args.command == "resample":
+        return run_resample(
+            args.pass_dir,
+            output=args.output,
+            cameras=args.cameras,
+            output_frame=args.output_frame,
+            sheet_angle_deg=args.sheet_angle_deg,
+            voxel_size_yx=tuple(args.voxel_size) if args.voxel_size else None,
+            cval=args.cval,
+            stdout=output,
+            stderr=errors,
+        )
+
+    if args.command == "scout":
+        return run_scout(
+            args.instrument,
+            profile_id=args.profile_id,
+            x_range=(args.x[0], args.x[1]),
+            y_range=(args.y[0], args.y[1]),
+            y_step=args.y_step,
+            coarse_y_step=args.coarse_y_step,
+            edge_band=args.edge_band,
+            adaptive=args.adaptive,
+            z_positions=args.z,
+            speed=args.speed,
+            acceleration=args.accel,
+            snr=args.snr,
+            min_delta=args.min_delta,
+            min_run=args.min_run,
+            save_plan=args.save_plan,
+            task_id=args.task_id,
+            spacing=args.spacing,
+            dwell_ms=args.dwell_ms,
+            overview_out=args.overview_out,
+            stdout=output,
+            stderr=errors,
+        )
 
     raise AssertionError(f"Unhandled command: {args.command}")
 

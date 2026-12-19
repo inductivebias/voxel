@@ -1,0 +1,386 @@
+"""Scout overview OME-Zarr discovery and 2D projection rendering for manual stage navigation."""
+
+import datetime
+import json
+from pathlib import Path
+from typing import Any, Literal
+
+import cv2
+import numpy as np
+import tensorstore as ts
+from pydantic import BaseModel, Field
+
+from vxl.instrument.roi_planner import TissueEnvelope
+
+ZProjectionMode = Literal["mean", "max", "slice"]
+
+
+class ScoutBounds(BaseModel):
+    """Physical 2D bounds of a scout overview in stage micrometers."""
+
+    x: float
+    y: float
+    width: float
+    height: float
+
+
+class ScoutRunInfo(BaseModel):
+    """Metadata for a discovered scout overview OME-Zarr store."""
+
+    id: str
+    name: str
+    path: str
+    modified_at: str
+    shape: list[int] = Field(min_length=4, max_length=4)
+    scale: list[float] = Field(min_length=4, max_length=4)
+    translation: list[float] = Field(min_length=4, max_length=4)
+    bounds: ScoutBounds
+    z_positions: list[float]
+
+
+def _extract_transforms(root_meta: dict[str, Any]) -> tuple[list[float], list[float]]:
+    """Extract 4D `[c, z, y, x]` scale and translation from OME-Zarr v0.6 root metadata."""
+    scale = [1.0, 1.0, 1.0, 1.0]
+    translation = [0.0, 0.0, 0.0, 0.0]
+    ome = root_meta.get("attributes", {}).get("ome", {})
+    multiscales = ome.get("multiscales", [])
+    if not multiscales:
+        return scale, translation
+    datasets = multiscales[0].get("datasets", [])
+    if not datasets:
+        return scale, translation
+    for top in datasets[0].get("coordinateTransformations", []):
+        items = top.get("transformations", [top]) if top.get("type") == "sequence" else [top]
+        for tx in items:
+            if tx.get("type") == "scale" and isinstance(tx.get("scale"), list):
+                scale = [float(v) for v in tx["scale"][:4]]
+            elif tx.get("type") == "translation" and isinstance(tx.get("translation"), list):
+                translation = [float(v) for v in tx["translation"][:4]]
+    return scale, translation
+
+
+def _read_scout_run(zarr_dir: Path, run_id: str) -> ScoutRunInfo | None:
+    """Parse OME-Zarr metadata for a single scout overview directory, returning None if invalid."""
+    root_json = zarr_dir / "zarr.json"
+    arr_json = zarr_dir / "0" / "zarr.json"
+    if not root_json.is_file() or not arr_json.is_file():
+        return None
+    try:
+        root_meta = json.loads(root_json.read_text(encoding="utf-8"))
+        arr_meta = json.loads(arr_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+    shape = [int(v) for v in arr_meta.get("shape", [])]
+    if len(shape) != 4:
+        return None
+    scale, translation = _extract_transforms(root_meta)
+    _, n_z, n_y, n_x = shape
+    _, z_step, y_step, x_step = scale
+    _, z0, y0, x0 = translation
+    scout_meta = root_meta.get("attributes", {}).get("voxel_scout", {})
+    raw_zs = scout_meta.get("z_positions_um") if isinstance(scout_meta, dict) else None
+    z_positions = (
+        [float(v) for v in raw_zs]
+        if isinstance(raw_zs, list) and len(raw_zs) > 0
+        else [z0 + i * z_step for i in range(n_z)]
+    )
+    mtime = datetime.datetime.fromtimestamp(arr_json.stat().st_mtime, tz=datetime.UTC).isoformat()
+    return ScoutRunInfo(
+        id=run_id,
+        name=zarr_dir.name.removesuffix(".ome.zarr"),
+        path=str(zarr_dir),
+        modified_at=mtime,
+        shape=shape,
+        scale=scale,
+        translation=translation,
+        bounds=ScoutBounds(
+            x=x0,
+            y=y0,
+            width=float(n_x) * x_step,
+            height=float(n_y) * y_step,
+        ),
+        z_positions=z_positions,
+    )
+
+
+def _candidate_scout_dirs(roots: list[Path]) -> list[Path]:
+    """Return deduplicated `.ome.zarr` scout overview paths sorted newest-first."""
+    seen: dict[Path, Path] = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for pattern in ("scout*.ome.zarr", "scouts/*.ome.zarr"):
+            for match in root.glob(pattern):
+                if match.is_dir():
+                    resolved = match.resolve()
+                    seen.setdefault(resolved, match)
+    return sorted(seen.values(), key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def discover_scouts(roots: list[Path]) -> list[ScoutRunInfo]:
+    """Discover all valid scout overview OME-Zarr stores under ``roots``."""
+    runs: list[ScoutRunInfo] = []
+    used_ids: dict[str, int] = {}
+    for zarr_dir in _candidate_scout_dirs(roots):
+        base_id = zarr_dir.name.removesuffix(".ome.zarr")
+        count = used_ids.get(base_id, 0)
+        used_ids[base_id] = count + 1
+        run_id = base_id if count == 0 else f"{base_id}-{count + 1}"
+        if (info := _read_scout_run(zarr_dir, run_id)) is not None:
+            runs.append(info)
+    return runs
+
+
+def find_scout_path(roots: list[Path], run_id: str) -> Path | None:
+    """Resolve ``run_id`` to its OME-Zarr directory, or None if not found."""
+    for info in discover_scouts(roots):
+        if info.id == run_id:
+            return Path(info.path)
+    return None
+
+
+class ScoutStats(BaseModel):
+    """Intensity statistics for a Z-projected scout overview."""
+
+    min: float
+    max: float
+    p1: float
+    p99: float
+
+
+def _project_scout(zarr_dir: Path, *, z_mode: ZProjectionMode = "mean", z_idx: int = 0) -> np.ndarray:
+    """Load `(1, Z, Y, X)` scout array and project along Z to float32 `(Y, X)`."""
+    store = ts.open(
+        {
+            "driver": "zarr3",
+            "kvstore": {"driver": "file", "path": str(zarr_dir / "0")},
+            "open": True,
+        }
+    ).result()
+    data = np.asarray(store[...].read().result())
+    if data.ndim != 4 or data.shape[0] < 1:
+        raise ValueError(f"Expected 4D (C, Z, Y, X) scout array, got shape {data.shape}")
+    vol = data[0]  # (Z, Y, X)
+
+    if z_mode == "mean":
+        return np.mean(vol, axis=0, dtype=np.float32)
+    if z_mode == "max":
+        return np.max(vol, axis=0).astype(np.float32)
+    if z_mode == "slice":
+        clamped = max(0, min(vol.shape[0] - 1, z_idx))
+        return vol[clamped].astype(np.float32)
+    raise ValueError(f"Unsupported z_mode: {z_mode!r}")
+
+
+def compute_scout_stats(
+    zarr_dir: Path,
+    *,
+    z_mode: ZProjectionMode = "mean",
+    z_idx: int = 0,
+) -> ScoutStats:
+    """Compute min/max and non-zero percentiles for auto-contrast."""
+    proj = _project_scout(zarr_dir, z_mode=z_mode, z_idx=z_idx)
+    nz = proj[proj > 0]
+    sample = nz if nz.size > 0 else proj.ravel()
+    return ScoutStats(
+        min=float(np.min(sample)),
+        max=float(np.max(sample)),
+        p1=float(np.percentile(sample, 1.0)),
+        p99=float(np.percentile(sample, 99.5)),
+    )
+
+
+def render_array_png(
+    proj: np.ndarray,
+    *,
+    max_dim: int = 2048,
+    vmin: float = 0.0,
+    vmax: float = 255.0,
+) -> bytes:
+    """Contrast-stretch a 2D float/uint8 array, downsample to ``max_dim``, and encode PNG."""
+    lo = float(vmin)
+    hi = float(vmax) if vmax > lo else lo + 1e-3
+    scaled = np.clip((proj.astype(np.float32) - lo) / (hi - lo), 0.0, 1.0) * 255.0
+    img_u8 = scaled.astype(np.uint8)
+
+    h, w = img_u8.shape
+    if max_dim > 0 and max(h, w) > max_dim:
+        scale_factor = max_dim / float(max(h, w))
+        new_w = max(1, round(w * scale_factor))
+        new_h = max(1, round(h * scale_factor))
+        img_u8 = cv2.resize(img_u8, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+    ok, buf = cv2.imencode(".png", img_u8)
+    if not ok:
+        raise RuntimeError("Failed to encode scout projection PNG")
+    return buf.tobytes()
+
+
+def render_scout_png(
+    zarr_dir: Path,
+    *,
+    z_mode: ZProjectionMode = "mean",
+    z_idx: int = 0,
+    max_dim: int = 2048,
+    vmin: float = 0.0,
+    vmax: float = 255.0,
+) -> bytes:
+    """Project a `(1, Z, Y, X)` scout OME-Zarr to 2D, downsample to ``max_dim``, and encode PNG."""
+    proj = _project_scout(zarr_dir, z_mode=z_mode, z_idx=z_idx)
+    return render_array_png(proj, max_dim=max_dim, vmin=vmin, vmax=vmax)
+
+
+def compute_tissue_confidence(proj: np.ndarray) -> np.ndarray:
+    """Estimate per-pixel normalized tissue confidence `[0.0, 1.0]` from a 2D projection."""
+    proj_f = proj.astype(np.float32)
+    nz = proj_f[proj_f > 0]
+    if nz.size == 0:
+        return np.zeros_like(proj_f, dtype=np.float32)
+    bg = float(np.percentile(nz, 10.0))
+    mad = float(np.median(np.abs(nz - float(np.median(nz))))) * 1.4826
+    scale = max(8.0 * mad, 8.0)
+    conf = np.clip((proj_f - bg) / scale, 0.0, 1.0)
+    conf[proj_f <= 0] = 0.0
+    return conf.astype(np.float32)
+
+
+def render_array_heatmap_png(
+    proj: np.ndarray,
+    *,
+    confidence: float = 0.35,
+    max_dim: int = 2048,
+) -> bytes:
+    """Render an RGBA PNG tissue-confidence heatmap for pixels with confidence >= ``confidence``."""
+    conf = compute_tissue_confidence(proj)
+    h, w = conf.shape
+    if max_dim > 0 and max(h, w) > max_dim:
+        scale_factor = max_dim / float(max(h, w))
+        new_w = max(1, round(w * scale_factor))
+        new_h = max(1, round(h * scale_factor))
+        conf = cv2.resize(conf, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+    thr = float(np.clip(confidence, 0.0, 1.0))
+    mask = conf >= thr
+    # Colorize with VIRIDIS colormap (BGR -> BGRA for cv2.imencode), transparent below threshold.
+    norm_u8 = np.clip(conf * 255.0, 0, 255).astype(np.uint8)
+    bgr = cv2.applyColorMap(norm_u8, cv2.COLORMAP_VIRIDIS)
+    alpha = np.where(mask, np.clip((0.35 + 0.55 * conf) * 255.0, 0, 230), 0).astype(np.uint8)
+    bgra = np.dstack([bgr, alpha])
+
+    ok, buf = cv2.imencode(".png", bgra)
+    if not ok:
+        raise RuntimeError("Failed to encode scout heatmap PNG")
+    return buf.tobytes()
+
+
+def render_scout_heatmap_png(
+    zarr_dir: Path,
+    *,
+    z_mode: ZProjectionMode = "mean",
+    z_idx: int = 0,
+    confidence: float = 0.35,
+    max_dim: int = 2048,
+) -> bytes:
+    """Project a `(1, Z, Y, X)` scout OME-Zarr and render an RGBA tissue confidence heatmap PNG."""
+    proj = _project_scout(zarr_dir, z_mode=z_mode, z_idx=z_idx)
+    return render_array_heatmap_png(proj, confidence=confidence, max_dim=max_dim)
+
+
+def _apply_envelope_margins(
+    y_positions: list[float],
+    x_bounds: list[tuple[float, float]],
+    z_bounds: list[tuple[float, float]],
+    *,
+    margin_x_um: float,
+    margin_y_um: float,
+    margin_z_um: float,
+    y_step: float,
+) -> TissueEnvelope:
+    """Expand envelope X, Y, and Z bounds by safety margins."""
+    mx = max(0.0, float(margin_x_um))
+    my = max(0.0, float(margin_y_um))
+    mz = max(0.0, float(margin_z_um))
+    step = max(float(y_step), 100.0)
+
+    ys = list(y_positions)
+    xs = [(xl - mx, xr + mx) for xl, xr in x_bounds]
+    zs = [(zl - mz, zr + mz) for zl, zr in z_bounds]
+
+    if my > 0.0 and ys:
+        n_pad = max(1, round(my / step))
+        pre_ys = [ys[0] - k * step for k in range(n_pad, 0, -1)]
+        post_ys = [ys[-1] + k * step for k in range(1, n_pad + 1)]
+        ys = pre_ys + ys + post_ys
+        xs = [xs[0]] * n_pad + xs + [xs[-1]] * n_pad
+        zs = [zs[0]] * n_pad + zs + [zs[-1]] * n_pad
+
+    return TissueEnvelope(
+        y_positions_um=tuple(ys),
+        x_bounds_um=tuple(xs),
+        z_bounds_um=tuple(zs),
+        z_tilt_slope_xz=0.0,
+        z_tilt_slope_yz=0.0,
+    )
+
+
+def envelope_from_overview(
+    zarr_dir: Path,
+    *,
+    confidence: float = 0.20,
+    margin_x_um: float = 0.0,
+    margin_y_um: float = 0.0,
+    margin_z_um: float = 0.0,
+    edits: list[dict[str, Any]] | None = None,
+) -> TissueEnvelope:
+    """Build a ``TissueEnvelope`` from a scout OME-Zarr with confidence, brush/erase edits, and XYZ margins."""
+    info = _read_scout_run(zarr_dir, zarr_dir.name.removesuffix(".ome.zarr"))
+    if info is None:
+        raise ValueError(f"Invalid scout overview at {zarr_dir}")
+
+    _, _, y_step, x_step = info.scale
+    _, _, y0, x0 = info.translation
+    z_min = float(min(info.z_positions)) if info.z_positions else 0.0
+    z_max = float(max(info.z_positions)) if info.z_positions else 0.0
+
+    proj = _project_scout(zarr_dir, z_mode="max", z_idx=0)
+    conf = compute_tissue_confidence(proj)
+    mask_u8 = (conf >= float(np.clip(confidence, 0.0, 1.0))).astype(np.uint8)
+
+    if edits:
+        px_scale = max(min(float(x_step), float(y_step)), 1.0)
+        for ed in edits:
+            ex = float(ed["x"])
+            ey = float(ed["y"])
+            er = float(ed["r"])
+            mode = ed.get("mode", "add")
+            cx = round((ex - x0) / float(x_step))
+            cy = round((ey - y0) / float(y_step))
+            rx = max(1, round(er / px_scale))
+            val = 0 if mode == "erase" else 1
+            cv2.circle(mask_u8, (cx, cy), rx, val, thickness=-1)
+
+    mask = mask_u8 > 0
+    y_positions: list[float] = []
+    x_bounds: list[tuple[float, float]] = []
+    z_bounds: list[tuple[float, float]] = []
+    for iy in range(mask.shape[0]):
+        xs = np.where(mask[iy])[0]
+        if xs.size < 2:
+            continue
+        y_positions.append(y0 + iy * y_step)
+        x_bounds.append((x0 + float(xs[0]) * x_step, x0 + float(xs[-1] + 1) * x_step))
+        z_bounds.append((z_min, z_max))
+
+    if not y_positions:
+        raise ValueError(f"No tissue pixels above confidence {confidence:.2f}")
+
+    return _apply_envelope_margins(
+        y_positions,
+        x_bounds,
+        z_bounds,
+        margin_x_um=margin_x_um,
+        margin_y_um=margin_y_um,
+        margin_z_um=margin_z_um,
+        y_step=y_step,
+    )

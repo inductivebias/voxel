@@ -420,18 +420,16 @@ def _worker_process_and_write_gpu(max_level_value: int, filled_l0: int, batch_id
                         gpu_writer: Any = _WORKER_WRITERS[level]
                         flushed += gpu_writer.write_slice_gpu(setup.channel, z0, d_levels[level][: z1 - z0])
                         written_bytes += gpu_writer.last_written_bytes
-                        gpu_writer.release_device_buffers()
             finally:
                 d_levels.clear()
-                ws.release_device_buffers()
-                release_shared_encoder_device_buffers()
-                flush_gpu_deallocations()
     except Exception as exc:
         if "OUT_OF_MEMORY" not in str(exc) and "OutOfMemory" not in type(exc).__name__:
             raise
         # Outside the GPU slot: redo the batch on the CPU, and route GPU writers through their CPU
         # (tensorstore) writer for the rest of this dataset so the retry cannot OOM on the encoder.
         log.warning("GPU VRAM exhausted during batch processing (%s); falling back to CPU worker", exc)
+        if (ws := _WORKER_GPU_WS.get("ws")) is not None:
+            ws.release_device_buffers()
         release_shared_encoder_device_buffers()
         flush_gpu_deallocations()
         for writer in _WORKER_WRITERS.values():

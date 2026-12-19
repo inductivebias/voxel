@@ -17,7 +17,7 @@
     type TileOrder,
     type XYMode
   } from '$lib/core/model';
-  import { roundScanEnd, scanTimingWarnings } from '$lib/core/model/planning';
+  import { type FreeRunTiming, freeRunTiming, roundScanEnd, scanTimingWarnings } from '$lib/core/model/planning';
   import { prefs } from '$lib/core/prefs';
   import { getSpatialUnit } from '$lib/core/spatial-units';
   import FieldRow from '$lib/features/run/FieldRow.svelte';
@@ -140,6 +140,8 @@
   }
 
   const cameraIds = $derived(instrument ? Object.keys(instrument.hal.detection) : []);
+  /** Free-run instruments set line-scan speed from the dwell time; triggered ones from camera timing. */
+  const freeRun = $derived(instrument?.hal.continuous_scan?.mode === 'free_run');
 
   function cameraSampling(cameraId: string): CameraSamplingYZ | undefined {
     return task?.scan?.camera_sampling_yz?.[cameraId];
@@ -170,6 +172,7 @@
   const suggestedDarkFrames = $derived(Math.max(256, zChunkEdge));
   const acquireDarkFrames = $derived(Boolean(task?.acquire_dark_frames));
   const darkFrameCount = $derived(task?.dark_frame_count ?? suggestedDarkFrames);
+  const save2DImage = $derived(task?.save_2d_image ?? true);
 
   function setDarkFrameCount(count: number, context: EditContext = {}): void {
     patchTask({ dark_frame_count: Math.max(1, Math.min(4096, Math.round(count))) }, context);
@@ -275,6 +278,32 @@
     patchTask({ profiles });
   }
 
+  function profileCameraIds(profileId: string): string[] {
+    const profile = instrument?.imaging.profiles[profileId];
+    if (!instrument || !profile) return [];
+    return [...new Set(profile.channels.map((id) => instrument.imaging.channels[id]?.detection).filter(Boolean))];
+  }
+
+  /** A camera's acquisition rate limit, known only while its profile is applied without divergent settings. */
+  function cameraRateLimit(profileId: string, cameraId: string): number | null {
+    if (!instrument || profileId !== instrument.activeProfileId) return null;
+    const divergence = instrument.divergence.get(cameraId);
+    if (divergence?.roiChanged || divergence?.changed.size) return null;
+    const value = instrument.devices.get(cameraId)?.getProp('acquisition_rate_limit_hz')?.value;
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+  }
+
+  function profileFreeRunTiming(profileId: string): FreeRunTiming | null {
+    const wiring = instrument?.hal.continuous_scan;
+    if (!task?.scan || task.scan.dwell_time_ms == null || !wiring) return null;
+    return freeRunTiming(
+      task.scan.spacing,
+      task.scan.dwell_time_ms,
+      wiring.speed_tolerance,
+      profileCameraIds(profileId).map((cameraId) => ({ cameraId, rateLimitHz: cameraRateLimit(profileId, cameraId) }))
+    );
+  }
+
   function scanPeriod(profileId: string): number | null {
     if (!instrument || !task?.scan) return null;
     const profile = instrument.imaging.profiles[profileId];
@@ -289,14 +318,8 @@
       );
     }
     if (task.scan.camera_rate_fraction === null) return sync.duration + sync.rest_time;
-    if (profileId !== instrument.activeProfileId) return null;
-    const cameraIds = [...new Set(profile.channels.map((id) => instrument.imaging.channels[id].detection))];
-    const limits = cameraIds.map((id) => {
-      const divergence = instrument.divergence.get(id);
-      if (divergence?.roiChanged || divergence?.changed.size) return null;
-      return instrument.devices.get(id)?.getProp('acquisition_rate_limit_hz')?.value;
-    });
-    if (!limits.length || limits.some((v) => typeof v !== 'number' || !Number.isFinite(v) || v <= 0)) return null;
+    const limits = profileCameraIds(profileId).map((id) => cameraRateLimit(profileId, id));
+    if (!limits.length || limits.some((v) => v === null)) return null;
     const tolerance = 1 + wiring.speed_tolerance;
     const rate = (Math.min(...(limits as number[])) * (task.scan.camera_rate_fraction ?? 0.95)) / tolerance;
     return Math.max(1 / rate, (sync.duration + wiring.rearm_margin_s + 1 / sync.sample_rate) * tolerance);
@@ -308,19 +331,13 @@
     const wiring = instrument.hal.continuous_scan;
     const period = scanPeriod(profileId);
     if (!profile || !wiring || period === null) return [];
-    const cameraIds = [
-      ...new Set(profile.channels.map((id) => instrument.imaging.channels[id]?.detection).filter(Boolean))
-    ];
     return scanTimingWarnings(
       period,
       wiring.speed_tolerance,
-      cameraIds.map((id) => {
+      profileCameraIds(profileId).map((id) => {
         const device = instrument.devices.get(id);
         const propExposure = profile.props[id]?.exposure_time_ms;
         const propMode = profile.props[id]?.sensor_mode;
-        const divergence = instrument.divergence.get(id);
-        const canReadRate =
-          profileId === instrument.activeProfileId && !divergence?.roiChanged && !divergence?.changed.size;
         return {
           cameraId: id,
           exposureMs:
@@ -331,9 +348,7 @@
             typeof propMode === 'string'
               ? propMode
               : ((device?.getProp('sensor_mode')?.value as string | undefined) ?? null),
-          rateLimitHz: canReadRate
-            ? ((device?.getProp('acquisition_rate_limit_hz')?.value as number | undefined) ?? null)
-            : null
+          rateLimitHz: cameraRateLimit(profileId, id)
         };
       })
     );
@@ -377,6 +392,87 @@
     />
     <span class="pointer-events-none shrink-0 pr-1.5 pl-0.5 font-mono text-fg-muted">{unit.label}</span>
   </div>
+{/snippet}
+
+{#snippet scanSummary(profileId: string, speed: number, timingWarnings: string[], free: FreeRunTiming | null)}
+  {#if task?.scan}
+    {@const scan = task.scan}
+    {@const planes = Math.round((scan.end - scan.start) / scan.spacing)}
+    {@const duration = (scan.end - scan.start) / speed}
+    <div class="text-sm text-fg-muted">
+      <p class="font-medium text-fg">{profileLabel(profileId)}</p>
+      <ul class="mt-1 list-disc space-y-0.5 pl-5 tabular-nums">
+        {#if free}
+          <li>Dwell time: {scan.dwell_time_ms} ms per plane (free-run)</li>
+          {#each free.cameras as { cameraId, framesPerPlane } (cameraId)}
+            <li>
+              {displayName(cameraId)} raw frames per plane: {framesPerPlane === null
+                ? 'available once the profile is applied'
+                : `${framesPerPlane.toFixed(1)} (about ${Math.ceil(framesPerPlane * planes).toLocaleString()} per sweep)`}
+            </li>
+          {/each}
+        {:else}
+          <li>
+            Frame rate: {(speed / scan.spacing).toFixed(2)} Hz ({scan.target_frame_rate_hz != null
+              ? 'targeted framerate'
+              : scan.camera_rate_fraction === null
+                ? 'manual DAQ timing'
+                : 'automatic camera timing'})
+          </li>
+        {/if}
+        <li>{scan.axis.toUpperCase()} stage speed: {speed.toFixed(3)} µm/s</li>
+        <li>{free ? 'Planes' : 'Frames per camera'}: {planes.toLocaleString()}</li>
+        <li>Scan duration{scan.y_stack ? ' per sweep' : ''}: {duration.toFixed(1)} s</li>
+        {#if scan.y_stack || scan.z_stack}
+          <li>Z planes: {planeCount.toLocaleString()}</li>
+          {#if scan.y_stack}<li>
+              Y sweeps: {sweepCount.toLocaleString()} at {scan.y_stack.step} µm steps per Z plane
+            </li>{/if}
+          <li>
+            Total {free ? 'planes' : 'frames per camera'}: {(planes * sweepCount * planeCount).toLocaleString()}
+          </li>
+          <li>
+            Total sweep time: {(duration * sweepCount * planeCount).toFixed(1)} s, plus return travel and Y/Z positioning
+          </li>
+        {/if}
+        <li>
+          Runway per side: {scan.runway_s} s ({formatCoordinate(speed * scan.runway_s)}
+          {unit.label})
+        </li>
+        <li>
+          Total travel: {formatCoordinate(scan.start - speed * scan.runway_s)}–{formatCoordinate(
+            scan.end + speed * scan.runway_s
+          )}
+          {unit.label}
+        </li>
+      </ul>
+      {#if timingWarnings.length}
+        <div
+          class="mt-2 flex items-start gap-2 rounded-md bg-warning-tint px-3 py-2 text-xs text-warning-fg"
+          role="alert"
+        >
+          <TriangleAlert class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+          <ul class="space-y-0.5">
+            {#each timingWarnings as warning (warning)}
+              <li>{warning}</li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
+      <p class="mt-2">
+        {#if free}
+          Cameras free-run at their own rate; exposure stays a camera setting. The axis's top speed and the DI clock's
+          shortest stage pulse are checked at scan start.
+        {:else if scan.target_frame_rate_hz != null}
+          Stage speed is sampling × frame rate. DAQ re-arm limits may reduce the effective rate. Camera exposure timing
+          is checked at scan start; the target is not automatically reduced to the SDK rate.
+        {:else}
+          Automatic timing uses the slower camera with a safety margin and respects DAQ re-arm time. Timing is checked
+          again after applying the profile at scan start.
+        {/if}
+      </p>
+    </div>
+  {/if}
 {/snippet}
 
 {#snippet positionChip(axis: string, value: string)}
@@ -473,21 +569,45 @@
               {/each}
             </FieldRow>
           {/each}
-          <FieldRow label="Targeted framerate">
-            <NumberBox
-              value={task.scan.target_frame_rate_hz ??
-                (scanPeriod(task.profiles[0]) ? 1 / scanPeriod(task.profiles[0])! : 100)}
-              min={0.001}
-              step={0.001}
-              bigStep={1}
-              suffix="Hz"
-              aria-label="Targeted framerate"
-              onEditStart={() => instrument.edits.hold()}
-              onChange={(target_frame_rate_hz, edit) =>
-                updateScan({ target_frame_rate_hz, camera_rate_fraction: null }, edit)}
-              {disabled}
-            />
-          </FieldRow>
+          {#if freeRun}
+            <FieldRow label="Dwell time">
+              <NumberBox
+                value={task.scan.dwell_time_ms ?? undefined}
+                min={0.001}
+                step={0.001}
+                bigStep={1}
+                suffix="ms"
+                aria-label="Dwell time per plane in milliseconds"
+                onEditStart={() => instrument.edits.hold()}
+                onChange={(dwell_time_ms, edit) => updateScan({ dwell_time_ms }, edit)}
+                {disabled}
+              />
+            </FieldRow>
+            <p class="text-xs text-fg-muted">
+              {#if task.scan.dwell_time_ms == null}
+                Required: free-run scans set the stage speed from the time to cross one sampling step.
+              {:else}
+                Time to cross one sampling step; longer dwell gives each plane more light. Stage speed = sampling ÷
+                dwell.
+              {/if}
+            </p>
+          {:else}
+            <FieldRow label="Targeted framerate">
+              <NumberBox
+                value={task.scan.target_frame_rate_hz ??
+                  (scanPeriod(task.profiles[0]) ? 1 / scanPeriod(task.profiles[0])! : 100)}
+                min={0.001}
+                step={0.001}
+                bigStep={1}
+                suffix="Hz"
+                aria-label="Targeted framerate"
+                onEditStart={() => instrument.edits.hold()}
+                onChange={(target_frame_rate_hz, edit) =>
+                  updateScan({ target_frame_rate_hz, camera_rate_fraction: null }, edit)}
+                {disabled}
+              />
+            </FieldRow>
+          {/if}
           {#if task.scan.y_stack}
             <FieldRow label="Y range">
               <StageNumericField
@@ -583,6 +703,7 @@
             {/if}
           {/each}
           {@render darkFramesField()}
+          {@render save2DImageField()}
           <p class="text-sm text-fg-muted">
             {#if task.scan.z_stack}
               Each X end is exclusive. Complete all Y strips at a Z height, then advance Z by the inclusive plane step.
@@ -595,92 +716,26 @@
             {/if}
           </p>
           {#each task.profiles as profileId}
-            {@const sync = Object.values(instrument.imaging.profiles[profileId]?.sync ?? {})[0]}
-            {@const period = scanPeriod(profileId)}
-            {#if sync && period !== null}
-              {@const speed = task.scan.spacing / period}
-              {@const timingWarnings = profileTimingWarnings(profileId)}
-              <div class="text-sm text-fg-muted">
-                <p class="font-medium text-fg">{profileLabel(profileId)}</p>
-                <ul class="mt-1 list-disc space-y-0.5 pl-5 tabular-nums">
-                  <li>
-                    Frame rate: {(1 / period).toFixed(2)} Hz ({task.scan.target_frame_rate_hz != null
-                      ? 'targeted framerate'
-                      : task.scan.camera_rate_fraction === null
-                        ? 'manual DAQ timing'
-                        : 'automatic camera timing'})
-                  </li>
-                  <li>{task.scan.axis.toUpperCase()} stage speed: {speed.toFixed(3)} µm/s</li>
-                  <li>
-                    Frames per camera: {Math.round(
-                      (task.scan.end - task.scan.start) / task.scan.spacing
-                    ).toLocaleString()}
-                  </li>
-                  <li>
-                    Scan duration{task.scan.y_stack ? ' per sweep' : ''}: {(
-                      (task.scan.end - task.scan.start) /
-                      speed
-                    ).toFixed(1)} s
-                  </li>
-                  {#if task.scan.y_stack || task.scan.z_stack}
-                    <li>Z planes: {planeCount.toLocaleString()}</li>
-                    {#if task.scan.y_stack}<li>
-                        Y sweeps: {sweepCount.toLocaleString()} at {task.scan.y_stack.step} µm steps per Z plane
-                      </li>{/if}
-                    <li>
-                      Total frames per camera: {(
-                        Math.round((task.scan.end - task.scan.start) / task.scan.spacing) *
-                        sweepCount *
-                        planeCount
-                      ).toLocaleString()}
-                    </li>
-                    <li>
-                      Total sweep time: {(
-                        ((task.scan.end - task.scan.start) / speed) *
-                        sweepCount *
-                        planeCount
-                      ).toFixed(1)} s, plus return travel and Y/Z positioning
-                    </li>
-                  {/if}
-                  <li>
-                    Runway per side: {task.scan.runway_s} s ({formatCoordinate(speed * task.scan.runway_s)}
-                    {unit.label})
-                  </li>
-                  <li>
-                    Total travel: {formatCoordinate(task.scan.start - speed * task.scan.runway_s)}–{formatCoordinate(
-                      task.scan.end + speed * task.scan.runway_s
-                    )}
-                    {unit.label}
-                  </li>
-                </ul>
-                {#if timingWarnings.length}
-                  <div
-                    class="mt-2 flex items-start gap-2 rounded-md bg-warning-tint px-3 py-2 text-xs text-warning-fg"
-                    role="alert"
-                  >
-                    <TriangleAlert class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-                    <ul class="space-y-0.5">
-                      {#each timingWarnings as warning (warning)}
-                        <li>{warning}</li>
-                      {/each}
-                    </ul>
-                  </div>
-                {/if}
-                <p class="mt-2">
-                  {#if task.scan.target_frame_rate_hz != null}
-                    Stage speed is sampling × frame rate. DAQ re-arm limits may reduce the effective rate. Camera
-                    exposure timing is checked at scan start; the target is not automatically reduced to the SDK rate.
-                  {:else}
-                    Automatic timing uses the slower camera with a safety margin and respects DAQ re-arm time. Timing is
-                    checked again after applying the profile at scan start.
-                  {/if}
+            {#if freeRun}
+              {@const timing = profileFreeRunTiming(profileId)}
+              {#if timing}
+                {@render scanSummary(profileId, timing.speed, timing.warnings, timing)}
+              {:else}
+                <p class="text-sm text-fg-muted">
+                  {profileLabel(profileId)}: enter a dwell time to see the stage speed and raw frames per plane.
                 </p>
-              </div>
+              {/if}
             {:else}
-              <p class="text-sm text-fg-muted">
-                {profileLabel(profileId)}: automatic timing will be calculated after the profile is applied and camera
-                timing is available. Exposure, sensor mode, ROI and binning determine the rate.
-              </p>
+              {@const sync = Object.values(instrument.imaging.profiles[profileId]?.sync ?? {})[0]}
+              {@const period = scanPeriod(profileId)}
+              {#if sync && period !== null}
+                {@render scanSummary(profileId, task.scan.spacing / period, profileTimingWarnings(profileId), null)}
+              {:else}
+                <p class="text-sm text-fg-muted">
+                  {profileLabel(profileId)}: automatic timing will be calculated after the profile is applied and camera
+                  timing is available. Exposure, sensor mode, ROI and binning determine the rate.
+                </p>
+              {/if}
             {/if}
           {/each}
         </div>
@@ -985,9 +1040,19 @@
             />
           </FieldRow>
           {@render darkFramesField()}
+          {@render save2DImageField()}
         </div>
       </Section>
     {/if}
+
+    {#snippet save2DImageField()}
+      <FieldRow label="2D Overview">
+        <label class="flex h-ui-sm items-center gap-2 text-sm whitespace-nowrap text-fg">
+          <Checkbox value={save2DImage} onChange={(checked) => patchTask({ save_2d_image: checked })} {disabled} />
+          Save 2D image
+        </label>
+      </FieldRow>
+    {/snippet}
 
     {#snippet darkFramesField()}
       {@const chunks = suggestedDarkFrames / zChunkEdge}

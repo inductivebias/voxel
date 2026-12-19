@@ -20,3 +20,6 @@ notes
 
 # web/station build
 src/vxl/web/static/
+
+# hypothesis example database
+.hypothesis/

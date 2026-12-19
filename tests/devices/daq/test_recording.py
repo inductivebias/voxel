@@ -6,6 +6,8 @@ from pydantic import ValidationError
 
 from rigup import DeviceConfig, Rig, RigConfig
 from vxl.devices.daq.recording import (
+    FreeRunArm,
+    FreeRunRecording,
     PassAssociator,
     PositionRecorderHandle,
     RecordedPass,
@@ -16,6 +18,17 @@ from vxl.devices.daq.recording import (
 RATE_HZ = 1000.0
 MOTION = 50
 REQUEST = RecorderArm(origin=10.0, edge_spacing=0.02, frames=4, spacing=0.1, first_exposure=(10.06, 10.1), speed=1.0)
+FREE_RUN_REQUEST = FreeRunArm(
+    origin=10.0,
+    edge_spacing=0.02,
+    speed=1.0,
+    plane_spacing=0.1,
+    first_boundary=10.1,
+    n_planes=3,
+    max_frames={"camera_a": 100, "camera_b": 100},
+    expose_out_s={"camera_a": 0.001, "camera_b": 0.001},
+    max_trace_entries=10_000,
+)
 
 
 def _ideal_pass(request: RecorderArm = REQUEST, samples: int = 600):
@@ -248,6 +261,9 @@ async def test_position_recorder_handle_round_trip_through_rig():
             devices={
                 "recorder": DeviceConfig(target=target, init={"markers": markers, "filter_us": 1.0}),
                 "lossy": DeviceConfig(target=target, init={"markers": markers, "missing_frames": {"camera_b": [0]}}),
+                "free_run": DeviceConfig(
+                    target=target, init={"markers": markers, "frame_period_s": {"camera_a": 0.01, "camera_b": 0.01}}
+                ),
             }
         )
     )
@@ -259,6 +275,7 @@ async def test_position_recorder_handle_round_trip_through_rig():
         assert await recorder.get_markers() == markers
         assert await recorder.get_encoder_a() == "pfi1"
         assert await recorder.get_filter_s() == pytest.approx(1e-6)
+        assert await recorder.get_sample_rate_hz() == pytest.approx(10_000.0)
         assert await recorder.get_state() == "idle"
 
         await recorder.arm(REQUEST)
@@ -272,6 +289,15 @@ async def test_position_recorder_handle_round_trip_through_rig():
         await recorder.arm(REQUEST)
         await recorder.abort()
         assert await recorder.get_state() == "idle"
+
+        free_run = PositionRecorderHandle.wrap(rig.devices["free_run"])
+        await free_run.arm_free_run(FREE_RUN_REQUEST)
+        await free_run.mark_motion()
+        recording = await free_run.finish_free_run(timeout_s=1.0)
+        assert isinstance(recording, FreeRunRecording)
+        assert recording.errors == []
+        assert len(recording.virtual_ttl_s) == FREE_RUN_REQUEST.n_planes + 1
+        assert set(recording.exposure_s) == {"camera_a", "camera_b"}
 
         lossy = PositionRecorderHandle.wrap(rig.devices["lossy"])
         await lossy.arm(REQUEST)

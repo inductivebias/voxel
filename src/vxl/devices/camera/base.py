@@ -169,6 +169,18 @@ class SnapshotFrameInfo(FrozenModel):
     saved_path: str | None = None
 
 
+class FrameNumbers(FrozenModel):
+    """The camera's number for each frame of the open stack, in stack (z) order.
+
+    ``source`` is ``"camera"`` when the driver reports the camera's own counter, which skips
+    exposures the host never received, and ``"delivery"`` when it cannot, in which case the
+    numbers only count delivered frames and cannot reveal drops.
+    """
+
+    numbers: list[int]
+    source: Literal["camera", "delivery"]
+
+
 class CaptureState(StrEnum):
     IDLE = "IDLE"
     COLLECTING = "COLLECTING"
@@ -190,6 +202,9 @@ class CameraController(DeviceController["Camera"]):
         self._mode = CameraMode.IDLE
         self._preview_task: asyncio.Task | None = None
         self._frame_idx = 0
+        self._frame_numbers: list[int] = []
+        self._frame_numbers_reported = True
+        self._stop_requested = False
         self._previewer = PreviewGenerator(sink=self._on_preview_frame, uid=device.uid)
         self._writer: OMEZarrWriter | None = None
         self._task: asyncio.Task[None] | None = None
@@ -533,6 +548,8 @@ class CameraController(DeviceController["Camera"]):
 
         self._mode = CameraMode.ACQUISITION
         self._frame_idx = 0
+        self._frame_numbers = []
+        self._frame_numbers_reported = True
         self._previewer.reset_stream()
         self._task = None
         self._task_kind = None
@@ -756,6 +773,7 @@ class CameraController(DeviceController["Camera"]):
         if self._task is not None and not self._task.done():
             raise RuntimeError("Capture task already in progress.")
         writer = self._writer
+        self._stop_requested = False
         await self._run_sync(writer.wait_ready)
         await self._run_sync(
             lambda: self.device.start(
@@ -765,11 +783,25 @@ class CameraController(DeviceController["Camera"]):
         self._task = asyncio.create_task(self._collect_batch(num_frames, writer))
         self._task_kind = "batch"
 
+    @describe(label="Stop Batch")
+    async def stop_batch(self) -> None:
+        """End the running batch after the frame in progress; ``capture_state`` then reaches ``DONE``.
+
+        For a camera on its internal trigger, whose frame count is a bound rather than a plan.
+        """
+        self._stop_requested = True
+
     async def _collect_batch(self, num_frames: int, writer: OMEZarrWriter) -> None:
-        """Grab ``num_frames`` frames into the writer, then stop the camera."""
+        """Grab up to ``num_frames`` frames into the writer, then stop the camera."""
         try:
             for _ in range(num_frames):
-                frame = await self._capture_into_writer(writer)
+                if self._stop_requested:
+                    break
+                frame, number = await self._capture_into_writer(writer)
+                if number is None:
+                    self._frame_numbers_reported = False
+                    number = self._frame_idx + 1
+                self._frame_numbers.append(number)
                 try:
                     self._previewer.submit_frame(frame, self._frame_idx, valid_bits=self._valid_bits())
                 except Exception:
@@ -779,13 +811,17 @@ class CameraController(DeviceController["Camera"]):
         finally:
             await self._run_sync(self.device.stop)
 
-    async def _capture_into_writer(self, writer: OMEZarrWriter) -> FrameLease:
-        """Fill and commit one writer frame as one serialized, cancellation-safe device transaction."""
+    async def _capture_into_writer(self, writer: OMEZarrWriter) -> tuple[FrameLease, int | None]:
+        """Fill and commit one writer frame as one serialized, cancellation-safe device transaction.
 
-        def _grab() -> FrameLease:
+        Returns the frame and the camera's number for it.
+        """
+
+        def _grab() -> tuple[FrameLease, int | None]:
             with writer.new_frame() as frame:
                 self.device.grab_frame(out=frame)
-            return writer.latest_frame()
+                number = self.device.last_frame_number
+            return writer.latest_frame(), number
 
         task = asyncio.create_task(self._run_sync(_grab))
         try:
@@ -794,7 +830,7 @@ class CameraController(DeviceController["Camera"]):
             # run_in_executor work cannot be stopped once running. Wait for the transaction to settle so
             # its destination is not reused mid-write, then release a committed frame nobody will consume.
             with suppress(Exception):
-                frame = await task
+                frame, _ = await task
                 frame.close()
             raise
 
@@ -802,6 +838,19 @@ class CameraController(DeviceController["Camera"]):
     async def captured_frames(self) -> int:
         """Frames collected in the current stack; reads memory without querying camera hardware."""
         return self._frame_idx
+
+    @describe(label="Frame Numbers")
+    async def frame_numbers(self) -> FrameNumbers:
+        """The camera's number for each frame collected in the current stack."""
+        source = "camera" if self._frame_numbers_reported else "delivery"
+        return FrameNumbers(numbers=list(self._frame_numbers), source=source)
+
+    @describe(label="Dropped Frames")
+    async def dropped_frames(self) -> int:
+        """Exposures the camera numbered but never delivered in the current stack, up to the last delivered."""
+        if not self._frame_numbers:
+            return 0
+        return self._frame_numbers[-1] - len(self._frame_numbers)
 
     @describe(label="Capture State")
     async def capture_state(self) -> CaptureState:
@@ -1136,6 +1185,15 @@ class Camera(Device):
     @abstractmethod
     def _grab_frame(self, out: np.ndarray) -> None:
         """Driver primitive that fills a validated destination completely or raises."""
+
+    @property
+    def last_frame_number(self) -> int | None:
+        """The camera's own number for the frame the last ``grab_frame`` returned.
+
+        1 for the first exposure after ``start``; exposures the host never received keep their
+        numbers, so a gap is a dropped frame. None when the driver cannot report it.
+        """
+        return None
 
     @abstractmethod
     def stop(self) -> None:
