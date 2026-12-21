@@ -106,6 +106,22 @@ class WriterSettings(BaseModel):
         default_factory=lambda: os.environ.get("VOXEL_WRITER_GPU", "0").lower() in ("1", "true", "yes"),
         description="Use GPU-accelerated pyramid generation and shard compression when available",
     )
+    live_resample: bool = Field(
+        default=False,
+        description="Resample free-run S1 stacks into C1 stage planes right after each pass completes",
+    )
+    keep_sensor_stream: bool = Field(
+        default=False,
+        description="Keep the raw S1 stack under sensor-stream/ after live resampling (off by default)",
+    )
+    sheet_angle_deg: float | None = Field(
+        default=62.0,
+        description="Light-sheet tilt angle in degrees relative to the scan axis for live resampling (62 deg = 28 deg from vertical)",
+    )
+    sheet_axis: Literal["x", "y"] = Field(
+        default="y",
+        description="Camera sensor axis tilted along the scan motion for live resampling",
+    )
 
     @property
     def chunk_shape(self) -> UIVec3D:

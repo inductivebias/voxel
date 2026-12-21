@@ -68,9 +68,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="sheet angle to the motion; keeps the S1 shear's direction (default: S1 shear affine)",
     )
     resample.add_argument(
+        "--sheet-axis",
+        choices=["x", "y"],
+        default="x",
+        help="camera sensor axis tilted along the scan motion when --angle-deg is set (default: x)",
+    )
+    resample.add_argument(
         "--voxel-size", type=float, nargs=2, metavar=("Y", "X"), help="stage-frame C1 row and column size (um)"
     )
     resample.add_argument("--cval", type=float, default=0.0, help="value for voxels no exposure observed")
+    resample.add_argument("--gpu", action="store_true", help="accelerate resampling on CUDA GPU")
 
     scout = commands.add_parser("scout", help="run a fast continuous no-Zarr scout and plan a clipped ScanStrip ROI")
     scout.add_argument("instrument", help="instrument name (under ~/.voxel/instruments) or .voxel directory path")
@@ -171,8 +178,10 @@ def run(
             cameras=args.cameras,
             output_frame=args.output_frame,
             sheet_angle_deg=args.sheet_angle_deg,
+            sheet_axis=args.sheet_axis,
             voxel_size_yx=tuple(args.voxel_size) if args.voxel_size else None,
             cval=args.cval,
+            use_gpu=args.gpu,
             stdout=output,
             stderr=errors,
         )

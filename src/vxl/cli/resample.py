@@ -16,7 +16,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
 
 import numpy as np
 from ome_zarr_writer import Local
@@ -139,7 +139,7 @@ def load_free_run_pass(directory: Path) -> FreeRunPass:
             calibration_source=str(calibration.get("source", "nominal")),
         )
     model = time_model(ttl_s, arrays.get("encoder_t_s"), arrays.get("encoder_um"), direction=direction)
-    scan_axis = str(record.get("line_scan", {}).get("axis") or free_run.get("scan_axis") or "z")
+    scan_axis = str((record.get("line_scan") or {}).get("axis") or free_run.get("scan_axis") or "z")
     return FreeRunPass(directory=directory, free_run=free_run, time_model=model, cameras=cameras, scan_axis=scan_axis)
 
 
@@ -162,8 +162,11 @@ def resample_pass(
     cameras: Sequence[str] = (),
     output_frame: OutputFrame | None = None,
     sheet_angle_deg: float | None = None,
+    sheet_axis: Literal["x", "y"] = "x",
     voxel_size_yx: tuple[float, float] | None = None,
     cval: float = 0.0,
+    use_gpu: bool = False,
+    source_dir: Path | None = None,
     stdout: TextIO,
 ) -> list[Path]:
     """Resample every (or each named) camera of a free-run pass; return the C1 dataset paths.
@@ -188,8 +191,9 @@ def resample_pass(
             line_time_s=camera.line_time_s,
             readout_order=camera.readout_order,
         )
-        source = directory / f"{camera.channel}.ome.zarr"
+        source = (source_dir or directory) / f"{camera.channel}.ome.zarr"
         save_2d = bool(scan.free_run.get("save_2d_image", True))
+        scan_dir: Literal[1, -1] = -1 if int(scan.free_run.get("scan_direction", 1)) == -1 else 1
         result = resample_dataset(
             source,
             Local(target=out_dir / camera.channel),
@@ -198,8 +202,11 @@ def resample_pass(
             plane_spacing=scan.plane_spacing_um,
             output_frame=frame,
             sheet_angle_deg=sheet_angle_deg,
+            sheet_axis=sheet_axis,
+            scan_direction=scan_dir,
             voxel_size_yx=voxel_size_yx,
             cval=cval,
+            use_gpu=use_gpu,
             image_2d_storage=Local(target=out_dir / f"{camera.channel}.2d") if save_2d else None,
             overview_storage=Local(target=out_dir / f"{camera.channel}.overview") if save_2d else None,
             overview_pixel_um=1.0,
@@ -268,8 +275,10 @@ def run_resample(
     cameras: Sequence[str],
     output_frame: OutputFrame | None,
     sheet_angle_deg: float | None,
+    sheet_axis: Literal["x", "y"] = "x",
     voxel_size_yx: tuple[float, float] | None,
     cval: float,
+    use_gpu: bool = False,
     stdout: TextIO,
     stderr: TextIO,
 ) -> int:
@@ -284,8 +293,10 @@ def run_resample(
             cameras=cameras,
             output_frame=output_frame,
             sheet_angle_deg=sheet_angle_deg,
+            sheet_axis=sheet_axis,
             voxel_size_yx=voxel_size_yx,
             cval=cval,
+            use_gpu=use_gpu,
             stdout=stdout,
         )
     except (OSError, ValueError, KeyError) as error:
