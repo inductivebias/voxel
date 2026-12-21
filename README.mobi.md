@@ -378,6 +378,127 @@ Failed continuous passes can retain `scan_failure.json`. Diagnostic continue-on-
 also write acquisition-level `diagnostics.json`. Operational journals live in the station's
 SQLite records and are associated with acquisition windows; they are not a per-frame power log.
 
+`manifest.json` also names what was imaged and what was stored, for tools that follow an image
+through later processing. Its `tracker` object holds:
+
+- `subject_id`: the Run page's **Subject ID** made ID-safe (surrounding whitespace dropped, each
+  run of characters outside `A-Z a-z 0-9 . _ -` turned into `-`, cut to 200 characters). An entry
+  with no letter or digit counts as missing and becomes `unknown-<UTC time>-<12 random hex>`; it
+  does not block the run, and the Run page warns before the start.
+- `entered_subject_id`: the entry as typed, present only when it is not what was recorded.
+- `section`: the optional **Section** text naming the physical slab.
+- `acquisition_id`: `acq-<UTC start time>-<first 12 hex of the acquisition UUID>`, set when the
+  run starts.
+
+Each dataset entry of a volume has an `image_id` (`img-<UTC time>-<12 random hex>`), minted when
+its stack is opened. A naming convention for subjects, which Voxel does not check: a species code
+(`hu` human, `mu` mouse, `unk` unknown, `test` test) followed by a counter, for example `mu0042`.
+
+Every acquired dataset holds `tform/voxel/acquisition.json`, so the facts travel with the pixels
+wherever the dataset is copied. The camera's node writes it once, when the stack closes and its
+frame count is final, and never changes it; if it cannot be written the volume fails. It names
+the dataset (`image_id`, `acquisition_id`, `volume`), the camera (`id`, `serial`, `model`,
+`sensor_shape_yx`), `image_axes_to_stage` (the stage axis each of the dataset's `z`, `y`, `x` axes
+follows; `null` unless the detection path has a calibrated `acquisition_geometry`), the stored
+`dtype`, the running `software`, and `steps`: every step from the sensor to the stored array, in
+the order applied.
+
+| Step | Records |
+| --- | --- |
+| `sensor_region` | The region the camera applied: `offset_yx`, `shape_yx` in unbinned sensor pixels |
+| `camera_binning` | `factor_yx`; rows and columns that do not fill a bin are dropped |
+| `camera_mode` | `readout`, `readout_order`, `sensor_mode`, `readout_time_ms`, `exposure_time_ms`, and `line_time_s`, the time per **sensor** row (the camera's own figure, else readout time / region rows) |
+| `frames_to_planes` | Plane `i` is the `i`-th delivered frame; `frame_number_source` (`camera` or `delivery`), `first_frame_number`, `frame_count`, and `dropped_frames_in` (the pass's `scan_events.npz`, relative to the record; `null` outside free-run) |
+| `prefilter` | Only when a software pre-filter is on: `name`, kernel `size`, `sigma` (Gaussian-weighted kernels), `add` (high-pass offset) |
+| `software_binning` | `factor_yx`, `mode`, that trailing rows and columns are dropped, and the `rounding` and `clip` that end software processing (`null` when frames are stored as delivered) |
+
+A value the camera does not report is `null`. Dark-frame stacks get no record. In `scan.json`, each
+camera's `calibration.line_time_s` is the time per **stored** row, which is what `vxl resample`
+applies, and `calibration.sources` says whether `delta_s`, `line_time_s`, `readout_order` and the
+frame end times are `nominal`, `reported` or `measured`. All are nominal today: no camera is asked
+for its readout order, which is taken to be `top_down`.
+
+`vxl resample` writes `tform/voxel/resample.json` inside each dataset it makes. It holds everything
+`<channel>.resample.json` beside the dataset does, with paths given relative to the record (links
+are followed first, so they open from the folder the record is really in), and
+adds: the new dataset's `image_id` and the `input_image_id` of the dataset it read (from that
+dataset's `tform/voxel/acquisition.json`; `null`, with a note on the console, when it has none);
+`time_model`, an object here: which TTLs defined the planes, `encoder_trace` or
+`ttl_piecewise_linear` for the times between them, and the events file; `scan_direction` (`1` or
+`-1` as the pass states it, `null` when it does not); `row_timing`;
+`camera_frame_mapping` and `stage_frame_mapping`, the 4 x 4 matrices of both output frames, with
+`output_frame` naming the one used; `resampling` (how a voxel was filled, and the fill value);
+`output_grid` (shape, voxel size, origin, shear and data type as written); and the Voxel version
+and commit. Each matrix takes an acquired pixel `(row, column, Z', 1)`, where Z' is the fractional
+plane the stage was at, to its place along the motion in planes and its fractional row and column
+in the output; `first_plane` is the plane the output's first plane holds. `output_grid.origin_um`
+is the position of the first voxel before the shear is applied, as in the dataset's own
+`zarr.json`. A stage-frame matrix is `null` only for a sheet that lies along the motion and so has
+no stage frame. An acquisition record that is there but cannot be read, on any selected camera,
+stops the command before it writes anything.
+
+A resampled dataset's planes are in the order they were acquired, counted up from the acquired
+dataset's `z` origin, and the acquisition puts that origin at the low end of the scan window
+whichever way the pass runs. For `scan_direction` `-1` the pass starts at the high end, so
+`output_grid`, like the `zarr.json` of the acquired and the resampled dataset, is mirrored along
+the scan axis: its first plane is the one acquired furthest from its origin. None of these is
+corrected. The pictures' records below give true positions.
+
+These records are written once and not changed. `vxl resample` writes a camera's outputs (the
+resampled dataset, its two pictures, `<channel>.coverage.npz` and `<channel>.resample.json`) in a
+staging folder inside the output directory, `.resample-staging-<random>`, and moves them into place
+only when all of them are complete. The folder is removed when the run ends, whether it succeeded
+or failed, so a failed run leaves nothing half-made; a process that is killed can leave the folder
+behind, and it is safe to delete. Without `--overwrite` the command refuses to start when any of a selected
+camera's three datasets is already there, and it checks every selected camera before writing
+anything, so a refused run changes nothing. With `--overwrite`, a camera's earlier outputs stay
+exactly as they were until its new ones are complete. They are then removed entirely, with
+everything any tool put inside them, as the new ones take their place: a dataset written again is a
+new image with a new `image_id`, and no record of the earlier image stays inside it. If a camera
+fails, its earlier outputs are untouched and the cameras before it stay replaced.
+
+Whatever the flag, the command refuses an output directory that would put an output on, inside or
+around anything the pass reads (`scan.json`, the events file, an acquired dataset), and a pass
+whose channel is not a plain name of letters, digits, `_` and `-`.
+
+The 2D pictures `vxl resample` makes (`<channel>.2d.ome.zarr` and `<channel>.overview.ome.zarr`,
+the mean of the resampled dataset along one axis, at its pixel size and at 1 µm pixels) get no
+`image_id`. Each holds a lighter record, `tform/voxel/tform_track.json`: the acquisition and the
+resampled dataset it came from (`derived_from`, with the path to that dataset's record), how it
+was made (`how`), and where its pixels sit (`position`). `pixel_to_um` gives a pixel's `z`, `y` and
+`x` position as `a * row + b * column + c`, one row of the matrix per axis; `stage_axes` names the
+stage axis of each row, or is `null` when the acquisition record does not name them. A pixel is
+placed at the average position of the voxels it was averaged from, so in a sheared dataset it
+follows the tilt of the run it averages, and the overview's map includes the shift that resampling
+to larger pixels from the same edge causes. `averaged_um` is how far those voxels extend along each
+axis. The pictures' own `zarr.json` is unchanged and includes none of this; use `pixel_to_um` for
+positions.
+
+`position.frame` says what the rows of `pixel_to_um` measure. For `stage`, each row is micrometres
+along the stage axis named for it. For `camera`, the rows are the resampled dataset's own sheared
+coordinates: `z` is the position along the scan axis, but `y` and `x` follow the sensor's rows and
+columns, moved by the shear times `z`. They are not positions along the other two stage axes.
+
+`position.scan_direction` is `1` or `-1` as the pass states it, `null` when it does not. For `-1`
+the datasets' own grids are mirrored along the scan axis, as described above, and what
+`pixel_to_um` gives depends on `stage_axes`:
+
+- With `stage_axes` named, `pixel_to_um` gives the true positions. The scan-axis row runs down as
+  the planes go on (for a picture of an X scan, along its columns), and in a camera-frame dataset
+  the shear follows the true position. Do not mix these with positions from any `zarr.json` of the
+  same pass, which are mirrored.
+- With `stage_axes` `null`, nothing says the dataset's coordinates are the stage's. `pixel_to_um`
+  is then the dataset's own grid, in the order the planes were acquired: against the stage axis,
+  from an origin that is not a stage position. A reader who needs stage positions must take them
+  from the pass: plane boundary `k` is where the encoder trace in `scan_events.npz` was at
+  `ttl_s[k]`, in the stage axis's own units.
+
+A stage-frame dataset of a reverse pass with a tilted sheet is not fully straightened. `vxl
+resample` applies the acquired dataset's shear along the direction of travel, which is the wrong
+way round for such a pass, so each voxel sits off along the scan axis by twice its pixel's offset
+along the motion. `pixel_to_um` includes this, which is why its scan-axis row then also depends on
+the picture's other index. The dataset's pixels are not corrected.
+
 New acquisitions additionally write `laser_power.jsonl` alongside `manifest.json`. The first
 JSON line describes the schema, acquisition ID, clocks and fields. Subsequent sample lines
 contain a laser ID, fresh source-reported power (`source_power_mw`, mW), reference setpoint,
