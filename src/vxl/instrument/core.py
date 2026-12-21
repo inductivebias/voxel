@@ -2707,6 +2707,9 @@ class Instrument:
         channel_ids: Sequence[str],
     ) -> None:
         if planned is not None and planned.free_run is not None and self._store.value.output.live_resample:
+            if self._store.value.output.use_gpu:
+                # Release camera writer rings (up to ~19 GB VRAM with 16 GPU slots) before CUDA resampling.
+                await asyncio.gather(*(cam.release_writer() for cam in self._hal.cameras.values()), return_exceptions=True)
             await asyncio.to_thread(self._finalize_live_resample, manifest, subpath, channel_ids)
 
     def _finalize_live_resample(
