@@ -15,13 +15,23 @@ follow an image through later processing: C1's own image ID and S1's (read from
 ``tform/voxel/acquisition.json`` inside S1), which TTLs and time model placed the planes, the row timing,
 the matrix of each output frame, how voxels were filled, and the grid written. Its paths are relative to
 itself, so C1 can move together with its pass.
+
+A camera's outputs are written in a staging folder inside the output directory and moved into place only
+when all of them are complete, so a run that fails leaves none of them half-made. The run refuses to start
+if a dataset of a selected camera is already there, unless ``--overwrite`` is given. Then a camera's earlier
+outputs stay whole until its new ones are complete, and are removed entirely as the new ones take their
+place, with everything any tool put inside them: a dataset written again is a new image, with a new image ID.
+An output directory that would put an output on, inside or around something the pass reads is always refused.
 """
 
 import datetime
 import json
 import math
 import os
+import secrets
+import shutil
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TextIO
@@ -42,13 +52,13 @@ from ome_zarr_writer.resample import (
 from vxl_records import new_image_id
 from vxl_records.tform import ACQUISITION_RECORD, RESAMPLE_RECORD
 from vxl_records.tform.resample import resample_record
+from vxlib.schema import check_identifier
 
 from vxl._utils.files import write_whole
 from vxl._utils.software import software_version
 
 _DEFAULT_OUTPUT = "resampled"
-# The fields of ``<channel>.resample.json`` that hold paths. The record inside C1 gives them relative to itself.
-_PATH_FIELDS = ("source", "image_2d", "overview", "scan_json")
+_STAGING_PREFIX = ".resample-staging-"
 
 
 @dataclass(frozen=True)
@@ -126,7 +136,8 @@ def load_free_run_pass(directory: Path) -> FreeRunPass:
     """Read ``scan.json`` and its events file from a free-run pass directory.
 
     Raises:
-        ValueError: if the pass is not a free-run pass or its files disagree.
+        ValueError: if the pass is not a free-run pass, its files disagree, or a camera's channel is not a
+            plain name of letters, digits, ``_`` and ``-``.
     """
     record = json.loads((directory / "scan.json").read_text(encoding="utf-8"))
     if record.get("mode") != "free_run":
@@ -157,7 +168,10 @@ def load_free_run_pass(directory: Path) -> FreeRunPass:
             )
         cameras[camera_id] = CameraEvents(
             camera_id=camera_id,
-            channel=str(_required(entry, "channel", f"camera {camera_id!r}")),
+            # The channel names the datasets read and written, so it must not be able to leave their folders.
+            channel=check_identifier(
+                str(_required(entry, "channel", f"camera {camera_id!r}")), f"Camera {camera_id!r}: channel"
+            ),
             frame_start_s=start,
             frame_end_s=end,
             frame_number=array("frame_number"),
@@ -220,16 +234,81 @@ def _planes_shorter_than_exposure(ttl_s: np.ndarray, camera: CameraEvents) -> li
     return [int(k) for k in np.flatnonzero(np.diff(ttl_s) < np.nanmedian(exposures))]
 
 
-def _relative_to(record: Path, path: Path) -> str:
-    """``path`` as the record file ``record`` names it: relative to the record, so both can move together.
+@dataclass(frozen=True)
+class _Outputs:
+    """The names of what one camera's resample puts in the output directory."""
 
-    Links are followed first. A path worked out from the names alone would not open from the folder the
-    record is really in when a link on the way stands for a folder at another depth.
+    c1: str
+    image_2d: str
+    overview: str
+    coverage: str
+    beside: str
+
+    @classmethod
+    def of(cls, channel: str) -> "_Outputs":
+        return cls(
+            c1=f"{channel}.ome.zarr",
+            image_2d=f"{channel}.2d.ome.zarr",
+            overview=f"{channel}.overview.ome.zarr",
+            coverage=f"{channel}.coverage.npz",
+            beside=f"{channel}.resample.json",
+        )
+
+    @property
+    def datasets(self) -> tuple[str, str, str]:
+        return self.c1, self.image_2d, self.overview
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return (*self.datasets, self.coverage, self.beside)
+
+
+def _refuse_outputs_among_inputs(scan: FreeRunPass, out_dir: Path, selected: Sequence[str]) -> None:
+    """Refuse an output directory that would put an output on, inside or around something the pass reads.
+
+    Raises:
+        ValueError: naming the output and what it would write over.
+    """
+    read = [scan.directory / "scan.json", scan.events_path]
+    read += [scan.directory / f"{camera.channel}.ome.zarr" for camera in scan.cameras.values()]
+    for camera_id in selected:
+        for name in _Outputs.of(scan.cameras[camera_id].channel).names:
+            output = (out_dir / name).resolve()
+            for source in read:
+                real = source.resolve()
+                if output == real or output in real.parents or real in output.parents:
+                    raise ValueError(
+                        f"{out_dir / name} would write over {source}, which this pass reads; "
+                        "give --output a folder of its own"
+                    )
+
+
+def _refuse_earlier_datasets(scan: FreeRunPass, out_dir: Path, selected: Sequence[str]) -> None:
+    """Refuse an output directory that already holds a dataset of a selected camera.
+
+    Raises:
+        FileExistsError: naming the first such dataset.
+    """
+    for camera_id in selected:
+        for name in _Outputs.of(scan.cameras[camera_id].channel).datasets:
+            if (out_dir / name).exists(follow_symlinks=False):
+                raise FileExistsError(
+                    f"{out_dir / name} already exists; pass --overwrite to replace this camera's earlier "
+                    "datasets with new ones and a new image ID"
+                )
+
+
+def _relative(path: Path, start: Path) -> str:
+    """``path`` as a record in the folder ``start`` names it: relative, so both can move together.
+
+    Both must be real paths, with links already followed. A path worked out from names that go through a
+    link would not open from the folder the record is really in when the link stands for a folder at
+    another depth.
     """
     try:
-        return Path(os.path.relpath(path.resolve(), record.parent.resolve())).as_posix()
+        return Path(os.path.relpath(path, start)).as_posix()
     except ValueError:  # Windows: no relative path between drives
-        return path.resolve().as_posix()
+        return path.as_posix()
 
 
 def _matrix_rows(matrix: np.ndarray | None) -> list[list[float]] | None:
@@ -240,6 +319,7 @@ def _write_c1_record(
     result: ResampleResult,
     beside: Mapping[str, Any],
     *,
+    placed: Path,
     image_id: str,
     acquired: AcquiredImage | None,
     scan: FreeRunPass,
@@ -249,17 +329,24 @@ def _write_c1_record(
 ) -> None:
     """Write ``tform/voxel/resample.json`` inside the C1 dataset ``result`` describes.
 
-    ``beside`` is what ``<channel>.resample.json`` records for the same dataset.
+    ``beside`` is what ``<channel>.resample.json`` records for the same dataset. ``placed`` is where the
+    dataset will be once it is complete, as a real path; the record's paths are relative to its place there.
     """
-    record_path = Path(result.target) / RESAMPLE_RECORD
-    located = {key: _relative_to(record_path, Path(beside[key])) for key in _PATH_FIELDS if beside.get(key) is not None}
+    record_dir = (placed / RESAMPLE_RECORD).parent
+    located = {key: _relative(Path(beside[key]).resolve(), record_dir) for key in ("source", "scan_json")}
+    # The pictures are not at their place yet either. They will sit beside this dataset.
+    located |= {
+        key: _relative(placed.parent / Path(beside[key]).name, record_dir)
+        for key in ("image_2d", "overview")
+        if beside[key] is not None
+    }
     grid = result.config
     record = resample_record(
         image_id=image_id,
         input_image_id=None if acquired is None else acquired.image_id,
         ttl_source=scan.ttl_source,
         between_ttls=scan.time_model.name,
-        events_file=_relative_to(record_path, scan.events_path),
+        events_file=_relative(scan.events_path.resolve(), record_dir),
         scan_direction=scan.scan_direction,
         delta_s=timing.delta_s,
         line_time_s=timing.line_time_s,
@@ -280,7 +367,177 @@ def _write_c1_record(
         software=software_version(),
         beside={**beside, **located},
     )
-    write_whole(record_path, f"{json.dumps(record, indent=2)}\n")
+    write_whole(Path(result.target) / RESAMPLE_RECORD, f"{json.dumps(record, indent=2)}\n")
+
+
+def _name_final_place(staged: Path, final: Path) -> None:
+    """Make the writer's ``metrics.json`` in the dataset at ``staged`` name ``final`` as where it was written.
+
+    The writer notes its target there for later analysis, and it wrote in the staging folder. Like the
+    writer's own note, this never fails a run.
+    """
+    metrics = staged / "metrics.json"
+    with suppress(OSError, ValueError):
+        content = json.loads(metrics.read_text(encoding="utf-8"))
+        if isinstance(content, dict) and "target" in content:
+            content["target"] = str(final)
+            metrics.write_text(json.dumps(content, indent=2), encoding="utf-8")
+
+
+def _move_into_place(staging: Path, out_dir: Path, outputs: _Outputs, *, replace: bool) -> None:
+    """Put a camera's finished outputs from ``staging`` into ``out_dir``, in place of any earlier ones.
+
+    Every earlier output is first moved aside, whole, and only then are the new ones moved in. If a move
+    fails, the moves made are undone, so the earlier outputs are either all still in place or all replaced.
+    An earlier output this run made no successor for is removed too: it belongs to the image being replaced.
+
+    Raises:
+        FileExistsError: if a dataset is in the way and ``replace`` is not set.
+    """
+    if not replace:
+        for name in outputs.datasets:
+            if (out_dir / name).exists(follow_symlinks=False):
+                raise FileExistsError(f"{out_dir / name} appeared while its replacement was being written")
+    aside = staging / "replaced"
+    aside.mkdir()
+    moves = [(out_dir / name, aside / name) for name in outputs.names if (out_dir / name).exists(follow_symlinks=False)]
+    moves += [(staging / name, out_dir / name) for name in outputs.names if (staging / name).exists()]
+    done: list[tuple[Path, Path]] = []
+    try:
+        for source, target in moves:
+            source.rename(target)
+            done.append((source, target))
+    except BaseException:
+        for source, target in reversed(done):
+            with suppress(OSError):
+                target.rename(source)
+        raise
+    shutil.rmtree(aside)
+
+
+@dataclass(frozen=True)
+class _Run:
+    """What one ``vxl resample`` run was asked for and where it writes."""
+
+    scan: FreeRunPass
+    frame: OutputFrame
+    sheet_angle_deg: float | None
+    sheet_axis: Literal["x", "y"]
+    voxel_size_yx: tuple[float, float] | None
+    cval: float
+    use_gpu: bool
+    source_dir: Path | None
+    on_plane: Callable[[str, np.ndarray], None] | None
+    out_dir: Path
+    staging: Path
+    replace: bool
+
+
+def _resample_camera(run: _Run, camera_id: str, acquired: AcquiredImage | None, stdout: TextIO) -> Path:
+    """Resample one camera of the pass into the run's output directory; return where its C1 dataset is."""
+    scan, out_dir, staging = run.scan, run.out_dir, run.staging
+    camera = scan.cameras[camera_id]
+    outputs = _Outputs.of(camera.channel)
+    image_id = new_image_id(datetime.datetime.now(tz=datetime.UTC))
+    timing = FrameTiming(
+        frame_start_s=camera.frame_start_s,
+        frame_end_s=camera.frame_end_s,
+        delta_s=camera.delta_s,
+        line_time_s=camera.line_time_s,
+        readout_order=camera.readout_order,
+    )
+    source = (run.source_dir or scan.directory) / f"{camera.channel}.ome.zarr"
+    save_2d = bool(scan.free_run.get("save_2d_image", True))
+    scan_dir: Literal[1, -1] = -1 if int(scan.free_run.get("scan_direction", 1)) == -1 else 1
+    result = resample_dataset(
+        source,
+        Local(target=staging / outputs.c1),
+        ttl_s=scan.time_model,
+        timing=timing,
+        plane_spacing=scan.plane_spacing_um,
+        output_frame=run.frame,
+        sheet_angle_deg=run.sheet_angle_deg,
+        sheet_axis=run.sheet_axis,
+        scan_direction=scan_dir,
+        voxel_size_yx=run.voxel_size_yx,
+        cval=run.cval,
+        use_gpu=run.use_gpu,
+        image_2d_storage=Local(target=staging / outputs.image_2d) if save_2d else None,
+        overview_storage=Local(target=staging / outputs.overview) if save_2d else None,
+        overview_pixel_um=1.0,
+        overview_drop_axis=("y" if scan.scan_axis == "x" else "z"),
+        on_plane=((lambda plane, ch=camera.channel: run.on_plane(ch, plane)) if run.on_plane is not None else None),
+    )
+    target = out_dir / outputs.c1
+    gaps = _planes_with_gaps(result.coverage)
+    short = _planes_shorter_than_exposure(scan.ttl_s, camera)
+    np.savez(staging / outputs.coverage, coverage=result.coverage.astype(np.float32))
+    record = {
+        "source": str(source),
+        "image_2d": str(out_dir / outputs.image_2d) if result.image_2d_target is not None else None,
+        "overview": str(out_dir / outputs.overview) if result.overview_target is not None else None,
+        "scan_json": str(scan.directory / "scan.json"),
+        "camera_id": camera_id,
+        "channel": camera.channel,
+        "time_model": scan.time_model.name,
+        "plane_spacing_um": scan.plane_spacing_um,
+        "n_planes": int(result.coverage.shape[0]),
+        "output_frame": run.frame,
+        "sheet_angle_deg": run.sheet_angle_deg,
+        "matrix": result.mapping.matrix.tolist(),
+        "first_plane": result.mapping.first_plane,
+        "c1_shape": list(result.mapping.out_shape),
+        "calibration": {
+            "delta_s": camera.delta_s,
+            "line_time_s": camera.line_time_s,
+            "readout_order": camera.readout_order,
+            "source": camera.calibration_source,
+        },
+        "cval": run.cval,
+        "frames_delivered": int(camera.frame_start_s.size),
+        "frames_used": result.frames_used,
+        "frames_skipped": list(result.frames_skipped),
+        "frames_dropped": camera.frames_dropped,
+        "dropped_frame_numbers": [int(n) for n in camera.dropped_frame_number],
+        "planes_with_gaps": gaps,
+        "planes_shorter_than_exposure": short,
+        "open_slots": result.open_slots,
+        "open_planes": result.open_planes,
+    }
+    (staging / outputs.beside).write_text(json.dumps(record, indent=2), encoding="utf-8")
+    placed = out_dir.resolve() / outputs.c1
+    _write_c1_record(
+        result,
+        record,
+        placed=placed,
+        image_id=image_id,
+        acquired=acquired,
+        scan=scan,
+        timing=timing,
+        row_timing_source=camera.calibration_source,
+        cval=run.cval,
+    )
+    for name in outputs.datasets:
+        _name_final_place(staging / name, out_dir / name)
+    _move_into_place(staging, out_dir, outputs, replace=run.replace)
+    stdout.write(
+        f"{camera_id}: {result.frames_used}/{camera.frame_start_s.size} frames -> "
+        f"{record['n_planes']} planes at {scan.plane_spacing_um:g} um ({run.frame} frame), {target}\n"
+    )
+    if acquired is None:
+        stdout.write(f"  no {ACQUISITION_RECORD} in {source.name}: C1's record names no input image\n")
+    if result.frames_skipped:
+        stdout.write(f"  skipped {len(result.frames_skipped)} untimed frame(s)\n")
+    if camera.frames_dropped:
+        stdout.write(f"  {camera.frames_dropped} frame(s) dropped by the camera; their planes average the rest\n")
+    if gaps:
+        stdout.write(f"  {len(gaps)} plane(s) have rows with no coverage (first: {gaps[0]})\n")
+    if short:
+        stdout.write(
+            f"  {len(short)} plane(s) crossed in less than one exposure blur into their neighbours "
+            f"(first: {short[0]})\n"
+        )
+    return target
 
 
 def resample_pass(
@@ -296,6 +553,7 @@ def resample_pass(
     use_gpu: bool = False,
     source_dir: Path | None = None,
     on_plane: Callable[[str, np.ndarray], None] | None = None,
+    overwrite: bool = False,
     stdout: TextIO,
 ) -> list[Path]:
     """Resample every (or each named) camera of a free-run pass; return the C1 dataset paths.
@@ -303,123 +561,58 @@ def resample_pass(
     `output_frame` overrides the frame the pass requested. The sheet geometry comes from each S1
     dataset's shear affine unless `sheet_angle_deg` is given.
 
+    A camera's outputs are moved into the output directory together, once all of them are complete. With
+    `overwrite` they take the place of that camera's earlier outputs, which are removed entirely; until
+    then the earlier outputs are untouched. If a camera fails, the cameras before it stay resampled.
+
     Raises:
-        ValueError: if the pass cannot be resampled. When the cause is the pass's own files or an S1
-            dataset's acquisition record that is there but unreadable, nothing has been written.
+        FileExistsError: if the output directory already holds a dataset of a selected camera and
+            `overwrite` is not set. Nothing has been written or removed.
+        ValueError: if the pass cannot be resampled. When the cause is the pass's own files, an output
+            that would land on something the pass reads, or an S1 dataset's acquisition record that is
+            there but unreadable, nothing has been written or removed.
     """
     scan = load_free_run_pass(directory)
-    frame = output_frame if output_frame is not None else scan.output_frame
     out_dir = output if output is not None else directory / _DEFAULT_OUTPUT
     selected = list(cameras) if cameras else list(scan.cameras)
     if unknown := sorted(set(selected) - set(scan.cameras)):
         raise ValueError(f"Unknown camera(s) {unknown}; scan.json lists {sorted(scan.cameras)}")
+    # Every camera is checked before the first is resampled, so a refused run changes nothing.
+    _refuse_outputs_among_inputs(scan, out_dir, selected)
+    if not overwrite:
+        _refuse_earlier_datasets(scan, out_dir, selected)
     # Read before anything is written, so a damaged record stops the command with the output untouched.
     acquired = {
-        camera_id: read_acquired_image(directory / f"{scan.cameras[camera_id].channel}.ome.zarr")
+        camera_id: read_acquired_image((source_dir or directory) / f"{scan.cameras[camera_id].channel}.ome.zarr")
         for camera_id in selected
     }
 
-    targets: list[Path] = []
-    for camera_id in selected:
-        camera = scan.cameras[camera_id]
-        # If this run stops part-way, an earlier run's record must not describe the dataset it replaced.
-        (out_dir / f"{camera.channel}.ome.zarr" / RESAMPLE_RECORD).unlink(missing_ok=True)
-        image_id = new_image_id(datetime.datetime.now(tz=datetime.UTC))
-        timing = FrameTiming(
-            frame_start_s=camera.frame_start_s,
-            frame_end_s=camera.frame_end_s,
-            delta_s=camera.delta_s,
-            line_time_s=camera.line_time_s,
-            readout_order=camera.readout_order,
-        )
-        source = (source_dir or directory) / f"{camera.channel}.ome.zarr"
-        save_2d = bool(scan.free_run.get("save_2d_image", True))
-        scan_dir: Literal[1, -1] = -1 if int(scan.free_run.get("scan_direction", 1)) == -1 else 1
-        result = resample_dataset(
-            source,
-            Local(target=out_dir / camera.channel),
-            ttl_s=scan.time_model,
-            timing=timing,
-            plane_spacing=scan.plane_spacing_um,
-            output_frame=frame,
-            sheet_angle_deg=sheet_angle_deg,
-            sheet_axis=sheet_axis,
-            scan_direction=scan_dir,
-            voxel_size_yx=voxel_size_yx,
-            cval=cval,
-            use_gpu=use_gpu,
-            image_2d_storage=Local(target=out_dir / f"{camera.channel}.2d") if save_2d else None,
-            overview_storage=Local(target=out_dir / f"{camera.channel}.overview") if save_2d else None,
-            overview_pixel_um=1.0,
-            overview_drop_axis=("y" if scan.scan_axis == "x" else "z"),
-            on_plane=((lambda plane, ch=camera.channel: on_plane(ch, plane)) if on_plane is not None else None),
-        )
-        target = Path(result.target)
-        gaps = _planes_with_gaps(result.coverage)
-        short = _planes_shorter_than_exposure(scan.ttl_s, camera)
-        np.savez(out_dir / f"{camera.channel}.coverage.npz", coverage=result.coverage.astype(np.float32))
-        record = {
-            "source": str(source),
-            "image_2d": str(result.image_2d_target) if result.image_2d_target is not None else None,
-            "overview": str(result.overview_target) if result.overview_target is not None else None,
-            "scan_json": str(directory / "scan.json"),
-            "camera_id": camera_id,
-            "channel": camera.channel,
-            "time_model": scan.time_model.name,
-            "plane_spacing_um": scan.plane_spacing_um,
-            "n_planes": int(result.coverage.shape[0]),
-            "output_frame": frame,
-            "sheet_angle_deg": sheet_angle_deg,
-            "matrix": result.mapping.matrix.tolist(),
-            "first_plane": result.mapping.first_plane,
-            "c1_shape": list(result.mapping.out_shape),
-            "calibration": {
-                "delta_s": camera.delta_s,
-                "line_time_s": camera.line_time_s,
-                "readout_order": camera.readout_order,
-                "source": camera.calibration_source,
-            },
-            "cval": cval,
-            "frames_delivered": int(camera.frame_start_s.size),
-            "frames_used": result.frames_used,
-            "frames_skipped": list(result.frames_skipped),
-            "frames_dropped": camera.frames_dropped,
-            "dropped_frame_numbers": [int(n) for n in camera.dropped_frame_number],
-            "planes_with_gaps": gaps,
-            "planes_shorter_than_exposure": short,
-            "open_slots": result.open_slots,
-            "open_planes": result.open_planes,
-        }
-        (out_dir / f"{camera.channel}.resample.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
-        _write_c1_record(
-            result,
-            record,
-            image_id=image_id,
-            acquired=acquired[camera_id],
-            scan=scan,
-            timing=timing,
-            row_timing_source=camera.calibration_source,
-            cval=cval,
-        )
-        stdout.write(
-            f"{camera_id}: {result.frames_used}/{camera.frame_start_s.size} frames -> "
-            f"{record['n_planes']} planes at {scan.plane_spacing_um:g} um ({frame} frame), {target}\n"
-        )
-        if acquired[camera_id] is None:
-            stdout.write(f"  no {ACQUISITION_RECORD} in {source.name}: C1's record names no input image\n")
-        if result.frames_skipped:
-            stdout.write(f"  skipped {len(result.frames_skipped)} untimed frame(s)\n")
-        if camera.frames_dropped:
-            stdout.write(f"  {camera.frames_dropped} frame(s) dropped by the camera; their planes average the rest\n")
-        if gaps:
-            stdout.write(f"  {len(gaps)} plane(s) have rows with no coverage (first: {gaps[0]})\n")
-        if short:
-            stdout.write(
-                f"  {len(short)} plane(s) crossed in less than one exposure blur into their neighbours "
-                f"(first: {short[0]})\n"
-            )
-        targets.append(target)
-    return targets
+    made_out_dir = not out_dir.exists()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Inside the output directory, so that moving a finished dataset into place is a rename.
+    staging = out_dir / f"{_STAGING_PREFIX}{secrets.token_hex(6)}"
+    staging.mkdir()
+    run = _Run(
+        scan=scan,
+        frame=output_frame if output_frame is not None else scan.output_frame,
+        sheet_angle_deg=sheet_angle_deg,
+        sheet_axis=sheet_axis,
+        voxel_size_yx=voxel_size_yx,
+        cval=cval,
+        use_gpu=use_gpu,
+        source_dir=source_dir,
+        on_plane=on_plane,
+        out_dir=out_dir,
+        staging=staging,
+        replace=overwrite,
+    )
+    try:
+        return [_resample_camera(run, camera_id, acquired[camera_id], stdout) for camera_id in selected]
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+        if made_out_dir:
+            with suppress(OSError):  # not empty: a camera was resampled before the failure
+                out_dir.rmdir()
 
 
 def run_resample(
@@ -433,6 +626,7 @@ def run_resample(
     voxel_size_yx: tuple[float, float] | None,
     cval: float,
     use_gpu: bool = False,
+    overwrite: bool = False,
     stdout: TextIO,
     stderr: TextIO,
 ) -> int:
@@ -454,6 +648,7 @@ def run_resample(
             voxel_size_yx=voxel_size_yx,
             cval=cval,
             use_gpu=use_gpu,
+            overwrite=overwrite,
             stdout=stdout,
         )
     except (OSError, ValueError, KeyError) as error:

@@ -78,6 +78,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     resample.add_argument("--cval", type=float, default=0.0, help="value for voxels no exposure observed")
     resample.add_argument("--gpu", action="store_true", help="accelerate resampling on CUDA GPU")
+    resample.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="replace each camera's earlier outputs once its new ones are complete; a new dataset gets a new image ID",
+    )
 
     scout = commands.add_parser("scout", help="run a fast continuous no-Zarr scout and plan a clipped ScanStrip ROI")
     scout.add_argument("instrument", help="instrument name (under ~/.voxel/instruments) or .voxel directory path")
@@ -182,6 +187,7 @@ def run(
             voxel_size_yx=tuple(args.voxel_size) if args.voxel_size else None,
             cval=args.cval,
             use_gpu=args.gpu,
+            overwrite=args.overwrite,
             stdout=output,
             stderr=errors,
         )
