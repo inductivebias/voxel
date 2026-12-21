@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import math
 import re
@@ -11,6 +12,9 @@ from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
+import zarr
+from ome_zarr_writer import OMEZarrWriter, ScaleLevel, WriterConfig
+from ome_zarr_writer.storage import Local
 from vxl_records import (
     AcquisitionStatus,
     CameraSamplingYZ,
@@ -25,7 +29,10 @@ from vxl_records import (
     default_camera_sampling_yz,
 )
 from vxl_records.models.acquisition import YScanRows, ZScanPlanes
+from vxlib.dtype import Dtype
+from vxlib.vector import UIVec3D, UVec3D
 
+from vxl.cli.resample import resample_pass
 from vxl.devices.camera import CaptureState, FrameNumbers
 from vxl.devices.camera.base import TriggerMode
 from vxl.devices.daq.clocked import EdgeDivision, GenerationCountDiscrepancy, Signals
@@ -44,7 +51,7 @@ from vxl.instrument import (
     XYMode,
     ZRange,
 )
-from vxl.instrument.config import TaskPatch
+from vxl.instrument.config import TaskPatch, WriterPatch
 from vxl.instrument.core import _nominal_calibration, _warn_frame_shortfalls
 from vxl.instrument.scanning import FreeRunPlan
 
@@ -1793,3 +1800,85 @@ async def test_free_run_pass_saves_its_time_tags_when_a_camera_fails_to_stop(
     enabled = [await laser.props.get_value("is_output_enabled") for laser in instrument._hal.lasers.values()]
     assert not any(enabled), "laser output is inhibited after the failed stop"
     assert await instrument._hal.recorders["scan_recorder"].get_state() == "idle"
+
+
+@pytest.mark.parametrize("scan_options", [{"free_run": {}}], indirect=True)
+@pytest.mark.parametrize("keep_sensor_stream", [True, False])
+@pytest.mark.usefixtures("free_running_camera")
+async def test_live_resample_matches_offline_and_respects_keep_sensor_stream(
+    opened_instrument: Instrument,
+    records: SQLiteRecords,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    keep_sensor_stream: bool,
+) -> None:
+    instrument = opened_instrument
+    plan_free_run(instrument, monkeypatch)
+    await add_task(instrument)
+
+    # Run once with live_resample=False so the mock pass produces scan.json + scan_events.npz
+    started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=20)
+    manifest = await records.acquisitions.get(started.id)
+    assert manifest.status is AcquisitionStatus.COMPLETED
+
+    volume = tmp_path / "data/run/volumes/000001/single_gfp"
+    with np.load(volume / "scan_events.npz") as ev:
+        n_frames = int(ev["camera_1/frame_start_s"].size)
+    # Write a real S1 OME-Zarr matching the mock pass's frame count
+    s1_path = volume / "gfp.ome.zarr"
+    writer = OMEZarrWriter(slots=4)
+    try:
+        writer.begin_stack(
+            WriterConfig(
+                volume_shape=UIVec3D(z=n_frames, y=8, x=12),
+                voxel_size=UVec3D(z=1.1, y=0.585, x=0.195),
+                dtype=Dtype.UINT8,
+                max_level=ScaleLevel.L0,
+            ),
+            Local(target=volume / "gfp"),
+        )
+        for idx in range(n_frames):
+            with writer.new_frame() as buf:
+                buf[:] = ((idx * 17 + np.arange(8 * 12).reshape(8, 12)) % 255).astype(np.uint8)
+        writer.end_stack()
+    finally:
+        writer.close()
+    assert s1_path.is_dir()
+
+    await instrument.update_output(
+        WriterPatch(
+            live_resample=True,
+            keep_sensor_stream=keep_sensor_stream,
+            sheet_angle_deg=28.0,
+            sheet_axis="y",
+            use_gpu=False,
+        )
+    )
+    await instrument._maybe_live_resample(
+        manifest,
+        PurePosixPath("volumes/000001/single_gfp"),
+        await instrument._plan_pass(manifest.volumes[0]),  # type: ignore[arg-type]
+        ["gfp"],
+    )
+
+    assert (volume / "gfp.ome.zarr").is_dir()
+    assert (volume / "gfp.resample.json").is_file()
+    sensor_dir = volume / "sensor-stream"
+    if keep_sensor_stream:
+        assert (sensor_dir / "gfp.ome.zarr").is_dir()
+        offline_out = tmp_path / "offline_c1"
+        resample_pass(
+            volume,
+            source_dir=sensor_dir,
+            output=offline_out,
+            sheet_angle_deg=28.0,
+            sheet_axis="y",
+            use_gpu=False,
+            stdout=io.StringIO(),
+        )
+        live_arr = np.asarray(zarr.open_array(volume / "gfp.ome.zarr/0", mode="r"))
+        offline_arr = np.asarray(zarr.open_array(offline_out / "gfp.ome.zarr/0", mode="r"))
+        assert np.array_equal(live_arr, offline_arr)
+    else:
+        assert not sensor_dir.exists()

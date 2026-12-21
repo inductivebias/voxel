@@ -38,6 +38,7 @@ from ome_zarr_writer.array import ArrayWriter
 from ome_zarr_writer.array.ts import TSArrayReader
 from ome_zarr_writer.dataset import DownscaleType, OmeZarrDataset
 from ome_zarr_writer.deskew import l0_physical_matrix, shear_xz_from_angle, two_tap
+from ome_zarr_writer.resample_gpu import CudaPlaneAccumulator
 from ome_zarr_writer.sizing import MIN_SLOTS
 from ome_zarr_writer.storage import S3Store, Storage
 from ome_zarr_writer.writer import OMEZarrWriter, WriterConfig
@@ -819,6 +820,7 @@ class FrameResampler:
         *,
         dtype: np.dtype | type = np.float32,
         cval: float = 0.0,
+        use_gpu: bool = False,
     ) -> None:
         self._model = _as_model(ttl_s)
         self._timing = timing
@@ -827,7 +829,20 @@ class FrameResampler:
         z_first, z_last = timing.light_range(mapping.in_shape[0], self._model)
         # The earliest light any later frame collects bounds what may close before each frame.
         self._z_next = np.minimum.accumulate(z_first[::-1])[::-1]
-        self.accumulator = PlaneAccumulator(self._model, mapping, light_range=(z_first, z_last), dtype=dtype, cval=cval)
+        if use_gpu:
+            self.accumulator: PlaneAccumulator | CudaPlaneAccumulator = CudaPlaneAccumulator(
+                self._model.knots,
+                mapping.matrix,
+                mapping.in_shape,
+                mapping.out_shape,
+                first_plane=mapping.first_plane,
+                dtype=dtype,
+                cval=cval,
+            )
+        else:
+            self.accumulator = PlaneAccumulator(
+                self._model, mapping, light_range=(z_first, z_last), dtype=dtype, cval=cval
+            )
 
     @property
     def frames_skipped(self) -> tuple[int, ...]:
@@ -1105,8 +1120,11 @@ def resample_dataset(
     plane_spacing: float,
     output_frame: OutputFrame = "stage",
     sheet_angle_deg: float | None = None,
+    sheet_axis: Literal["x", "y"] = "x",
+    scan_direction: Literal[1, -1] = 1,
     voxel_size_yx: tuple[float, float] | None = None,
     cval: float = 0.0,
+    use_gpu: bool = False,
     slots: int = MIN_SLOTS,
     backend: ArrayWriter.Backend = ArrayWriter.Backend.TS,
     source_store: S3Store | None = None,
@@ -1137,9 +1155,16 @@ def resample_dataset(
         raise ValueError(f"Timing lists {n_frames} frames but {source} holds {shape.z}")
     geometry = SourceGeometry.read(meta)
     if sheet_angle_deg is not None:
-        # The angle replaces the tilt's size; its direction (the sign of the source's shear) and any yz shear stay.
-        shear_xz = math.copysign(shear_xz_from_angle(sheet_angle_deg), geometry.shear_xz or 1.0)
-        geometry = SourceGeometry(geometry.voxel_size, geometry.origin, shear_xz, geometry.shear_yz)
+        tilt = shear_xz_from_angle(sheet_angle_deg)
+        if sheet_axis == "y":
+            shear_xz = 0.0
+            shear_yz = math.copysign(tilt, geometry.shear_yz or 1.0)
+        else:
+            shear_xz = math.copysign(tilt, geometry.shear_xz or 1.0)
+            shear_yz = geometry.shear_yz
+        geometry = SourceGeometry(geometry.voxel_size, geometry.origin, shear_xz, shear_yz)
+    if scan_direction == -1:
+        geometry = SourceGeometry(geometry.voxel_size, geometry.origin, -geometry.shear_xz, -geometry.shear_yz)
     mapping, voxel, origin, shear_xz, shear_yz = _output_geometry(
         geometry,
         shape,
@@ -1149,7 +1174,7 @@ def resample_dataset(
         voxel_size_yx=voxel_size_yx,
     )
 
-    resampler = FrameResampler(model, timing, mapping, dtype=meta.dtype.dtype, cval=cval)
+    resampler = FrameResampler(model, timing, mapping, dtype=meta.dtype.dtype, cval=cval, use_gpu=use_gpu)
 
     multiscales = meta.group.attributes.ome.multiscales
     omero = meta.group.attributes.ome.omero
