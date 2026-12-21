@@ -45,7 +45,7 @@ from vxl.instrument import (
     ZRange,
 )
 from vxl.instrument.config import TaskPatch
-from vxl.instrument.core import _warn_frame_shortfalls
+from vxl.instrument.core import _nominal_calibration, _warn_frame_shortfalls
 from vxl.instrument.scanning import FreeRunPlan
 
 if TYPE_CHECKING:
@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from vxl_records import AcquisitionManifest, PlannedVolume
 
     from vxl.devices.axes import ContinuousAxisHandle
+    from vxl.devices.camera import CameraHandle
     from vxl.instrument.core import Channel
     from vxl.instrument.scanning import ContinuousPass
 
@@ -1434,6 +1435,22 @@ async def test_cancel_during_z_positioning_halts_z(opened_instrument, records, w
     assert not writer.batches
 
 
+async def test_nominal_calibration_software_binned_camera_gets_its_line_time_per_stored_row() -> None:
+    # 2000 sensor rows read out in 20 ms and binned by 4 in software.
+    reported = {"readout_time_ms": 20.0, "output_frame_size_px": {"y": 500, "x": 3200}}
+
+    async def get_value(name: str) -> object:
+        return reported[name]
+
+    camera = cast("CameraHandle", SimpleNamespace(props=SimpleNamespace(get_value=get_value)))
+
+    calibration = await _nominal_calibration(camera)
+
+    assert calibration["line_time_s"] == pytest.approx(4e-5), "the resampler delays stored rows, not sensor rows"
+    assert calibration["sources"]["line_time_s"] == "nominal", "spread evenly over the rows, not measured"
+    assert calibration["sources"]["readout_order"] == "nominal", "top-down is assumed; the camera was not asked"
+
+
 class _FreeRunningCamera:
     """Stands in for a free-running camera's writer: frames keep arriving until ``stop_batch``.
 
@@ -1587,7 +1604,18 @@ async def test_free_run_pass_writes_every_frame_time_ttl_and_drop_per_the_contra
     assert camera["channel"] == "gfp"
     assert (camera["frames_delivered"], camera["frames_dropped"], camera["frames_untimed"]) == (23, 2, 0)
     assert camera["exposure_time_ms"] == 10
-    assert camera["calibration"]["source"] == "nominal"
+    assert camera["calibration"] == {
+        "delta_s": 0.0,
+        "line_time_s": 0.0,
+        "readout_order": "top_down",
+        "source": "nominal",
+        "sources": {
+            "delta_s": "nominal",
+            "line_time_s": "nominal",
+            "readout_order": "nominal",
+            "frame_end_s": "nominal",
+        },
+    }, "every timing value is marked nominal, beside the keys the resampler already reads"
     assert scan["recorded"]["cameras"]["camera_1"]["undelivered_after_last"] > 0, "frames in flight at stop"
 
     with np.load(volume / "scan_events.npz") as events:

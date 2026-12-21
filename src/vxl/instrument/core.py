@@ -178,7 +178,12 @@ def _complete_trigger_loopbacks(recorded: RecordedPass, cameras: set[str], frame
 
 
 async def _nominal_calibration(camera: CameraHandle) -> dict[str, Any]:
-    """Uncalibrated row timing: no Expose Out delay, and the line time from the readout time over the rows."""
+    """Uncalibrated row timing: no Expose Out delay, and the line time from the readout time over the rows.
+
+    ``sources`` says where each timing value of the pass comes from: ``"nominal"``, ``"reported"`` or
+    ``"measured"``. It covers the frame end times too, which are the frame starts plus the exposure time set,
+    and the readout order, which is taken to be top-down whatever the camera does.
+    """
     line_time_s = 0.0
     with suppress(Exception):
         readout_ms = await camera.props.get_value("readout_time_ms")
@@ -188,8 +193,23 @@ async def _nominal_calibration(camera: CameraHandle) -> dict[str, Any]:
             size = await camera.props.get_value("frame_size_px")
         rows = size["y"] if isinstance(size, Mapping) else size.y
         if readout_ms is not None and rows:
+            # The time per stored row, after camera and software binning: the resampler delays each row of
+            # the dataset by its index times this. The dataset's acquisition record
+            # (tform/voxel/acquisition.json) gives the time per sensor row instead, which is smaller by both
+            # binning factors.
             line_time_s = float(readout_ms) / 1000 / int(rows)
-    return {"delta_s": 0.0, "line_time_s": line_time_s, "readout_order": "top_down", "source": "nominal"}
+    return {
+        "delta_s": 0.0,
+        "line_time_s": line_time_s,
+        "readout_order": "top_down",
+        "source": "nominal",
+        "sources": {
+            "delta_s": "nominal",
+            "line_time_s": "nominal",
+            "readout_order": "nominal",
+            "frame_end_s": "nominal",
+        },
+    }
 
 
 async def _gather_hardware[T](*calls: Awaitable[T]) -> list[T]:
