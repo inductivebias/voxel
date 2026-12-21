@@ -23,7 +23,15 @@
         {disabled}
         onChange={(live_resample) => reportError(instrument.updateOutput({ live_resample }))}
       />
-      Live resample (frame assignment + deskew)
+      Frame assignment (live resample)
+    </label>
+    <label class="flex h-ui-sm items-center gap-2 text-sm whitespace-nowrap text-fg">
+      <Checkbox
+        value={output.deskew}
+        disabled={disabled || !output.live_resample}
+        onChange={(deskew) => reportError(instrument.updateOutput({ deskew }))}
+      />
+      Deskew (stage frame)
     </label>
     <label class="flex h-ui-sm items-center gap-2 text-sm whitespace-nowrap text-fg">
       <Checkbox
@@ -48,7 +56,7 @@
       <Select
         value={output.sheet_axis}
         options={SHEET_AXES}
-        disabled={disabled || !output.live_resample}
+        disabled={disabled || !output.live_resample || !output.deskew}
         formatLabel={(axis) => `Camera ${axis.toUpperCase()}`}
         onChange={(sheet_axis) => reportError(instrument.updateOutput({ sheet_axis }))}
       />
@@ -56,7 +64,7 @@
     <Field label="Sheet angle (90° = no skew)">
       <SpinBox
         value={output.sheet_angle_deg ?? 62}
-        disabled={disabled || !output.live_resample}
+        disabled={disabled || !output.live_resample || !output.deskew}
         onChange={(sheet_angle_deg) => reportError(instrument.updateOutput({ sheet_angle_deg }))}
         onEditStart={() => instrument.edits.hold()}
         min={1}

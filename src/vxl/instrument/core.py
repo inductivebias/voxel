@@ -2784,6 +2784,7 @@ class Instrument:
             pass_dir,
             source_dir=sensor_dir,
             output=pass_dir,
+            output_frame="stage" if output.deskew else "camera",
             sheet_angle_deg=output.sheet_angle_deg,
             sheet_axis=output.sheet_axis,
             use_gpu=output.use_gpu,

@@ -108,7 +108,11 @@ class WriterSettings(BaseModel):
     )
     live_resample: bool = Field(
         default=False,
-        description="Resample free-run S1 stacks into C1 stage planes right after each pass completes",
+        description="Assign free-run S1 frames onto stage planes right after each pass completes",
+    )
+    deskew: bool = Field(
+        default=True,
+        description="Deskew/unshear into the stage frame during live resampling (False keeps camera frame)",
     )
     keep_sensor_stream: bool = Field(
         default=False,
