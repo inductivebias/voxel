@@ -24,8 +24,11 @@ from vxl_records import (
     LocationStatus,
     PlannedVolume,
     StorageSpec,
+    TrackerIds,
     VolumeStatus,
     VoxelRecords,
+    new_image_id,
+    resolve_subject,
 )
 from vxlib.asyncio import settle
 from vxlib.history import Change, HistoryState, UndoHistory
@@ -1241,14 +1244,21 @@ class Instrument:
             cameras = [self._hal.cameras[d] for d in detections if d in self._hal.cameras]
             await asyncio.gather(*(cam.check_writable(storage) for cam in cameras))
 
+            created_at = datetime.datetime.now(tz=datetime.UTC)
+            subject_id, entered_subject_id = resolve_subject(state.metadata.get("subject_id"), created_at=created_at)
             manifest = AcquisitionManifest(
                 id=uuid.uuid4(),
+                tracker=TrackerIds(
+                    subject_id=subject_id,
+                    entered_subject_id=entered_subject_id,
+                    section=str(state.metadata.get("section") or "").strip() or None,
+                ),
                 instrument=self.path.stem,
                 origin=AcquisitionOrigin(
                     host=self._system.hostname(),
                     operator=request.operator or getpass.getuser(),
                 ),
-                created_at=datetime.datetime.now(tz=datetime.UTC),
+                created_at=created_at,
                 storage=storage,
                 continue_on_error=continue_on_error,
                 state_snapshot=state.model_dump(mode="json"),
@@ -2790,6 +2800,8 @@ class Instrument:
 
         # Validate every channel before any writer starts opening a dataset.
         geometry = {ch_id: geometry_kwargs(ch_id) for ch_id in channels}
+        opened_at = datetime.datetime.now(tz=datetime.UTC)
+        image_ids = {ch_id: new_image_id(opened_at) for ch_id in channels}
         opened = await _gather_hardware(
             *(
                 ch.camera.open_stack(
@@ -2811,6 +2823,7 @@ class Instrument:
             manifest.id,
             volume_index=volume_index,
             locations=locations,
+            image_ids=image_ids,
         )
         await self._update_acquisition(manifest)
         return manifest
@@ -3354,9 +3367,7 @@ class Instrument:
         }
         direction: Literal[1, -1] = 1 if planned.end >= planned.start else -1
         start = (
-            (volume.scan.end if direction == -1 else volume.scan.start)
-            if volume.scan is not None
-            else volume.z_start
+            (volume.scan.end if direction == -1 else volume.scan.start) if volume.scan is not None else volume.z_start
         )
 
         progress.prepared = True

@@ -197,6 +197,19 @@
           <dd class="text-fg">
             {manifest.origin.operator} <span class="text-fg-muted">on {manifest.origin.host}</span>
           </dd>
+          {#if manifest.tracker?.subject_id}
+            <dt class="text-fg-muted">Subject</dt>
+            <dd class="min-w-0 wrap-anywhere text-fg">
+              <span class="font-mono">{manifest.tracker?.subject_id}</span>
+              {#if manifest.tracker?.entered_subject_id}
+                <span class="text-fg-muted">entered as “{manifest.tracker?.entered_subject_id}”</span>
+              {/if}
+            </dd>
+          {/if}
+          {#if manifest.tracker?.section}
+            <dt class="text-fg-muted">Section</dt>
+            <dd class="min-w-0 wrap-anywhere text-fg">{manifest.tracker?.section}</dd>
+          {/if}
           <dt class="text-fg-muted">Destination</dt>
           <dd class="min-w-0 wrap-anywhere">
             <span class="font-mono text-fg">{storageLabel(manifest)}</span>

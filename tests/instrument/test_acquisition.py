@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from pathlib import Path, PurePosixPath
 from typing import Literal, cast
 
@@ -148,6 +149,9 @@ async def test_acquisition_manifest_tracks_completed_dataset(
     assert location.status is LocationStatus.AVAILABLE
     assert location.path == str(tmp_path / "data/run/volumes/000001/single_gfp/gfp.ome.zarr")
     assert persisted.state_snapshot == instrument.state.value.model_dump(mode="json")
+    assert persisted.tracker is not None
+    assert persisted.tracker.subject_id.startswith("unknown-"), "a run without a subject gets a placeholder"
+    assert persisted.tracker.entered_subject_id is None
     assert (tmp_path / "data/run/manifest.json").is_file()
     power_rows = [json.loads(line) for line in (tmp_path / "data/run/laser_power.jsonl").read_text().splitlines()]
     assert power_rows[0]["acquisition_id"] == str(started.id)
@@ -156,6 +160,24 @@ async def test_acquisition_manifest_tracks_completed_dataset(
     assert not (tmp_path / "data/run/record.json").exists()
     assert not writer.released
     assert isinstance(instrument.activity.value, IdleActivity)
+
+
+@pytest.mark.usefixtures("writer")
+async def test_start_acquisition_entered_subject_and_section_reach_the_manifest_with_tracker_ids(
+    opened_instrument: Instrument, tmp_path: Path
+) -> None:
+    instrument = opened_instrument
+    await instrument.update_metadata(subject_id="brain 42", section=" slab 3 ")
+
+    started = await instrument.start_acquisition(AcquisitionRequest(storage=StorageSpec(path=PurePosixPath("run"))))
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=5)
+
+    manifest = json.loads((tmp_path / "data/run/manifest.json").read_text())
+    acquisition_id = manifest["tracker"].pop("acquisition_id")
+    assert re.fullmatch(rf"acq-\d{{8}}-\d{{6}}-{started.id.hex[:12]}", acquisition_id)
+    assert manifest["tracker"] == {"subject_id": "brain-42", "entered_subject_id": "brain 42", "section": "slab 3"}
+    image_id = manifest["volumes"][0]["datasets"]["gfp"]["image_id"]
+    assert re.fullmatch(r"img-\d{8}-\d{6}-[0-9a-f]{12}", image_id)
 
 
 async def test_writer_close_failure_marks_dataset_and_acquisition_failed(

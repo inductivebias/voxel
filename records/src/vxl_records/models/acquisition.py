@@ -4,15 +4,16 @@ import datetime
 import math
 from collections.abc import Mapping
 from enum import StrEnum
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 from uuid import UUID
 
-from pydantic import AwareDatetime, Field, JsonValue, model_validator
+from pydantic import AwareDatetime, Field, JsonValue, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from vxl_records.errors import InvalidTransitionError, ManifestNotFoundError
 
 from ._base import RecordModel
 from .dataset import Dataset, DatasetStatus
+from .identity import acq_id_for
 from .location import LocationStatus
 from .storage import StorageSpec
 
@@ -301,11 +302,36 @@ class AcquisitionVolume(PlannedVolume):
         return volume.transition(status) if volume.status in {VolumeStatus.PENDING, VolumeStatus.RUNNING} else volume
 
 
+class TrackerIds(RecordModel):
+    """What a run is known by to tools that follow an image through later processing.
+
+    ``subject_id`` is the subject the run is recorded under: the operator's entry made ID-safe, or an
+    ``unknown-...`` placeholder when the entry had no letter or digit. ``entered_subject_id`` is the entry as
+    typed, kept only when it is not what was recorded. ``section`` is free text naming the physical slab.
+    ``acquisition_id`` is the ``acq-...`` form of the manifest's ``id``, set when the acquisition starts.
+
+    Fields that are ``None`` are left out when the manifest is serialized.
+    """
+
+    acquisition_id: str | None = None
+    subject_id: str = Field(min_length=1)
+    entered_subject_id: str | None = None
+    section: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unset(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return {name: value for name, value in handler(self).items() if value is not None}
+
+
 class AcquisitionManifest(RecordModel):
-    """The versioned, durable description and outcome of one acquisition."""
+    """The versioned, durable description and outcome of one acquisition.
+
+    ``tracker`` is ``None`` only in manifests written before it was recorded.
+    """
 
     schema_version: Literal["1.0"] = "1.0"
     id: UUID
+    tracker: TrackerIds | None = None
     revision: int = Field(default=1, ge=1)
     instrument: str = Field(min_length=1)
     origin: AcquisitionOrigin
@@ -348,6 +374,8 @@ class AcquisitionManifest(RecordModel):
         changes: dict[str, object] = {"status": status, "failure": failure}
         if status is AcquisitionStatus.RUNNING:
             changes["started_at"] = at
+            if self.tracker is not None:
+                changes["tracker"] = self.tracker.model_copy(update={"acquisition_id": acq_id_for(self.id, at)})
         elif status in {
             AcquisitionStatus.COMPLETED,
             AcquisitionStatus.FAILED,

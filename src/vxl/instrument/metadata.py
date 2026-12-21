@@ -35,6 +35,9 @@ class ExperimentMetadata(BaseModel):
 
     model_config = {"extra": "forbid"}
 
+    # Every acquisition manifest records a subject and section, so every schema asks for them.
+    subject_id: str = Field(default="", description="Unique subject/specimen identifier; empty if unknown")
+    section: str = Field(default="", description="Physical slab or section being imaged")
     notes: str = annotation(default="", description="Experiment notes")
 
     @classmethod
@@ -73,7 +76,6 @@ class ExperimentMetadata(BaseModel):
 class ExaspimMetadata(ExperimentMetadata):
     """Metadata for exaSPIM light-sheet microscopy sessions."""
 
-    subject_id: str = Field(default="", description="Unique subject/specimen identifier")
     experimenters: list[str] = Field(default_factory=list, description="Experimenter name(s)")
 
     # Chamber settings
