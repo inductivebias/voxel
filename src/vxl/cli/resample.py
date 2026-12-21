@@ -9,12 +9,21 @@ For each camera this writes, under the output directory:
 - ``<channel>.coverage.npz``: ``coverage`` (planes x S1 rows), the fraction of each plane's TTL
   interval that the row observed. Zero marks a plane the row never saw; its C1 voxels hold ``cval``.
 - ``<channel>.resample.json``: the inputs, time model and frame accounting needed to rebuild C1.
+- ``<channel>.2d.ome.zarr`` and ``<channel>.overview.ome.zarr``, unless the pass turns them off: the mean
+  of C1 along one axis, at C1's pixel size and at 1 um pixels.
 
 Inside C1, ``tform/voxel/resample.json`` holds the same and what ties C1 to its source, for tools that
 follow an image through later processing: C1's own image ID and S1's (read from
 ``tform/voxel/acquisition.json`` inside S1), which TTLs and time model placed the planes, the row timing,
 the matrix of each output frame, how voxels were filled, and the grid written. Its paths are relative to
 itself, so C1 can move together with its pass.
+
+Inside each 2D picture, ``tform/voxel/tform_track.json`` names the acquisition and the C1 it came from, how
+it was made, and where its pixels sit. A picture has no image ID of its own.
+
+C1's planes are in the order they were acquired, counted up from S1's z origin, so for a pass that ran
+toward smaller stage positions C1's own grid is mirrored along the scan axis. The grid is left as it is. A
+picture's record gives the true positions instead, when S1's record says its coordinates are the stage's.
 
 A camera's outputs are written in a staging folder inside the output directory and moved into place only
 when all of them are complete, so a run that fails leaves none of them half-made. The run refuses to start
@@ -43,6 +52,7 @@ from ome_zarr_writer.resample import (
     RESAMPLING_METHOD,
     FrameTiming,
     OutputFrame,
+    Projection,
     ReadoutOrder,
     ResampleResult,
     TimeModel,
@@ -50,8 +60,9 @@ from ome_zarr_writer.resample import (
     time_model,
 )
 from vxl_records import new_image_id
-from vxl_records.tform import ACQUISITION_RECORD, RESAMPLE_RECORD
+from vxl_records.tform import ACQUISITION_RECORD, RESAMPLE_RECORD, TFORM_TRACK_RECORD
 from vxl_records.tform.resample import resample_record
+from vxl_records.tform.tform_track import mean_projection_record
 from vxlib.schema import check_identifier
 
 from vxl._utils.files import write_whole
@@ -197,9 +208,16 @@ def load_free_run_pass(directory: Path) -> FreeRunPass:
 
 @dataclass(frozen=True)
 class AcquiredImage:
-    """What a resample takes from the record inside the acquired dataset it reads."""
+    """What a resample takes from the record inside the acquired dataset it reads.
+
+    `image_axes_to_stage` names the stage axis that each of the dataset's ``z``, ``y`` and ``x`` axes follows.
+    It is ``None`` unless the record names all three, as it does not when the camera is not calibrated to the
+    stage.
+    """
 
     image_id: str
+    acquisition_id: str | None = None
+    image_axes_to_stage: Mapping[str, str] | None = None
 
 
 def read_acquired_image(store: Path) -> AcquiredImage | None:
@@ -219,7 +237,13 @@ def read_acquired_image(store: Path) -> AcquiredImage | None:
     image_id = content.get("image_id") if isinstance(content, dict) else None
     if not isinstance(image_id, str) or not image_id:
         raise ValueError(f"{record} names no image_id")
-    return AcquiredImage(image_id=image_id)
+    acquisition_id, axes = content.get("acquisition_id"), content.get("image_axes_to_stage")
+    stage = {axis: name for axis in "zyx" if isinstance(name := axes.get(axis), str)} if isinstance(axes, dict) else {}
+    return AcquiredImage(
+        image_id=image_id,
+        acquisition_id=acquisition_id if isinstance(acquisition_id, str) else None,
+        image_axes_to_stage=stage if len(stage) == 3 else None,
+    )
 
 
 def _planes_with_gaps(coverage: np.ndarray) -> list[int]:
@@ -370,6 +394,40 @@ def _write_c1_record(
     write_whole(Path(result.target) / RESAMPLE_RECORD, f"{json.dumps(record, indent=2)}\n")
 
 
+def _write_picture_records(
+    pictures: Sequence[Projection | None],
+    *,
+    c1: Path,
+    frame: OutputFrame,
+    scan_direction: Literal[1, -1] | None,
+    image_id: str,
+    acquired: AcquiredImage | None,
+) -> None:
+    """Write ``tform/voxel/tform_track.json`` inside each 2D picture that was made of a C1 dataset.
+
+    ``c1`` is where that dataset will be once it is complete, as a real path. The pictures will sit beside
+    it, and each record names its record from there. ``frame`` is the frame that dataset was written in.
+    """
+    for picture in pictures:
+        if picture is None:
+            continue
+        staged = Path(picture.target)
+        record = mean_projection_record(
+            acquisition_id=None if acquired is None else acquired.acquisition_id,
+            image_id=image_id,
+            record=_relative(c1 / RESAMPLE_RECORD, (c1.parent / staged.name / TFORM_TRACK_RECORD).parent),
+            mean_along=picture.dropped_axis,
+            resampled_to_pixel_um=picture.resampled_to_um,
+            pixel_to_um=picture.pixel_to_um.tolist(),
+            averaged_um=picture.averaged_um,
+            frame=frame,
+            scan_direction=scan_direction,
+            image_axes_to_stage=None if acquired is None else acquired.image_axes_to_stage,
+            software=software_version(),
+        )
+        write_whole(staged / TFORM_TRACK_RECORD, f"{json.dumps(record, indent=2)}\n")
+
+
 def _name_final_place(staged: Path, final: Path) -> None:
     """Make the writer's ``metrics.json`` in the dataset at ``staged`` name ``final`` as where it was written.
 
@@ -449,6 +507,9 @@ def _resample_camera(run: _Run, camera_id: str, acquired: AcquiredImage | None, 
     source = (run.source_dir or scan.directory) / f"{camera.channel}.ome.zarr"
     save_2d = bool(scan.free_run.get("save_2d_image", True))
     scan_dir: Literal[1, -1] = -1 if int(scan.free_run.get("scan_direction", 1)) == -1 else 1
+    # Only a dataset acquired with a calibrated geometry is known to be in stage coordinates. Its z origin is
+    # then the low end of the scan window whichever way the pass ran, and its shear is per unit of position.
+    in_stage_coordinates = acquired is not None and acquired.image_axes_to_stage is not None
     result = resample_dataset(
         source,
         Local(target=staging / outputs.c1),
@@ -467,6 +528,7 @@ def _resample_camera(run: _Run, camera_id: str, acquired: AcquiredImage | None, 
         overview_pixel_um=1.0,
         overview_drop_axis=("y" if scan.scan_axis == "x" else "z"),
         on_plane=((lambda plane, ch=camera.channel: run.on_plane(ch, plane)) if run.on_plane is not None else None),
+        reverse_pass=in_stage_coordinates and scan.scan_direction == -1,
     )
     target = out_dir / outputs.c1
     gaps = _planes_with_gaps(result.coverage)
@@ -474,8 +536,8 @@ def _resample_camera(run: _Run, camera_id: str, acquired: AcquiredImage | None, 
     np.savez(staging / outputs.coverage, coverage=result.coverage.astype(np.float32))
     record = {
         "source": str(source),
-        "image_2d": str(out_dir / outputs.image_2d) if result.image_2d_target is not None else None,
-        "overview": str(out_dir / outputs.overview) if result.overview_target is not None else None,
+        "image_2d": str(out_dir / outputs.image_2d) if result.image_2d is not None else None,
+        "overview": str(out_dir / outputs.overview) if result.overview is not None else None,
         "scan_json": str(scan.directory / "scan.json"),
         "camera_id": camera_id,
         "channel": camera.channel,
@@ -517,6 +579,14 @@ def _resample_camera(run: _Run, camera_id: str, acquired: AcquiredImage | None, 
         row_timing_source=camera.calibration_source,
         cval=run.cval,
     )
+    _write_picture_records(
+        (result.image_2d, result.overview),
+        c1=placed,
+        frame=result.mapping.frame,
+        scan_direction=scan.scan_direction,
+        image_id=image_id,
+        acquired=acquired,
+    )
     for name in outputs.datasets:
         _name_final_place(staging / name, out_dir / name)
     _move_into_place(staging, out_dir, outputs, replace=run.replace)
@@ -525,7 +595,10 @@ def _resample_camera(run: _Run, camera_id: str, acquired: AcquiredImage | None, 
         f"{record['n_planes']} planes at {scan.plane_spacing_um:g} um ({run.frame} frame), {target}\n"
     )
     if acquired is None:
-        stdout.write(f"  no {ACQUISITION_RECORD} in {source.name}: C1's record names no input image\n")
+        stdout.write(
+            f"  no {ACQUISITION_RECORD} in {source.name}: "
+            "the records written do not name the image or acquisition this was made from\n"
+        )
     if result.frames_skipped:
         stdout.write(f"  skipped {len(result.frames_skipped)} untimed frame(s)\n")
     if camera.frames_dropped:

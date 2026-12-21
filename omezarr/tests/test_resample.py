@@ -10,13 +10,13 @@ from ome_zarr_writer import (
     DownscaleType,
     Dtype,
     Local,
-    OMEZarrWriter,
     ScaleLevel,
     UIVec3D,
     UVec3D,
     Vec3D,
     WriterConfig,
 )
+from ome_zarr_writer.array.ts import TSArrayReader, TSArrayWriter
 from ome_zarr_writer.deskew import deskew_slice, deskew_volume
 from ome_zarr_writer.resample import (
     READOUT_ORDERS,
@@ -25,10 +25,12 @@ from ome_zarr_writer.resample import (
     OutputFrame,
     OutputMapping,
     PlaneAccumulator,
+    ProjectionAxis,
     ReadoutOrder,
     camera_frame_mapping,
     overlap_weights,
     plane_coordinate,
+    projection_map,
     resample_dataset,
     row_delays,
     row_light_intervals,
@@ -464,16 +466,16 @@ def _sheared_grid(n_planes: int, height: int, width: int, *, shear_xz: float, sh
 
 def _write_dataset(target: Path, grid: WriterConfig, frames: np.ndarray) -> Path:
     """Store `frames` as the dataset `<target>.ome.zarr` on `grid`; return its path."""
-    writer = OMEZarrWriter(slots=3)
+    store = target.with_name(f"{target.name}.ome.zarr")
+    grid.dataset.write_metadata(store)
+    # Written directly: the frame writer's worker processes take longer to start than a test should.
+    array = TSArrayWriter()
+    array.open(store / "0")
     try:
-        writer.begin_stack(grid, Local(target=target))
-        for frame in frames:
-            with writer.new_frame() as lease:
-                np.copyto(lease, frame)
-        writer.end_stack()
+        array.write_slice(0, 0, frames)
     finally:
-        writer.close()
-    return target.with_name(f"{target.name}.ome.zarr")
+        array.close()
+    return store
 
 
 def test_resample_dataset_sheet_along_the_motion_resamples_in_the_camera_frame_without_a_stage_matrix(
@@ -516,3 +518,125 @@ def test_resample_dataset_voxel_size_that_is_not_positive_is_refused_in_either_f
         )
 
     assert not (tmp_path / "c1.ome.zarr").exists()
+
+
+def _seen_at(
+    grid: WriterConfig, frame: OutputFrame, stage_um: np.ndarray, row: np.ndarray, column: np.ndarray
+) -> np.ndarray:
+    """Where the point is that sensor pixel `(row, column)` sees with the stage at `stage_um`, as `(z, y, x)`.
+
+    `grid` is the acquired dataset's, in stage coordinates. In the camera frame the answer is in that
+    dataset's own coordinates: z is the stage position, and y and x are the pixel's place on the sensor,
+    moved by the shear times the stage position. In the stage frame, for a sheet tilted along its columns
+    only, z runs along the scan, y across it and x into the sample, from the point pixel (0, 0) sees with
+    the stage at the dataset's z origin. Which way the stage is moving does not enter into it.
+    """
+    assert grid.origin is not None
+    origin, voxel = grid.origin, grid.voxel_size
+    if frame == "camera":
+        y = origin.y + row * voxel.y + grid.shear_yz * stage_um
+        x = origin.x + column * voxel.x + grid.shear_xz * stage_um
+        return np.stack(np.broadcast_arrays(stage_um, y, x), axis=-1)
+    assert grid.shear_yz == 0.0
+    along_scan, into_sample = grid.shear_xz, np.sqrt(1.0 - grid.shear_xz**2)
+    z = stage_um + column * voxel.x * along_scan
+    y = origin.y + row * voxel.y
+    x = origin.x + grid.shear_xz * origin.z + column * voxel.x * into_sample
+    return np.stack(np.broadcast_arrays(z, y, x), axis=-1)
+
+
+@pytest.mark.parametrize(
+    ("output_frame", "reverse", "dropped_axis"),
+    [
+        ("camera", False, "z"),
+        ("camera", False, "x"),
+        ("camera", False, "y"),
+        ("camera", True, "y"),
+        ("stage", False, "y"),
+        ("stage", True, "y"),
+        pytest.param("camera", True, "z", marks=pytest.mark.slow),
+        pytest.param("camera", True, "x", marks=pytest.mark.slow),
+        pytest.param("stage", False, "z", marks=pytest.mark.slow),
+        pytest.param("stage", False, "x", marks=pytest.mark.slow),
+        pytest.param("stage", True, "z", marks=pytest.mark.slow),
+        pytest.param("stage", True, "x", marks=pytest.mark.slow),
+    ],
+)
+def test_resample_pictures_show_a_linear_scene_at_the_positions_they_report(
+    tmp_path: Path, output_frame: OutputFrame, reverse: bool, dropped_axis: ProjectionAxis
+) -> None:
+    n_planes, height, width = 8, 16, 10
+    s1 = _sheared_grid(n_planes, height, width, shear_xz=0.5, shear_yz=-0.25 if output_frame == "camera" else 0.0)
+    assert s1.origin is not None
+    spacing = s1.voxel_size.z
+    # In the stage frame a tilted sheet reaches the end planes of a column only in part, so a picture averaged
+    # along the scan can be compared only where the scene does not change along it.
+    along_scan = 0.0 if (output_frame, dropped_axis) == ("stage", "z") else 7.0
+    slope = np.array([along_scan, 40.0, 30.0])
+
+    def scene(position_zyx: np.ndarray) -> np.ndarray:
+        # Brightness is linear in position, so the mean of any voxels is the scene at their mean position.
+        return 3000.0 + position_zyx @ slope
+
+    # One frame per plane, exposed while the stage crosses it: the frame shows the scene at the plane's middle.
+    # A reverse pass starts at the far end of its window and comes down to the dataset's z origin.
+    plane, row, column = np.meshgrid(np.arange(n_planes), np.arange(height), np.arange(width), indexing="ij")
+    travelled = (plane + 0.5) * spacing
+    stage_um = s1.origin.z + (n_planes * spacing - travelled if reverse else travelled)
+    frames = np.round(scene(_seen_at(s1, output_frame, stage_um, row, column))).astype(np.uint16)
+    source = _write_dataset(tmp_path / "s1", s1, frames)
+
+    ttl = 0.003 * np.arange(n_planes + 1)
+    result = resample_dataset(
+        source,
+        Local(target=tmp_path / "c1"),
+        ttl_s=ttl,
+        timing=FrameTiming(frame_start_s=ttl[:-1], frame_end_s=ttl[1:]),
+        plane_spacing=spacing,
+        output_frame=output_frame,
+        reverse_pass=reverse,
+        image_2d_storage=Local(target=tmp_path / "c1.2d"),
+        overview_storage=Local(target=tmp_path / "c1.overview"),
+        overview_drop_axis=dropped_axis,
+    )
+
+    assert result.image_2d is not None
+    assert result.overview is not None
+    assert result.image_2d.resampled_to_um is None
+    assert result.overview.resampled_to_um == 1.0
+    # A C1 voxel holds the scene at its own place only where the scan reached the whole of it: where the scene
+    # changes along the scan its whole thickness, otherwise any of it. `offset` is how far along the motion,
+    # in planes, the pixel behind each voxel sits.
+    n_out, out_h, out_w = result.mapping.out_shape
+    per_row, per_column, constant = result.mapping.skew
+    offset = per_row * np.arange(out_h)[:, None] + per_column * np.arange(out_w) + constant
+    index = np.arange(n_out)[:, None, None] + result.mapping.first_plane
+    if along_scan:
+        reached = (index >= offset - 1e-9) & (index + 1 <= n_planes + offset + 1e-9)
+    else:
+        reached = (index + 1 > offset + 1e-9) & (index < n_planes + offset - 1e-9)
+    behind = reached.all(axis="zyx".index(dropped_axis))
+    comparable = behind if dropped_axis == "z" else behind.T
+    last = np.array(comparable.shape) - 1
+    for picture in (result.image_2d, result.overview):
+        stored = TSArrayReader(Path(picture.target) / "0").read_3d(0, 1)[0].astype(np.float64)
+        rows, columns = np.indices(stored.shape)
+        position = np.stack([rows, columns, np.ones_like(rows)], axis=-1) @ picture.pixel_to_um.T
+        # Where the pixel was taken from in the picture at C1's pixel size: between which of its pixels. A
+        # resampled picture repeats its edge value beyond the first and last pixel centres it was made from.
+        taken_at = (position - result.image_2d.pixel_to_um[:, 2]) @ np.linalg.pinv(result.image_2d.pixel_to_um[:, :2]).T
+        low, high = np.floor(taken_at + 1e-9).astype(int), np.ceil(taken_at - 1e-9).astype(int)
+        inside = np.all((low >= 0) & (high <= last), axis=-1)
+        low, high = np.clip(low, 0, last), np.clip(high, 0, last)
+        for r in (low[..., 0], high[..., 0]):
+            for c in (low[..., 1], high[..., 1]):
+                inside &= comparable[r, c]
+        assert inside.sum() >= 6
+        # The scene is rounded when it is stored, a resampled voxel when it is written, and the picture again.
+        np.testing.assert_allclose(stored[inside], scene(position)[inside], atol=1.51)
+
+
+def test_projection_map_sheared_grid_reports_how_far_the_voxels_behind_a_pixel_spread() -> None:
+    _, averaged_um = projection_map("z", _sheared_grid(6, 10, 15, shear_xz=0.5, shear_yz=-0.25))
+
+    assert averaged_um == pytest.approx((12.0, 3.0, 6.0)), "6 planes of 2 um, tilted by 0.25 in y and 0.5 in x"

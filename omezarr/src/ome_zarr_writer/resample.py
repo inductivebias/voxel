@@ -896,13 +896,105 @@ RESAMPLING_METHOD: Mapping[str, str] = MappingProxyType(
 )
 
 
+type ProjectionAxis = Literal["z", "y", "x"]
+
+# The C1 array axes (0 plane, 1 row, 2 column) that a projection's rows and columns follow.
+_PROJECTION_AXES: Mapping[ProjectionAxis, tuple[int, int]] = MappingProxyType({"z": (1, 2), "x": (1, 0), "y": (2, 0)})
+
+
+@dataclass(frozen=True)
+class Projection:
+    """A 2D picture of C1, stored as its own dataset: the mean of C1 along `dropped_axis`.
+
+    `pixel_to_um` (3 x 3) maps a pixel `(row, column, 1)` to a position `(z, y, x)` in C1's physical
+    frame: the average position of the C1 voxels the pixel was averaged from. Every voxel along
+    `dropped_axis` has the same weight in the mean, so that is the midpoint of the run of voxels. In a
+    sheared C1 the run is tilted, and the midpoint follows the tilt. The picture's own stored transform
+    keeps C1's origin and has no shear, so it does not say this; `pixel_to_um` does. For a reverse pass
+    (see `resample_dataset`) the positions are where the voxels really were, not where C1's stored
+    transform puts them.
+
+    `averaged_um` is the length of that run along `(z, y, x)`: the thickness averaged along
+    `dropped_axis` and, in a sheared C1, how far the run spreads across the picture.
+
+    `resampled_to_um` is the pixel size the mean was then resampled to, or `None` for C1's own pixels.
+    """
+
+    target: Path | S3Path
+    dropped_axis: ProjectionAxis
+    pixel_to_um: np.ndarray
+    averaged_um: tuple[float, float, float]
+    resampled_to_um: float | None = None
+
+
+def _shear_matrix(grid: WriterConfig) -> np.ndarray:
+    shear = np.eye(3)
+    shear[1, 0], shear[2, 0] = grid.shear_yz, grid.shear_xz
+    return shear
+
+
+def stored_positions(grid: WriterConfig) -> np.ndarray:
+    """The 3 x 4 matrix taking a voxel index `(plane, row, column, 1)` to the `(z, y, x)` `grid`'s transform gives."""
+    voxel, origin = grid.voxel_size, grid.origin
+    start = (0.0, 0.0, 0.0) if origin is None else (origin.z, origin.y, origin.x)
+    return _shear_matrix(grid) @ np.column_stack([np.diag([voxel.z, voxel.y, voxel.x]), start])
+
+
+def _reverse_pass_positions(
+    grid: WriterConfig, mapping: OutputMapping, *, source_z: float, n_planes: int, plane_spacing: float
+) -> np.ndarray:
+    """As `stored_positions`, but where C1's voxels really were in a reverse pass (see `resample_dataset`).
+
+    C1's transform puts TTL 0 at the source's z origin `source_z` and counts z up in the order the planes
+    were acquired. The pass started `n_planes * plane_spacing` beyond that origin and came down to it, so a
+    plane's true z is its stored z mirrored about the middle of that window. The mirrored z is also what
+    the shear of a camera-frame C1 acts on, because the source's shear is per unit of stage position.
+
+    The stage frame was built by taking that same shear along the direction of travel, the wrong way for
+    such a pass. Each voxel is then off along the scan axis by twice its pixel's offset along the motion
+    (`OutputMapping.skew`); its other two coordinates do not depend on the direction.
+    """
+    voxel, origin = grid.voxel_size, grid.origin
+    oz, oy, ox = (0.0, 0.0, 0.0) if origin is None else (origin.z, origin.y, origin.x)
+    per_row, per_column, constant = 2.0 * plane_spacing * mapping.skew
+    unsheared = np.array(
+        [
+            [-voxel.z, per_row, per_column, 2.0 * source_z + n_planes * plane_spacing - oz + constant],
+            [0.0, voxel.y, 0.0, oy],
+            [0.0, 0.0, voxel.x, ox],
+        ]
+    )
+    return _shear_matrix(grid) @ unsheared
+
+
+def projection_map(
+    dropped_axis: ProjectionAxis, grid: WriterConfig, positions: np.ndarray | None = None
+) -> tuple[np.ndarray, tuple[float, float, float]]:
+    """`Projection.pixel_to_um` and `Projection.averaged_um` for the mean of `grid` along `dropped_axis`.
+
+    `positions` (3 x 4, as from `stored_positions`) says where each voxel is when that is not where
+    `grid`'s own transform puts it.
+    """
+    shape = grid.volume_shape
+    # A voxel's index (plane, row, column) sits at `start + step @ index`.
+    placed = stored_positions(grid) if positions is None else positions
+    step, start = placed[:, :3], placed[:, 3]
+    dropped = "zyx".index(dropped_axis)
+    rows, columns = _PROJECTION_AXES[dropped_axis]
+    n_averaged = (shape.z, shape.y, shape.x)[dropped]
+    midpoint = start + step[:, dropped] * (n_averaged - 1) / 2
+    run = np.abs(step[:, dropped]) * n_averaged
+    return np.column_stack([step[:, rows], step[:, columns], midpoint]), (float(run[0]), float(run[1]), float(run[2]))
+
+
 @dataclass(frozen=True)
 class ResampleResult:
     """What `resample_dataset` wrote and which frames it used.
 
     C1 was written through `mapping`, onto the grid `config`. `frame_matrices` holds
     `OutputMapping.matrix` for each output frame under the geometry used, whichever frame was written;
-    a frame that cannot express the geometry has `None`.
+    a frame that cannot express the geometry has `None`. `image_2d` and `overview` are the 2D pictures
+    of C1 that were asked for.
     """
 
     target: Path | S3Path
@@ -914,8 +1006,8 @@ class ResampleResult:
     frames_skipped: tuple[int, ...]
     open_slots: int
     open_planes: int
-    image_2d_target: Path | S3Path | None = None
-    overview_target: Path | S3Path | None = None
+    image_2d: Projection | None = None
+    overview: Projection | None = None
 
 
 @dataclass(frozen=True)
@@ -1014,14 +1106,18 @@ def _resample_2d_to_pixel_um(
     proj: np.ndarray,
     voxel_yx: tuple[float, float],
     target_um: float,
-) -> np.ndarray:
-    """Resample a 2D array from ``voxel_yx`` micrometers/pixel to isotropic ``target_um`` pixels."""
+) -> tuple[np.ndarray, np.ndarray]:
+    """Resample a 2D array from ``voxel_yx`` micrometers/pixel to isotropic ``target_um`` pixels.
+
+    Returns the new array and the 3 x 3 matrix taking one of its pixels `(row, column, 1)` to the
+    place in `proj`, in fractional pixels, that it was sampled at.
+    """
     h, w = proj.shape
     vy, vx = voxel_yx
     new_h = max(1, round(h * vy / target_um))
     new_w = max(1, round(w * vx / target_um))
     if new_h == h and new_w == w:
-        return proj
+        return proj, np.eye(3)
     # Separable 1D interpolation along Y then X in physical micrometer coordinates.
     src_y = (np.arange(h, dtype=np.float64) + 0.5) * vy
     dst_y = (np.arange(new_h, dtype=np.float64) + 0.5) * target_um
@@ -1034,7 +1130,15 @@ def _resample_2d_to_pixel_um(
     out = np.empty((new_h, new_w), dtype=np.float32)
     for row in range(new_h):
         out[row, :] = np.interp(dst_x, src_x, tmp[row, :])
-    return out
+    # Both grids start at the same edge, so the centre of pixel i is at (i + 0.5) pixels of its own size.
+    sampled_at = np.array(
+        [
+            [target_um / vy, 0.0, 0.5 * target_um / vy - 0.5],
+            [0.0, target_um / vx, 0.5 * target_um / vx - 0.5],
+            [0.0, 0.0, 1.0],
+        ]
+    )
+    return out, sampled_at
 
 
 def _write_2d_omezarr(
@@ -1084,9 +1188,9 @@ def _cast_to_dtype(arr: np.ndarray, dtype: np.dtype) -> np.ndarray:
 class _OverviewAccumulator:
     """Accumulates a 2D mean projection along ``drop_axis`` while C1 planes stream."""
 
-    def __init__(self, drop_axis: Literal["z", "y", "x"], out_shape: tuple[int, int, int]) -> None:
+    def __init__(self, drop_axis: ProjectionAxis, out_shape: tuple[int, int, int]) -> None:
         n_out, out_h, out_w = out_shape
-        self.drop_axis = drop_axis
+        self.drop_axis: ProjectionAxis = drop_axis
         self.plane_idx = 0
         if drop_axis == "z":
             self._buf = np.zeros((out_h, out_w), dtype=np.float64)
@@ -1107,6 +1211,8 @@ class _OverviewAccumulator:
         self.plane_idx += 1
 
     def finalize(self, voxel: UVec3D, origin: Vec3D) -> tuple[np.ndarray, tuple[float, float], tuple[float, float]]:
+        """The projection, with rows and columns along the C1 axes `_PROJECTION_AXES` names, and the
+        pixel size and origin it is stored with."""
         if self.drop_axis == "z":
             return (
                 (self._buf / max(1, self.plane_idx)).astype(np.float32),
@@ -1124,38 +1230,45 @@ def _write_overview_outputs(
     voxel: UVec3D,
     origin: Vec3D,
     config: WriterConfig,
+    positions: np.ndarray | None,
     backend: ArrayWriter.Backend,
     image_2d_storage: Storage | None,
     overview_storage: Storage | None,
     overview_pixel_um: float,
-) -> tuple[Path | S3Path | None, Path | S3Path | None]:
+) -> tuple[Projection | None, Projection | None]:
+    """Store the projection at C1's pixel size and at `overview_pixel_um`.
+
+    `config` is C1's grid and `positions` where its voxels are, as `projection_map` takes them.
+    """
     proj_f, voxel_2d, origin_2d = overview.finalize(voxel, origin)
+    dropped = overview.drop_axis
+    pixel_to_um, averaged_um = projection_map(dropped, config, positions)
     dtype = config.dtype.dtype
-    image_2d_target = (
-        _write_2d_omezarr(
-            _cast_to_dtype(proj_f, dtype),
-            storage=image_2d_storage,
-            voxel_yx=voxel_2d,
+
+    def write(picture: np.ndarray, storage: Storage, voxel_yx: tuple[float, float]) -> Path | S3Path:
+        target = _write_2d_omezarr(
+            _cast_to_dtype(picture, dtype),
+            storage=storage,
+            voxel_yx=voxel_yx,
+            # The stored transform stays C1's own origin on the two axes kept, without C1's shear or the
+            # shift resampling causes. `Projection.pixel_to_um` is where the pixels sit.
             origin_yx=origin_2d,
             config=config,
             backend=backend,
         )
-        if image_2d_storage is not None
-        else None
-    )
-    overview_target = (
-        _write_2d_omezarr(
-            _cast_to_dtype(_resample_2d_to_pixel_um(proj_f, voxel_2d, overview_pixel_um), dtype),
-            storage=overview_storage,
-            voxel_yx=(overview_pixel_um, overview_pixel_um),
-            origin_yx=origin_2d,
-            config=config,
-            backend=backend,
-        )
-        if overview_storage is not None
-        else None
-    )
-    return image_2d_target, overview_target
+        if target is None:
+            raise RuntimeError("OMEZarrWriter did not expose a target path")
+        return target
+
+    image_2d: Projection | None = None
+    if image_2d_storage is not None:
+        image_2d = Projection(write(proj_f, image_2d_storage, voxel_2d), dropped, pixel_to_um, averaged_um)
+    overview_2d: Projection | None = None
+    if overview_storage is not None:
+        resampled, sampled_at = _resample_2d_to_pixel_um(proj_f, voxel_2d, overview_pixel_um)
+        target = write(resampled, overview_storage, (overview_pixel_um, overview_pixel_um))
+        overview_2d = Projection(target, dropped, pixel_to_um @ sampled_at, averaged_um, overview_pixel_um)
+    return image_2d, overview_2d
 
 
 def resample_dataset(
@@ -1178,8 +1291,9 @@ def resample_dataset(
     image_2d_storage: Storage | None = None,
     overview_storage: Storage | None = None,
     overview_pixel_um: float = 1.0,
-    overview_drop_axis: Literal["z", "y", "x"] = "z",
+    overview_drop_axis: ProjectionAxis = "z",
     on_plane: Callable[[np.ndarray], None] | None = None,
+    reverse_pass: bool = False,
 ) -> ResampleResult:
     """Stream S1 frames from `source` onto the TTL planes and write C1 to `storage`.
 
@@ -1192,6 +1306,12 @@ def resample_dataset(
     C1 is unsheared, with voxel size
     `(plane_spacing, *voxel_size_yx)` (default: the camera's sampling along each stage axis).
     Frames without a usable time are skipped and returned in `frames_skipped`.
+
+    `reverse_pass` says the stage moved toward smaller positions and `source`'s geometry is in stage
+    coordinates: its z origin is the low end of the pass, where the last TTL sits, and its shear is per
+    unit of stage position. C1 is written exactly as without it, planes in the order acquired from that
+    origin upward, so C1's own transform is then mirrored along the scan axis. Only the 2D pictures'
+    `Projection.pixel_to_um` differ: they say where the pixels really were.
     """
     if not (math.isfinite(plane_spacing) and plane_spacing > 0.0):
         raise ValueError(f"plane_spacing must be positive, got {plane_spacing}")
@@ -1270,14 +1390,20 @@ def resample_dataset(
     if target is None:
         raise RuntimeError("OMEZarrWriter did not expose a target path")
 
-    image_2d_target: Path | S3Path | None = None
-    overview_target: Path | S3Path | None = None
+    image_2d: Projection | None = None
+    overview_2d: Projection | None = None
     if overview is not None:
-        image_2d_target, overview_target = _write_overview_outputs(
+        positions = None
+        if reverse_pass:
+            positions = _reverse_pass_positions(
+                config, mapping, source_z=geometry.origin.z, n_planes=model.n_planes, plane_spacing=plane_spacing
+            )
+        image_2d, overview_2d = _write_overview_outputs(
             overview,
             voxel=voxel,
             origin=origin,
             config=config,
+            positions=positions,
             backend=backend,
             image_2d_storage=image_2d_storage,
             overview_storage=overview_storage,
@@ -1297,8 +1423,8 @@ def resample_dataset(
         frames_skipped=resampler.frames_skipped,
         open_slots=accumulator.n_slots,
         open_planes=accumulator.open_planes,
-        image_2d_target=image_2d_target,
-        overview_target=overview_target,
+        image_2d=image_2d,
+        overview=overview_2d,
     )
 
 
