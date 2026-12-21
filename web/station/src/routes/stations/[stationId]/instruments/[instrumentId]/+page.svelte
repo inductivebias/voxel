@@ -28,6 +28,7 @@
   import { planOverlap, prefs } from '$lib/core/prefs';
   import { formatSpatialValue, getSpatialUnit } from '$lib/core/spatial-units';
   import MetadataEditor from '$lib/features/run/MetadataEditor.svelte';
+  import OutputProcessingControls from './OutputProcessingControls.svelte';
   import { acquisitionHref, deviceHref } from '$lib/navigation';
   import PageHeader from '$lib/shell/PageHeader.svelte';
   import { Badge, Button, Checkbox, CollapsibleSection, Field, Section, Select, SpinBox, TextBox } from '@voxel/kit';
@@ -809,6 +810,9 @@
               />
             </Field>
           </fieldset>
+          <div class="mt-4 border-t border-line pt-4">
+            <OutputProcessingControls {instrument} disabled={Boolean(capture)} reportError={reportFailure} />
+          </div>
         </CollapsibleSection>
 
         <CollapsibleSection heading="Format" bind:open={formatOpen}>
@@ -900,6 +904,9 @@
               />
             </Field>
           </fieldset>
+          <div class="mt-4 border-t border-line pt-4">
+            <OutputProcessingControls {instrument} disabled={Boolean(capture)} reportError={reportFailure} />
+          </div>
         </CollapsibleSection>
       </Section>
     {/if}

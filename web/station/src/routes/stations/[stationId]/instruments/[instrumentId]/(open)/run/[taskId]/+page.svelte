@@ -21,6 +21,7 @@
   import { prefs } from '$lib/core/prefs';
   import { getSpatialUnit } from '$lib/core/spatial-units';
   import FieldRow from '$lib/features/run/FieldRow.svelte';
+  import OutputProcessingControls from '../../../OutputProcessingControls.svelte';
   import StageNumericField from '$lib/features/run/StageNumericField.svelte';
   import PageHeader from '$lib/shell/PageHeader.svelte';
   import {
@@ -1042,6 +1043,9 @@
           {@render darkFramesField()}
           {@render save2DImageField()}
         </div>
+      </Section>
+      <Section heading="Processing & Resampling" variant="bordered">
+        <OutputProcessingControls {instrument} {disabled} reportError={reportFailure} />
       </Section>
     {/if}
 
