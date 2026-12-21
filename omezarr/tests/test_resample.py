@@ -1,20 +1,35 @@
 """Tests for resampling free-running camera frames onto stage planes (`ome_zarr_writer.resample`)."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from ome_zarr_writer import (
+    DownscaleType,
+    Dtype,
+    Local,
+    OMEZarrWriter,
+    ScaleLevel,
+    UIVec3D,
+    UVec3D,
+    Vec3D,
+    WriterConfig,
+)
 from ome_zarr_writer.deskew import deskew_slice, deskew_volume
 from ome_zarr_writer.resample import (
     READOUT_ORDERS,
     FrameResampler,
     FrameTiming,
+    OutputFrame,
     OutputMapping,
     PlaneAccumulator,
     ReadoutOrder,
     camera_frame_mapping,
     overlap_weights,
     plane_coordinate,
+    resample_dataset,
     row_delays,
     row_light_intervals,
     stage_basis,
@@ -431,3 +446,73 @@ def test_time_model_without_a_covering_trace_is_linear_between_ttls():
 
     assert short.name == "ttl_piecewise_linear"
     assert plane_coordinate(0.25, short) == pytest.approx(0.25)
+
+
+def _sheared_grid(n_planes: int, height: int, width: int, *, shear_xz: float, shear_yz: float = 0.0) -> WriterConfig:
+    return WriterConfig(
+        volume_shape=UIVec3D(z=n_planes, y=height, x=width),
+        voxel_size=UVec3D(z=2.0, y=0.4, x=0.4),
+        dtype=Dtype.UINT16,
+        max_level=ScaleLevel.L0,
+        downscale_type=DownscaleType.MEAN,
+        origin=Vec3D(z=100.0, y=10.0, x=20.0),
+        shear_xz=shear_xz,
+        shear_yz=shear_yz,
+        channel_label="green",
+    )
+
+
+def _write_dataset(target: Path, grid: WriterConfig, frames: np.ndarray) -> Path:
+    """Store `frames` as the dataset `<target>.ome.zarr` on `grid`; return its path."""
+    writer = OMEZarrWriter(slots=3)
+    try:
+        writer.begin_stack(grid, Local(target=target))
+        for frame in frames:
+            with writer.new_frame() as lease:
+                np.copyto(lease, frame)
+        writer.end_stack()
+    finally:
+        writer.close()
+    return target.with_name(f"{target.name}.ome.zarr")
+
+
+def test_resample_dataset_sheet_along_the_motion_resamples_in_the_camera_frame_without_a_stage_matrix(
+    tmp_path: Path,
+) -> None:
+    grid = _sheared_grid(3, 4, 6, shear_xz=1.0)
+    source = _write_dataset(tmp_path / "s1", grid, np.full((3, 4, 6), 1000, dtype=np.uint16))
+    ttl = 0.003 * np.arange(4)
+
+    result = resample_dataset(
+        source,
+        Local(target=tmp_path / "c1"),
+        ttl_s=ttl,
+        timing=FrameTiming(frame_start_s=ttl[:-1], frame_end_s=ttl[1:]),
+        plane_spacing=2.0,
+        output_frame="camera",
+    )
+
+    assert result.frame_matrices["stage"] is None, "a sheet along the motion has no stage frame"
+    np.testing.assert_array_equal(result.frame_matrices["camera"], result.mapping.matrix)
+    assert (result.config.shear_xz, result.config.voxel_size.z) == (1.0, 2.0), "the grid returned is the one written"
+
+
+@pytest.mark.parametrize("output_frame", ["camera", "stage"])
+@pytest.mark.parametrize("voxel_size_yx", [(0.0, 0.0), (0.4, -0.4), (float("nan"), 0.4), (float("inf"), 0.4)])
+def test_resample_dataset_voxel_size_that_is_not_positive_is_refused_in_either_frame(
+    tmp_path: Path, output_frame: OutputFrame, voxel_size_yx: tuple[float, float]
+) -> None:
+    ttl = 0.003 * np.arange(4)
+
+    with pytest.raises(ValueError, match="voxel_size_yx must be positive"):
+        resample_dataset(
+            tmp_path / "never-read.ome.zarr",
+            Local(target=tmp_path / "c1"),
+            ttl_s=ttl,
+            timing=FrameTiming(frame_start_s=ttl[:-1], frame_end_s=ttl[1:]),
+            plane_spacing=2.0,
+            output_frame=output_frame,
+            voxel_size_yx=voxel_size_yx,
+        )
+
+    assert not (tmp_path / "c1.ome.zarr").exists()

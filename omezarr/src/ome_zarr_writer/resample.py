@@ -23,9 +23,10 @@ interval ``[ttl_s[k], ttl_s[k + 1])``. This module builds C1, one image per plan
 """
 
 import math
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal
 
 import numpy as np
@@ -386,6 +387,10 @@ def camera_frame_mapping(
     return OutputMapping("camera", matrix, in_shape, (n_planes, height, width), first_plane=0)
 
 
+class NoStageFrameError(ValueError):
+    """The sheet lies along the motion, so nothing moves out of it and no stage frame can be built."""
+
+
 @dataclass(frozen=True)
 class StageBasis:
     """Orthonormal stage-frame axes in the camera basis (sensor column, sensor row, sheet normal)."""
@@ -403,10 +408,13 @@ def stage_basis(shear_xz: float, shear_yz: float) -> StageBasis:
     of the sheet. `lateral` is the axis orthogonal to the motion nearest the sensor rows, and `depth`
     completes the set so that (depth, lateral, motion), C1's (x, y, z), is right-handed; it points
     along increasing sensor columns.
+
+    Raises:
+        NoStageFrameError: if the shear leaves no motion out of the sheet.
     """
     in_sheet = shear_xz**2 + shear_yz**2
     if not in_sheet < 1.0:
-        raise ValueError(f"Shear ({shear_xz}, {shear_yz}) leaves no motion out of the sheet")
+        raise NoStageFrameError(f"Shear ({shear_xz}, {shear_yz}) leaves no motion out of the sheet")
     motion = np.array([shear_xz, shear_yz, math.sqrt(1.0 - in_sheet)])
     row = np.array([0.0, 1.0, 0.0])
     lateral = row - shear_yz * motion
@@ -879,12 +887,28 @@ class FrameResampler:
         yield from self.accumulator.close_all()
 
 
+# How `resample_dataset` fills a C1 voxel, in the words a record of its output uses. Change it with the
+# code it names: the splat kernels split a pixel's light along the motion by the time spent in each plane
+# (`_pieces`) and between the two nearest voxels across it (`two_tap`), and `_close_slot` divides what
+# reached a voxel by its weight.
+RESAMPLING_METHOD: Mapping[str, str] = MappingProxyType(
+    {"weights": "time_overlap", "lateral": "2-tap", "reduction": "weighted_mean"}
+)
+
+
 @dataclass(frozen=True)
 class ResampleResult:
-    """What `resample_dataset` wrote and which frames it used."""
+    """What `resample_dataset` wrote and which frames it used.
+
+    C1 was written through `mapping`, onto the grid `config`. `frame_matrices` holds
+    `OutputMapping.matrix` for each output frame under the geometry used, whichever frame was written;
+    a frame that cannot express the geometry has `None`.
+    """
 
     target: Path | S3Path
     mapping: OutputMapping
+    frame_matrices: Mapping[OutputFrame, np.ndarray | None]
+    config: WriterConfig
     coverage: np.ndarray
     frames_used: int
     frames_skipped: tuple[int, ...]
@@ -963,6 +987,27 @@ def _output_geometry(
     anchor_x = source.origin.x + source.shear_xz * oz
     origin = Vec3D(z=oz + (mapping.first_plane + 0.5) * plane_spacing, y=anchor_y + u0, x=anchor_x + v0)
     return mapping, UVec3D(z=plane_spacing, y=du, x=dv), origin, 0.0, 0.0
+
+
+def _frame_matrices(
+    written: OutputMapping,
+    source: SourceGeometry,
+    shape: UIVec3D,
+    n_planes: int,
+    *,
+    plane_spacing: float,
+    voxel_size_yx: tuple[float, float] | None,
+) -> dict[OutputFrame, np.ndarray | None]:
+    """`ResampleResult.frame_matrices`, given the mapping C1 is written through."""
+    other: OutputFrame = "stage" if written.frame == "camera" else "camera"
+    try:
+        unused = _output_geometry(
+            source, shape, n_planes, output_frame=other, plane_spacing=plane_spacing, voxel_size_yx=voxel_size_yx
+        )[0].matrix
+    except NoStageFrameError:
+        # A camera-frame resample of such a sheet still works; it just has no stage-frame counterpart.
+        unused = None
+    return {written.frame: written.matrix, other: unused}
 
 
 def _resample_2d_to_pixel_um(
@@ -1150,6 +1195,9 @@ def resample_dataset(
     """
     if not (math.isfinite(plane_spacing) and plane_spacing > 0.0):
         raise ValueError(f"plane_spacing must be positive, got {plane_spacing}")
+    # Checked for either frame: the camera frame does not use it, but the stage-frame matrix returned does.
+    if voxel_size_yx is not None and not all(math.isfinite(size) and size > 0.0 for size in voxel_size_yx):
+        raise ValueError(f"voxel_size_yx must be positive, got {voxel_size_yx}")
     model = _as_model(ttl_s)
     meta = OmeZarrDataset.read_metadata(source)
     shape = meta.volume_shape
@@ -1240,6 +1288,10 @@ def resample_dataset(
     return ResampleResult(
         target=target,
         mapping=mapping,
+        frame_matrices=_frame_matrices(
+            mapping, geometry, shape, model.n_planes, plane_spacing=plane_spacing, voxel_size_yx=voxel_size_yx
+        ),
+        config=config,
         coverage=resampler.coverage,
         frames_used=int(resampler.timed.size),
         frames_skipped=resampler.frames_skipped,

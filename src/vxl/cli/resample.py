@@ -9,10 +9,18 @@ For each camera this writes, under the output directory:
 - ``<channel>.coverage.npz``: ``coverage`` (planes x S1 rows), the fraction of each plane's TTL
   interval that the row observed. Zero marks a plane the row never saw; its C1 voxels hold ``cval``.
 - ``<channel>.resample.json``: the inputs, time model and frame accounting needed to rebuild C1.
+
+Inside C1, ``tform/voxel/resample.json`` holds the same and what ties C1 to its source, for tools that
+follow an image through later processing: C1's own image ID and S1's (read from
+``tform/voxel/acquisition.json`` inside S1), which TTLs and time model placed the planes, the row timing,
+the matrix of each output frame, how voxels were filled, and the grid written. Its paths are relative to
+itself, so C1 can move together with its pass.
 """
 
+import datetime
 import json
 import math
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,15 +30,25 @@ import numpy as np
 from ome_zarr_writer import Local
 from ome_zarr_writer.resample import (
     READOUT_ORDERS,
+    RESAMPLING_METHOD,
     FrameTiming,
     OutputFrame,
     ReadoutOrder,
+    ResampleResult,
     TimeModel,
     resample_dataset,
     time_model,
 )
+from vxl_records import new_image_id
+from vxl_records.tform import ACQUISITION_RECORD, RESAMPLE_RECORD
+from vxl_records.tform.resample import resample_record
+
+from vxl._utils.files import write_whole
+from vxl._utils.software import software_version
 
 _DEFAULT_OUTPUT = "resampled"
+# The fields of ``<channel>.resample.json`` that hold paths. The record inside C1 gives them relative to itself.
+_PATH_FIELDS = ("source", "image_2d", "overview", "scan_json")
 
 
 @dataclass(frozen=True)
@@ -57,6 +75,7 @@ class FreeRunPass:
 
     directory: Path
     free_run: Mapping[str, Any]
+    events_path: Path
     time_model: TimeModel
     cameras: dict[str, CameraEvents]
     scan_axis: str = "z"
@@ -64,6 +83,18 @@ class FreeRunPass:
     @property
     def ttl_s(self) -> np.ndarray:
         return self.time_model.ttl_s
+
+    @property
+    def ttl_source(self) -> str | None:
+        """Which TTLs the pass says ``ttl_s`` holds (``di`` or ``virtual``), or ``None`` when it does not say."""
+        source = self.free_run.get("ttl_source")
+        return source if isinstance(source, str) else None
+
+    @property
+    def scan_direction(self) -> Literal[1, -1] | None:
+        """Which way the pass says the stage moved along the scan axis, or ``None`` when it does not say."""
+        direction = self.free_run.get("scan_direction")
+        return 1 if direction == 1 else -1 if direction == -1 else None
 
     @property
     def plane_spacing_um(self) -> float:
@@ -140,7 +171,41 @@ def load_free_run_pass(directory: Path) -> FreeRunPass:
         )
     model = time_model(ttl_s, arrays.get("encoder_t_s"), arrays.get("encoder_um"), direction=direction)
     scan_axis = str((record.get("line_scan") or {}).get("axis") or free_run.get("scan_axis") or "z")
-    return FreeRunPass(directory=directory, free_run=free_run, time_model=model, cameras=cameras, scan_axis=scan_axis)
+    return FreeRunPass(
+        directory=directory,
+        free_run=free_run,
+        events_path=events_path,
+        time_model=model,
+        cameras=cameras,
+        scan_axis=scan_axis,
+    )
+
+
+@dataclass(frozen=True)
+class AcquiredImage:
+    """What a resample takes from the record inside the acquired dataset it reads."""
+
+    image_id: str
+
+
+def read_acquired_image(store: Path) -> AcquiredImage | None:
+    """Read ``tform/voxel/acquisition.json`` inside the acquired dataset ``store``; ``None`` when it has none.
+
+    Raises:
+        ValueError: if the record is there but is not readable JSON or names no image, as after an
+            interrupted write.
+    """
+    record = store / ACQUISITION_RECORD
+    if not record.exists():
+        return None
+    try:
+        content = json.loads(record.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise ValueError(f"{record} is not a readable acquisition record: {error}") from error
+    image_id = content.get("image_id") if isinstance(content, dict) else None
+    if not isinstance(image_id, str) or not image_id:
+        raise ValueError(f"{record} names no image_id")
+    return AcquiredImage(image_id=image_id)
 
 
 def _planes_with_gaps(coverage: np.ndarray) -> list[int]:
@@ -153,6 +218,69 @@ def _planes_shorter_than_exposure(ttl_s: np.ndarray, camera: CameraEvents) -> li
     if not np.isfinite(exposures).any():
         return []
     return [int(k) for k in np.flatnonzero(np.diff(ttl_s) < np.nanmedian(exposures))]
+
+
+def _relative_to(record: Path, path: Path) -> str:
+    """``path`` as the record file ``record`` names it: relative to the record, so both can move together.
+
+    Links are followed first. A path worked out from the names alone would not open from the folder the
+    record is really in when a link on the way stands for a folder at another depth.
+    """
+    try:
+        return Path(os.path.relpath(path.resolve(), record.parent.resolve())).as_posix()
+    except ValueError:  # Windows: no relative path between drives
+        return path.resolve().as_posix()
+
+
+def _matrix_rows(matrix: np.ndarray | None) -> list[list[float]] | None:
+    return None if matrix is None else matrix.tolist()
+
+
+def _write_c1_record(
+    result: ResampleResult,
+    beside: Mapping[str, Any],
+    *,
+    image_id: str,
+    acquired: AcquiredImage | None,
+    scan: FreeRunPass,
+    timing: FrameTiming,
+    row_timing_source: str,
+    cval: float,
+) -> None:
+    """Write ``tform/voxel/resample.json`` inside the C1 dataset ``result`` describes.
+
+    ``beside`` is what ``<channel>.resample.json`` records for the same dataset.
+    """
+    record_path = Path(result.target) / RESAMPLE_RECORD
+    located = {key: _relative_to(record_path, Path(beside[key])) for key in _PATH_FIELDS if beside.get(key) is not None}
+    grid = result.config
+    record = resample_record(
+        image_id=image_id,
+        input_image_id=None if acquired is None else acquired.image_id,
+        ttl_source=scan.ttl_source,
+        between_ttls=scan.time_model.name,
+        events_file=_relative_to(record_path, scan.events_path),
+        scan_direction=scan.scan_direction,
+        delta_s=timing.delta_s,
+        line_time_s=timing.line_time_s,
+        readout_order=timing.readout_order,
+        row_timing_source=row_timing_source,
+        camera_frame_mapping=_matrix_rows(result.frame_matrices["camera"]),
+        stage_frame_mapping=_matrix_rows(result.frame_matrices["stage"]),
+        output_frame=result.mapping.frame,
+        resampling_method=RESAMPLING_METHOD,
+        fill=cval,
+        grid_shape=[grid.volume_shape.z, grid.volume_shape.y, grid.volume_shape.x],
+        grid_voxel_um=[grid.voxel_size.z, grid.voxel_size.y, grid.voxel_size.x],
+        grid_origin_um=None if grid.origin is None else [grid.origin.z, grid.origin.y, grid.origin.x],
+        grid_shear_xz=grid.shear_xz,
+        grid_shear_yz=grid.shear_yz,
+        grid_dtype=str(grid.dtype),
+        frames_skipped=result.frames_skipped,
+        software=software_version(),
+        beside={**beside, **located},
+    )
+    write_whole(record_path, f"{json.dumps(record, indent=2)}\n")
 
 
 def resample_pass(
@@ -174,6 +302,10 @@ def resample_pass(
 
     `output_frame` overrides the frame the pass requested. The sheet geometry comes from each S1
     dataset's shear affine unless `sheet_angle_deg` is given.
+
+    Raises:
+        ValueError: if the pass cannot be resampled. When the cause is the pass's own files or an S1
+            dataset's acquisition record that is there but unreadable, nothing has been written.
     """
     scan = load_free_run_pass(directory)
     frame = output_frame if output_frame is not None else scan.output_frame
@@ -181,10 +313,18 @@ def resample_pass(
     selected = list(cameras) if cameras else list(scan.cameras)
     if unknown := sorted(set(selected) - set(scan.cameras)):
         raise ValueError(f"Unknown camera(s) {unknown}; scan.json lists {sorted(scan.cameras)}")
+    # Read before anything is written, so a damaged record stops the command with the output untouched.
+    acquired = {
+        camera_id: read_acquired_image(directory / f"{scan.cameras[camera_id].channel}.ome.zarr")
+        for camera_id in selected
+    }
 
     targets: list[Path] = []
     for camera_id in selected:
         camera = scan.cameras[camera_id]
+        # If this run stops part-way, an earlier run's record must not describe the dataset it replaced.
+        (out_dir / f"{camera.channel}.ome.zarr" / RESAMPLE_RECORD).unlink(missing_ok=True)
+        image_id = new_image_id(datetime.datetime.now(tz=datetime.UTC))
         timing = FrameTiming(
             frame_start_s=camera.frame_start_s,
             frame_end_s=camera.frame_end_s,
@@ -251,10 +391,22 @@ def resample_pass(
             "open_planes": result.open_planes,
         }
         (out_dir / f"{camera.channel}.resample.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+        _write_c1_record(
+            result,
+            record,
+            image_id=image_id,
+            acquired=acquired[camera_id],
+            scan=scan,
+            timing=timing,
+            row_timing_source=camera.calibration_source,
+            cval=cval,
+        )
         stdout.write(
             f"{camera_id}: {result.frames_used}/{camera.frame_start_s.size} frames -> "
             f"{record['n_planes']} planes at {scan.plane_spacing_um:g} um ({frame} frame), {target}\n"
         )
+        if acquired[camera_id] is None:
+            stdout.write(f"  no {ACQUISITION_RECORD} in {source.name}: C1's record names no input image\n")
         if result.frames_skipped:
             stdout.write(f"  skipped {len(result.frames_skipped)} untimed frame(s)\n")
         if camera.frames_dropped:
@@ -287,6 +439,9 @@ def run_resample(
     """CLI entry point; returns the process exit code."""
     if not math.isfinite(cval):
         stderr.write(f"--cval must be finite, got {cval}\n")
+        return 2
+    if voxel_size_yx is not None and not all(math.isfinite(size) and size > 0 for size in voxel_size_yx):
+        stderr.write(f"--voxel-size must be positive, got {voxel_size_yx[0]:g} {voxel_size_yx[1]:g}\n")
         return 2
     try:
         resample_pass(
