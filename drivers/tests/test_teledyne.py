@@ -11,7 +11,7 @@ import pytest
 from vxlib.vector import IVec2D, Vec2D
 
 from rigup import DeviceConfig, Rig, RigConfig
-from vxl.devices.camera.base import SensorROI, TriggerMode, TriggerPolarity
+from vxl.devices.camera.base import SensorReadout, SensorROI, TriggerMode, TriggerPolarity
 from vxl.devices.camera.handle import CameraHandle
 from vxl.preview import PreviewFrame
 
@@ -1051,6 +1051,20 @@ def test_timing_limit_cached_and_invalidated_by_settings(
     cam.binning = 2
     assert cam.acquisition_rate_limit_hz == 80
     assert len(calls) == 3
+
+
+def test_sensor_readout_idle_camera_reports_its_mode_and_readout_time_but_not_while_acquiring(
+    camera: tuple[teledyne.Kinetix, FakeDevice], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cam, device = camera
+    monkeypatch.setattr(device, "readout_time_s", lambda _mode: 0.0125, raising=False)
+
+    assert cam.model == "Kinetix"
+    assert cam.sensor_readout == SensorReadout(sensor_mode="Sensitivity", readout_time_ms=12.5), (
+        "the shutter and the order rows are read in are not asked of PVCAM, so they stay unreported"
+    )
+    cam.start()
+    assert cam.sensor_readout.readout_time_ms is None, "PVCAM's timing cannot be read during an acquisition"
 
 
 @pytest.mark.parametrize("binning", [1, 2, 4])

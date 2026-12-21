@@ -505,6 +505,8 @@ export type DatasetLocation = LocalLocation | ObjectLocation;
 export interface AcquisitionDataset {
   status: DatasetStatus;
   format: 'ome-zarr';
+  /** `img-…` ID of the stored image; absent on datasets registered before image IDs were recorded. */
+  image_id?: string | null;
   locations: DatasetLocation[];
 }
 
@@ -546,10 +548,23 @@ export interface AcquisitionFailure {
   message: string;
 }
 
+/** What a run is known by to tools that follow an image through later processing. */
+export interface TrackerIds {
+  /** `acq-…` form of the manifest's `id`, set when the run starts. */
+  acquisition_id?: string;
+  /** Subject the run is recorded under: the entry made ID-safe, or an `unknown-…` placeholder. */
+  subject_id: string;
+  /** The subject as typed, when it is not what was recorded. */
+  entered_subject_id?: string;
+  section?: string;
+}
+
 /** Durable acquisition description returned when a run starts and updated by the catalog. */
 export interface AcquisitionManifest {
   schema_version: '1.0';
   id: string;
+  /** Absent on manifests written before it was recorded. */
+  tracker?: TrackerIds | null;
   revision: number;
   instrument: string;
   origin: AcquisitionOrigin;

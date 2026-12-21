@@ -17,6 +17,7 @@ from vxl.devices.camera.base import (
     FrameNumbers,
     SensorROI,
     SnapshotFrameInfo,
+    StackIdentity,
     StorageStatus,
     TriggerMode,
     TriggerPolarity,
@@ -117,6 +118,7 @@ class CameraHandle(DeviceHandle[Camera]):
         channel_label: str = "channel 0",
         channel_color: str = "FFFFFF",
         darkfield: dict[str, Any] | None = None,
+        identity: StackIdentity | None = None,
     ) -> DatasetLocation:
         """Prepare camera and writer for a stack acquisition; return its durable dataset location.
 
@@ -124,7 +126,8 @@ class CameraHandle(DeviceHandle[Camera]):
         under it (the node resolves it against machine-local storage); ``settings`` are the broadcast
         output-format knobs. ``magnification`` converts the sensor-space pixel size into the
         sample-space lateral voxel size unless overridden by ``voxel_size_yx``. OME-Zarr metadata
-        remains authoritative for dataset geometry.
+        remains authoritative for dataset geometry. With ``identity``, the camera's node writes the
+        store's acquisition record when the stack closes.
         """
         result = await self.call(
             "open_stack",
@@ -141,6 +144,7 @@ class CameraHandle(DeviceHandle[Camera]):
             channel_label=channel_label,
             channel_color=channel_color,
             darkfield=darkfield,
+            identity=identity,
         )
         return _DATASET_LOCATION_ADAPTER.validate_python(result)
 

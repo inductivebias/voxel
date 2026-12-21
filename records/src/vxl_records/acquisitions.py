@@ -181,10 +181,11 @@ class AcquisitionCatalog:
         *,
         volume_index: int,
         locations: Mapping[str, DatasetLocation],
+        image_ids: Mapping[str, str],
     ) -> AcquisitionManifest:
-        """Register each channel's writer location for one running volume."""
+        """Register each channel's writer location and image ID for one running volume."""
         datasets = {
-            channel: Dataset(status=DatasetStatus.WRITING, locations=[location])
+            channel: Dataset(status=DatasetStatus.WRITING, image_id=image_ids[channel], locations=[location])
             for channel, location in locations.items()
         }
 

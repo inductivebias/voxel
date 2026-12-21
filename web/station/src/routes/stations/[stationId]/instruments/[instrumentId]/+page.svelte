@@ -327,6 +327,15 @@
           }
         : { tone: 'ok', text: 'Sample info complete' }
     );
+    // The backend records a run under a placeholder subject unless the entry has a letter or a digit.
+    const subject = source.state.metadata.subject_id;
+    if (!missing.includes('subject_id') && !(typeof subject === 'string' && /[A-Za-z0-9]/.test(subject))) {
+      out.push({
+        tone: 'warn',
+        text: 'Subject ID has no letter or digit: the run will be recorded under a placeholder subject.',
+        action: { label: 'Fill in', run: () => (sampleOpen = true) }
+      });
+    }
     if (source.activity.kind === 'preview') out.push({ tone: 'warn', text: 'Preview stops when the run starts.' });
     const wiring = source.hal.continuous_scan;
     if (wiring) {
