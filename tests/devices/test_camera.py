@@ -6,12 +6,13 @@ from typing import cast
 import numpy as np
 import pytest
 import tifffile
+from ome_zarr_writer import UIVec3D, UVec3D, WriterConfig
 from ome_zarr_writer.writer import BatchMetrics
 from pydantic import ValidationError
 from vxl_records import StorageSpec
 
 from vxl.devices.camera import SensorROI
-from vxl.devices.camera.base import CameraController
+from vxl.devices.camera.base import CameraController, _describe_sensor_to_store
 from vxl.devices.camera.simulated.simulated import SimulatedCamera
 from vxl.system import System
 
@@ -32,6 +33,27 @@ def test_writer_telemetry_excludes_pending_batches_and_bounds_history() -> None:
         batch.collecting.begin()
     assert [batch.batch_idx for batch in getter(controller)] == list(range(36, 100))
     assert len(batches) > 12000  # live filtering must not truncate the persisted history
+
+
+def test_describe_sensor_to_store_camera_whose_readout_report_fails_is_described_without_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(_camera: SimulatedCamera) -> None:
+        raise OSError("the camera refused the query")
+
+    monkeypatch.setattr(SimulatedCamera, "sensor_readout", property(refuse))
+    cam = SimulatedCamera("cam_0", frame_source={"sensor_size_px": "64,64"}, start_delay_s=0.0, stop_delay_s=0.0)
+    stored = WriterConfig(volume_shape=UIVec3D(z=1, y=64, x=64), voxel_size=UVec3D(z=1, y=1, x=1))
+
+    described = _describe_sensor_to_store(cam, stored)
+
+    assert (described.readout, described.sensor_mode, described.readout_time_ms, described.line_time_s) == (
+        None,
+        None,
+        None,
+        None,
+    ), "an optional report that fails is left out; it does not stop the stack from opening"
+    assert described.region_shape_yx == (64, 64)
 
 
 async def test_gpu_binning_snapshot_and_snr_pipeline(tmp_path: Path) -> None:

@@ -39,7 +39,7 @@ from vxlib.schema import FrozenModel
 from rigup import DeviceHandle, DeviceInterface, DeviceProps, PropResults, Result
 from vxl.devices.axes import ContinuousAxisHandle, StepMode, TTLStepperConfig
 from vxl.devices.axes.continuous import ContinuousScanInfo
-from vxl.devices.camera import CameraHandle, CaptureState, FrameNumbers, SensorROI
+from vxl.devices.camera import CameraHandle, CaptureState, FrameNumbers, SensorROI, StackIdentity
 from vxl.devices.camera.base import SnapshotFrameInfo, TriggerMode
 from vxl.devices.daq.clocked import EdgePacing, GenerationCountDiscrepancy, Signals
 from vxl.devices.daq.recording import FreeRunArm, FreeRunRecording, PositionRecorderHandle, RecordedPass, RecorderArm
@@ -2768,16 +2768,34 @@ class Instrument:
 
         ``frames`` sizes each channel's dataset instead of the volume's frame count, as the bound
         on a free-running camera's frames.
+
+        Each camera is handed what its node needs to write the dataset's acquisition record when the
+        stack closes: the image ID minted here, the run's ``acq-`` ID, the volume and the stage axes.
         """
         volume = manifest.volumes[volume_index]
         settings = self._store.value.output
+        if manifest.tracker is None or (acquisition_id := manifest.tracker.acquisition_id) is None:
+            raise RuntimeError("the running acquisition has no acq- ID to record its datasets under")
+        opened_at = datetime.datetime.now(tz=datetime.UTC)
+        image_ids = {ch_id: new_image_id(opened_at) for ch_id in channels}
 
-        def geometry_kwargs(ch_id: str) -> dict[str, Any]:
+        def stack_kwargs(ch_id: str) -> dict[str, Any]:
             channel = self._channel_config(ch_id)
             geometry = self._hal.topology.detection[channel.detection].acquisition_geometry
             kwargs: dict[str, Any] = {
                 "channel_label": channel.label or ch_id,
                 "channel_color": "FFFFFF" if channel.colormap == "white" else channel.colormap.lstrip("#").upper(),
+                "identity": StackIdentity(
+                    image_id=image_ids[ch_id],
+                    acquisition_id=acquisition_id,
+                    volume=f"{volume_index + 1:06d}",
+                    # Without a calibrated geometry the dataset's origin is its own, not a stage position.
+                    image_axes_to_stage=(
+                        None if geometry is None else dict(zip("zyx", geometry.stage_axes, strict=True))
+                    ),
+                    # Only a free-run pass lists the camera frames that never arrived.
+                    dropped_frames_file=EVENTS_FILE if frames is not None else None,
+                ),
             }
             if (vyx := self._voxel_size_yx(volume, channel.detection)) is not None:
                 kwargs["voxel_size_yx"] = vyx
@@ -2799,9 +2817,7 @@ class Instrument:
             return kwargs
 
         # Validate every channel before any writer starts opening a dataset.
-        geometry = {ch_id: geometry_kwargs(ch_id) for ch_id in channels}
-        opened_at = datetime.datetime.now(tz=datetime.UTC)
-        image_ids = {ch_id: new_image_id(opened_at) for ch_id in channels}
+        kwargs_by_channel = {ch_id: stack_kwargs(ch_id) for ch_id in channels}
         opened = await _gather_hardware(
             *(
                 ch.camera.open_stack(
@@ -2811,7 +2827,7 @@ class Instrument:
                     z_step=volume.z_step,
                     magnification=self._hal.topology.detection[self._channel_config(ch_id).detection].magnification,
                     settings=settings,
-                    **geometry[ch_id],
+                    **kwargs_by_channel[ch_id],
                 )
                 for ch_id, ch in channels.items()
             )

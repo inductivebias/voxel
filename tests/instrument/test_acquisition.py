@@ -18,7 +18,7 @@ from vxl_records import (
 )
 from vxlib.vector import Vec3D
 
-from vxl.devices.camera import CaptureState
+from vxl.devices.camera import CaptureState, StackIdentity
 from vxl.devices.camera.base import TriggerMode
 from vxl.hal.topology import AcquisitionGeometry
 from vxl.instrument import (
@@ -136,6 +136,9 @@ async def test_acquisition_manifest_tracks_completed_dataset(
     assert "origin" not in writer.opened_kwargs[0]
     assert "shear_xz" not in writer.opened_kwargs[0]
     assert writer.opened_kwargs[0]["channel_label"] == "GFP"
+    assert cast("StackIdentity", writer.opened_kwargs[0]["identity"]).image_axes_to_stage is None, (
+        "without a calibrated geometry the dataset's axes are not tied to the stage's"
+    )
     assert captures[0] == CaptureActivity()
     assert states[0].frames_captured == 0
     assert any(capture.channels == ("gfp",) for capture in captures)
@@ -297,7 +300,7 @@ async def test_acquisition_skips_unchanged_camera_reconfiguration(
 
 
 async def test_acquisition_passes_calibrated_geometry_and_channel_metadata(
-    opened_instrument: Instrument, writer: _Writer, monkeypatch: pytest.MonkeyPatch
+    opened_instrument: Instrument, records: SQLiteRecords, writer: _Writer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     instrument = opened_instrument
     camera_id = instrument.state.value.imaging.channels["gfp"].detection
@@ -329,6 +332,20 @@ async def test_acquisition_passes_calibrated_geometry_and_channel_metadata(
         assert kwargs["channel_label"] == instrument.state.value.imaging.channels["gfp"].label
         assert kwargs["channel_color"] == instrument.state.value.imaging.channels["gfp"].colormap.lstrip("#").upper()
     assert started.volumes[0].x == 0
+    manifest = await records.acquisitions.get(started.id)
+    assert manifest.tracker is not None
+    assert [kwargs["identity"] for kwargs in writer.opened_kwargs] == [
+        StackIdentity.model_validate(
+            {
+                "image_id": volume.datasets["gfp"].image_id,
+                "acquisition_id": manifest.tracker.acquisition_id,
+                "volume": f"{number:06d}",
+                "image_axes_to_stage": {"z": "z", "y": "y", "x": "x"},
+                "dropped_frames_file": None,
+            }
+        )
+        for number, volume in enumerate(manifest.volumes, 1)
+    ], "each camera is handed the IDs the manifest records, its volume, and the calibration's stage axes"
 
 
 async def test_stepped_batch_capture_starts_signal_generators_with_finite_batch_frame_repeat(
@@ -411,6 +428,9 @@ async def test_dark_frame_acquisition_before_and_conditional_after(
     if expect_after:
         expected_subpaths.append(PurePosixPath("volumes/000001/single_gfp/gfp.ome.zarr/dark/after"))
     assert writer.opened_subpaths == expected_subpaths
+    assert ["identity" in kwargs for kwargs in writer.opened_kwargs] == [False, True, *([False] * expect_after)], (
+        "dark-frame stacks are not in the manifest, so their cameras are told to write no acquisition record"
+    )
     assert writer.opened_kwargs[0]["num_frames"] == count
     full, rem = divmod(count, 64)
     expected_dark = [(64, TriggerMode.OFF)] * full + ([(rem, TriggerMode.OFF)] if rem else [])

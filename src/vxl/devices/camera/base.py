@@ -1,15 +1,18 @@
 import asyncio
 import json
 import logging
+import math
 import shutil
 import time
 from abc import abstractmethod
 from contextlib import suppress
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
+from cloudpathlib import S3Path
 from ome_zarr_writer import (
     BinningMode,
     FrameLease,
@@ -26,11 +29,15 @@ from ome_zarr_writer.sizing import per_slot_bytes, slots_for_budget
 from ome_zarr_writer.writer import BatchMetrics
 from pydantic import BaseModel, ConfigDict
 from vxl_records import DatasetLocation, StorageSpec
+from vxl_records.tform import ACQUISITION_RECORD
+from vxl_records.tform.acquisition import Prefilter, SensorToStore, acquisition_record
 from vxlib.dtype import Dtype
 from vxlib.schema import FrozenModel
 from vxlib.vector import IVec2D, Vec2D, Vec3D
 
 from rigup import Device, DeviceController, describe, enumerated, numeric, numeric_int
+from vxl._utils.files import write_whole
+from vxl._utils.software import software_version
 from vxl._utils.tiff import write_tiff_2d
 from vxl.devices.base import DeviceType
 from vxl.preview import PreviewFrame, PreviewGenerator, PreviewLayer, PreviewViewport, ValidBits
@@ -181,6 +188,40 @@ class FrameNumbers(FrozenModel):
     source: Literal["camera", "delivery"]
 
 
+class StackIdentity(FrozenModel):
+    """What the instrument knows of a stack that the acquisition record inside its store names.
+
+    ``image_id`` is the store's ``img-...`` ID, ``acquisition_id`` the run's ``acq-...`` ID, and ``volume``
+    the run's volume as its folder is named (``"000007"``). ``image_axes_to_stage`` is the stage axis each of
+    the store's ``z``, ``y`` and ``x`` axes follows, or ``None`` when the store's origin is its own and not a
+    stage position. ``dropped_frames_file`` names the file beside the store that lists the camera frames that
+    never arrived, when the pass writes one.
+    """
+
+    image_id: str
+    acquisition_id: str
+    volume: str
+    image_axes_to_stage: dict[str, str] | None = None
+    dropped_frames_file: str | None = None
+
+
+@dataclass(frozen=True)
+class SensorReadout:
+    """How a camera reads its sensor out, as far as its driver reports; whatever it does not report is ``None``.
+
+    ``mode`` is ``"rolling"`` or ``"global"``, and ``order`` the order rows are read in: ``"top_down"``,
+    ``"bottom_up"`` or ``"center_out"``. ``sensor_mode`` is the camera's own name for its sensor mode.
+    ``readout_time_ms`` is how long the sensor region takes to read out, and ``line_time_s`` the time between
+    successive sensor rows.
+    """
+
+    mode: Literal["rolling", "global"] | None = None
+    order: Literal["top_down", "bottom_up", "center_out"] | None = None
+    sensor_mode: str | None = None
+    readout_time_ms: float | None = None
+    line_time_s: float | None = None
+
+
 class CaptureState(StrEnum):
     IDLE = "IDLE"
     COLLECTING = "COLLECTING"
@@ -195,15 +236,74 @@ class CameraMode(StrEnum):
     ACQUISITION = "ACQUISITION"
 
 
+def _describe_sensor_to_store(device: "Camera", stored: WriterConfig) -> SensorToStore:
+    """Describe ``device`` and how a pixel of its sensor becomes a pixel of the frames ``stored`` configures."""
+    sensor, roi = device.sensor_size_px, device.roi
+    try:
+        readout = device.sensor_readout
+    except Exception:
+        # How the sensor reads out is an optional report; a driver that fails to give it must not stop the
+        # acquisition, so the record leaves it unreported.
+        log.warning("%s could not report its sensor readout; recording none", device.uid, exc_info=True)
+        readout = SensorReadout()
+    prefilter = None
+    if stored.pre_filter is not PreFilterType.NONE:
+        # The Gaussian and high-pass filters weight by binomial coefficients, [1, 2, 1] or [1, 4, 6, 4, 1],
+        # whose standard deviation is sqrt((size - 1) / 4) pixels.
+        gaussian = stored.pre_filter in (PreFilterType.GAUSSIAN, PreFilterType.HIGHPASS)
+        prefilter = Prefilter(
+            name=stored.pre_filter.value,
+            size=stored.filter_size,
+            sigma=math.sqrt((stored.filter_size - 1) / 4) if gaussian else None,
+            add=stored.highpass_add if stored.pre_filter is PreFilterType.HIGHPASS else None,
+        )
+    # Frames that are filtered or binned in software are rounded half up and clipped to the stored type
+    # once binned; any other frame is stored as the camera delivered it.
+    processed = stored.preprocess_config.has_spatial_op
+    return SensorToStore(
+        camera_id=device.uid,
+        serial=device.serial,
+        model=device.model,
+        sensor_shape_yx=(sensor.y, sensor.x),
+        region_offset_yx=(roi.y, roi.x),
+        region_shape_yx=(roi.h, roi.w),
+        camera_binning=int(device.binning),
+        readout=readout.mode,
+        readout_order=readout.order,
+        sensor_mode=readout.sensor_mode,
+        readout_time_ms=readout.readout_time_ms,
+        line_time_s=readout.line_time_s,
+        exposure_time_ms=float(device.exposure_time_ms),
+        software_binning_yx=(stored.bin_y, stored.bin_x),
+        software_binning_mode=stored.bin_mode.value,
+        prefilter=prefilter,
+        rounding="round_half_up" if processed else None,
+        clip=(0, int(stored.dtype.maximum)) if processed else None,
+        dtype=str(stored.dtype),
+    )
+
+
+@dataclass(frozen=True)
+class _StackRecord:
+    """The acquisition record an open stack owes its store, less what is final only when it closes."""
+
+    target: Path | S3Path
+    identity: StackIdentity
+    sensor_to_store: SensorToStore
+
+
 class CameraController(DeviceController["Camera"]):
     def __init__(self, device: "Camera", stream_interval: float = 0.5, *, system: System | None = None):
         super().__init__(device, stream_interval=stream_interval)
+        # Looked up now, in the background, so a record written days later names the code this process loaded.
+        self._thread_pool.submit(software_version)
         self._system = system if system is not None else System()
         self._mode = CameraMode.IDLE
         self._preview_task: asyncio.Task | None = None
         self._frame_idx = 0
         self._frame_numbers: list[int] = []
         self._frame_numbers_reported = True
+        self._stack_record: _StackRecord | None = None
         self._stop_requested = False
         self._previewer = PreviewGenerator(sink=self._on_preview_frame, uid=device.uid)
         self._writer: OMEZarrWriter | None = None
@@ -532,6 +632,7 @@ class CameraController(DeviceController["Camera"]):
         channel_label: str = "channel 0",
         channel_color: str = "FFFFFF",
         darkfield: dict[str, Any] | None = None,
+        identity: StackIdentity | None = None,
     ) -> DatasetLocation:
         """Prepare the camera + writer for a stack and return its durable dataset location.
 
@@ -542,6 +643,10 @@ class CameraController(DeviceController["Camera"]):
         sample-space lateral voxel size. ``settings`` are the broadcast output-format knobs. The
         returned location describes the destination while it is being written; OME-Zarr metadata is
         authoritative for dataset geometry. The trigger is configured per-batch in ``begin_batch``.
+
+        With ``identity``, closing the stack writes ``tform/voxel/acquisition.json`` inside the store: the
+        camera and every step from its sensor to the stored array, as the camera is set now. Without it
+        (dark frames) the store gets no record.
         """
         if self._mode != CameraMode.IDLE:  # a stack already open (or previewing) → mode is not IDLE
             raise RuntimeError(f"Cannot open stack: camera in {self._mode} mode")
@@ -550,6 +655,7 @@ class CameraController(DeviceController["Camera"]):
         self._frame_idx = 0
         self._frame_numbers = []
         self._frame_numbers_reported = True
+        self._stack_record = None
         self._previewer.reset_stream()
         self._task = None
         self._task_kind = None
@@ -564,26 +670,33 @@ class CameraController(DeviceController["Camera"]):
         # z_step + magnification) + dtype from the device's pixel format. Where/how to write lives on
         # the Storage; the config is purely the dataset spec.
         dest = self._system.resolve_storage(storage, subpath)
-        frame = self.device.frame_size_px
-        out_frame = self.device.output_frame_size_px
-        eff_px = self.device.effective_pixel_size_um(magnification)
-        vy, vx = voxel_size_yx if voxel_size_yx is not None else (eff_px.y, eff_px.x)
-        bin_kwargs = self.device.gpu_binning_kwargs
-        cfg = WriterConfig(
-            **settings.model_dump(),
-            volume_shape=UIVec3D(z=num_frames, y=out_frame.y, x=out_frame.x),
-            voxel_size=UVec3D(z=z_step, y=vy * bin_kwargs["bin_y"], x=vx * bin_kwargs["bin_x"]),
-            dtype=self.device.pixel_type,
-            origin=origin,
-            shear_xz=shear_xz,
-            shear_yz=shear_yz,
-            channel_label=channel_label,
-            channel_color=channel_color,
-            **bin_kwargs,
-            raw_frame_y=frame.y,
-            raw_frame_x=frame.x,
-            darkfield=darkfield,
-        )
+
+        def read_settings() -> tuple[WriterConfig, SensorToStore | None]:
+            frame = self.device.frame_size_px
+            out_frame = self.device.output_frame_size_px
+            eff_px = self.device.effective_pixel_size_um(magnification)
+            vy, vx = voxel_size_yx if voxel_size_yx is not None else (eff_px.y, eff_px.x)
+            bin_kwargs = self.device.gpu_binning_kwargs
+            cfg = WriterConfig(
+                **settings.model_dump(),
+                volume_shape=UIVec3D(z=num_frames, y=out_frame.y, x=out_frame.x),
+                voxel_size=UVec3D(z=z_step, y=vy * bin_kwargs["bin_y"], x=vx * bin_kwargs["bin_x"]),
+                dtype=self.device.pixel_type,
+                origin=origin,
+                shear_xz=shear_xz,
+                shear_yz=shear_yz,
+                channel_label=channel_label,
+                channel_color=channel_color,
+                **bin_kwargs,
+                raw_frame_y=frame.y,
+                raw_frame_x=frame.x,
+                darkfield=darkfield,
+            )
+            return cfg, None if identity is None else _describe_sensor_to_store(self.device, cfg)
+
+        # One reading, on the device's thread where every setting change also runs, sizes the store and
+        # describes the camera for its acquisition record, so a change cannot fall between the two.
+        cfg, sensor_to_store = await self._run_sync(read_settings)
 
         # The coordinator persists across volumes so its ring is reused. Ring sizing happens inside
         # begin_stack via `_size_ring`, and only when it actually (re)allocates — reusing a ring
@@ -607,6 +720,8 @@ class CameraController(DeviceController["Camera"]):
         target = self._writer.target
         if target is None:
             raise RuntimeError("writer did not expose a dataset target")
+        if identity is not None and sensor_to_store is not None:
+            self._stack_record = _StackRecord(target=target, identity=identity, sensor_to_store=sensor_to_store)
         return self._system.describe_dataset_location(storage, target)
 
     @describe(label="Update Dataset Darkfield Metadata")
@@ -702,9 +817,14 @@ class CameraController(DeviceController["Camera"]):
         if self._mode is CameraMode.ACQUISITION:
             await self._run_sync(self.device.stop)
         self._previewer.cancel_pending()
+        record, self._stack_record = self._stack_record, None
         try:
             if self._writer is not None:
+                # Counted while the dataset is still open: end_stack lets go of its batches.
+                frames_stored = sum(batch.collected_frames for batch in self._writer.batches)
                 await self._run_sync(self._writer.end_stack)  # drain the dataset; keep the ring for reuse
+                if record is not None:
+                    await self._run_sync(self._write_acquisition_record, record, frames_stored)
         finally:
             await self._run_sync(self.device.free_buffer)
             self._mode = CameraMode.IDLE
@@ -724,6 +844,22 @@ class CameraController(DeviceController["Camera"]):
             pv.publish_sent,
             pv.publish_busy_drops,
         )
+
+    def _write_acquisition_record(self, record: _StackRecord, frames_stored: int) -> None:
+        """Write the closed stack's acquisition record inside its store, once, now its frame count is final."""
+        content = acquisition_record(
+            record.sensor_to_store,
+            image_id=record.identity.image_id,
+            acquisition_id=record.identity.acquisition_id,
+            volume=record.identity.volume,
+            image_axes_to_stage=record.identity.image_axes_to_stage,
+            frame_count=frames_stored,
+            frame_number_source=self._frame_number_source(),
+            first_frame_number=self._frame_numbers[0] if self._frame_numbers else None,
+            dropped_frames_file=record.identity.dropped_frames_file,
+            software=software_version(),
+        )
+        write_whole(record.target / ACQUISITION_RECORD, f"{json.dumps(content, indent=2)}\n")
 
     @describe(label="Release Writer")
     async def release_writer(self) -> None:
@@ -797,24 +933,30 @@ class CameraController(DeviceController["Camera"]):
             for _ in range(num_frames):
                 if self._stop_requested:
                     break
-                frame, number = await self._capture_into_writer(writer)
-                if number is None:
-                    self._frame_numbers_reported = False
-                    number = self._frame_idx + 1
-                self._frame_numbers.append(number)
+                frame, index = await self._capture_into_writer(writer)
                 try:
-                    self._previewer.submit_frame(frame, self._frame_idx, valid_bits=self._valid_bits())
+                    self._previewer.submit_frame(frame, index, valid_bits=self._valid_bits())
                 except Exception:
                     frame.close()
                     raise
-                self._frame_idx += 1
         finally:
             await self._run_sync(self.device.stop)
 
-    async def _capture_into_writer(self, writer: OMEZarrWriter) -> tuple[FrameLease, int | None]:
+    def _count_frame(self, number: int | None) -> int:
+        """Count a frame the writer has committed under the camera's ``number`` for it; return its stack index."""
+        index = self._frame_idx
+        if number is None:
+            self._frame_numbers_reported = False
+            number = index + 1
+        self._frame_numbers.append(number)
+        self._frame_idx = index + 1
+        return index
+
+    async def _capture_into_writer(self, writer: OMEZarrWriter) -> tuple[FrameLease, int]:
         """Fill and commit one writer frame as one serialized, cancellation-safe device transaction.
 
-        Returns the frame and the camera's number for it.
+        Returns the frame and its index in the stack. A committed frame is counted, with the camera's number
+        for it, even when the capture is cancelled while it is being grabbed.
         """
 
         def _grab() -> tuple[FrameLease, int | None]:
@@ -825,14 +967,17 @@ class CameraController(DeviceController["Camera"]):
 
         task = asyncio.create_task(self._run_sync(_grab))
         try:
-            return await asyncio.shield(task)
+            frame, number = await asyncio.shield(task)
         except asyncio.CancelledError:
             # run_in_executor work cannot be stopped once running. Wait for the transaction to settle so
             # its destination is not reused mid-write, then release a committed frame nobody will consume.
+            # The frame is in the store all the same, so it is counted and keeps its number.
             with suppress(Exception):
-                frame, _ = await task
+                frame, number = await task
+                self._count_frame(number)
                 frame.close()
             raise
+        return frame, self._count_frame(number)
 
     @describe(label="Captured Frames")
     async def captured_frames(self) -> int:
@@ -842,8 +987,10 @@ class CameraController(DeviceController["Camera"]):
     @describe(label="Frame Numbers")
     async def frame_numbers(self) -> FrameNumbers:
         """The camera's number for each frame collected in the current stack."""
-        source = "camera" if self._frame_numbers_reported else "delivery"
-        return FrameNumbers(numbers=list(self._frame_numbers), source=source)
+        return FrameNumbers(numbers=list(self._frame_numbers), source=self._frame_number_source())
+
+    def _frame_number_source(self) -> Literal["camera", "delivery"]:
+        return "camera" if self._frame_numbers_reported else "delivery"
 
     @describe(label="Dropped Frames")
     async def dropped_frames(self) -> int:
@@ -952,6 +1099,24 @@ class Camera(Device):
 
     def apply_gpu_binning_3d(self, stack: np.ndarray) -> np.ndarray:
         return filter_and_bin_volume(stack, **self.gpu_binning_kwargs) if self.has_gpu_binning else stack
+
+    @property
+    def serial(self) -> str | None:
+        """The camera's serial number, or ``None`` when the driver does not report one."""
+        return None
+
+    @property
+    def model(self) -> str | None:
+        """The camera's product name, or ``None`` when the driver does not report one."""
+        return None
+
+    @property
+    def sensor_readout(self) -> SensorReadout:
+        """How the sensor is read out with the current settings, as far as the driver reports.
+
+        A driver gives ``None`` for a value the camera will not or cannot supply; it does not raise or guess.
+        """
+        return SensorReadout()
 
     @property
     @abstractmethod
