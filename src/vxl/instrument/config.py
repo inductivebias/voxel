@@ -501,6 +501,7 @@ class WriterPatch(Patch):
     skip_empty_chunks: bool | None = None
     use_gpu: bool | None = None
     live_resample: bool | None = None
+    deskew: bool | None = None
     keep_sensor_stream: bool | None = None
     sheet_angle_deg: float | None = None
     sheet_axis: Literal["x", "y"] | None = None
