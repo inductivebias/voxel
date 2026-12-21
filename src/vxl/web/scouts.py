@@ -296,8 +296,10 @@ def _apply_envelope_margins(
     margin_y_um: float,
     margin_z_um: float,
     y_step: float,
+    z_tilt_slope_xz: float = 0.0,
+    z_tilt_slope_yz: float = 0.0,
 ) -> TissueEnvelope:
-    """Expand envelope X, Y, and Z bounds by safety margins."""
+    """Expand envelope X, Y, and Z bounds by safety margins while preserving Z tilt slopes."""
     mx = max(0.0, float(margin_x_um))
     my = max(0.0, float(margin_y_um))
     mz = max(0.0, float(margin_z_um))
@@ -319,8 +321,8 @@ def _apply_envelope_margins(
         y_positions_um=tuple(ys),
         x_bounds_um=tuple(xs),
         z_bounds_um=tuple(zs),
-        z_tilt_slope_xz=0.0,
-        z_tilt_slope_yz=0.0,
+        z_tilt_slope_xz=z_tilt_slope_xz,
+        z_tilt_slope_yz=z_tilt_slope_yz,
     )
 
 
@@ -342,6 +344,28 @@ def envelope_from_overview(
     _, _, y0, x0 = info.translation
     z_min = float(min(info.z_positions)) if info.z_positions else 0.0
     z_max = float(max(info.z_positions)) if info.z_positions else 0.0
+
+    # Load persisted 3D Z envelope & tilt slopes when available so UI re-planning preserves Z tilt.
+    env_ys: list[float] = []
+    env_z_lo: list[float] = []
+    env_z_hi: list[float] = []
+    slope_xz = 0.0
+    slope_yz = 0.0
+    try:
+        root_meta = json.loads((zarr_dir / "zarr.json").read_text(encoding="utf-8"))
+        scout_meta = root_meta.get("attributes", {}).get("voxel_scout", {})
+        if isinstance(scout_meta, dict):
+            raw_ey = scout_meta.get("envelope_y_um")
+            raw_ez = scout_meta.get("envelope_z_bounds_um")
+            if isinstance(raw_ey, list) and isinstance(raw_ez, list) and len(raw_ey) == len(raw_ez) and len(raw_ey) > 0:
+                pairs = sorted(zip([float(v) for v in raw_ey], raw_ez, strict=True), key=lambda p: p[0])
+                env_ys = [p[0] for p in pairs]
+                env_z_lo = [float(p[1][0]) for p in pairs]
+                env_z_hi = [float(p[1][1]) for p in pairs]
+            slope_xz = float(scout_meta.get("z_tilt_slope_xz", 0.0))
+            slope_yz = float(scout_meta.get("z_tilt_slope_yz", 0.0))
+    except (OSError, ValueError, TypeError, IndexError):
+        pass
 
     proj = _project_scout(zarr_dir, z_mode="max", z_idx=0)
     conf = compute_tissue_confidence(proj)
@@ -368,9 +392,13 @@ def envelope_from_overview(
         xs = np.where(mask[iy])[0]
         if xs.size < 2:
             continue
-        y_positions.append(y0 + iy * y_step)
+        ry = y0 + iy * y_step
+        y_positions.append(ry)
         x_bounds.append((x0 + float(xs[0]) * x_step, x0 + float(xs[-1] + 1) * x_step))
-        z_bounds.append((z_min, z_max))
+        if env_ys:
+            z_bounds.append((float(np.interp(ry, env_ys, env_z_lo)), float(np.interp(ry, env_ys, env_z_hi))))
+        else:
+            z_bounds.append((z_min, z_max))
 
     if not y_positions:
         raise ValueError(f"No tissue pixels above confidence {confidence:.2f}")
@@ -383,4 +411,6 @@ def envelope_from_overview(
         margin_y_um=margin_y_um,
         margin_z_um=margin_z_um,
         y_step=y_step,
+        z_tilt_slope_xz=slope_xz,
+        z_tilt_slope_yz=slope_yz,
     )

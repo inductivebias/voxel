@@ -92,7 +92,8 @@
   let scoutEtaS = $state<number | null>(null);
   let scoutWarnings = $state<string[]>([]);
   let scoutExpMs = $state(10);
-  let scoutPowerMw = $state(150);
+  let scoutLaserId = $state('laser_488');
+  let scoutPowerMw = $state(50);
   let zPlanesMmInput = $state('');
   let scout3dBracket = $state(true);
   let liveTick = $state(0);
@@ -118,20 +119,12 @@
 
   function parseZPositionsUm(): number[] | null {
     const raw = zPlanesMmInput.trim();
-    if (!raw) {
-      if (scout3dBracket && zPosition != null) {
-        return [zPosition - 1000, zPosition, zPosition + 1000];
-      }
-      return null;
-    }
+    if (!raw) return null;
     const vals = raw
       .split(',')
       .map((s) => Number(s.trim()))
       .filter((n) => Number.isFinite(n))
       .map((mm) => mm * 1000);
-    if (vals.length === 1 && scout3dBracket) {
-      return [vals[0] - 1000, vals[0], vals[0] + 1000];
-    }
     return vals.length > 0 ? vals : null;
   }
 
@@ -153,8 +146,11 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           exposure_ms: scoutExpMs > 0 ? scoutExpMs : null,
+          laser_id: scoutLaserId || null,
           laser_power_mw: scoutPowerMw > 0 ? scoutPowerMw : null,
-          z_positions_um: zPositionsUm
+          z_positions_um: zPositionsUm,
+          z_probe_points: scout3dBracket ? 9 : 0,
+          z_probe_span_um: scout3dBracket ? 2000 : 0
         })
       });
       if (!res.ok) {
@@ -535,9 +531,19 @@
       </label>
       <label
         class="flex items-center gap-1 text-xs text-fg-muted"
-        title="Temporary scout laser setpoint (restored after scout)"
+        title="Temporary scout laser selection and setpoint (restored after scout)"
       >
         Laser:
+        <select
+          bind:value={scoutLaserId}
+          class="rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
+        >
+          <option value="laser_488">488 nm</option>
+          <option value="laser_561">561 nm</option>
+          <option value="laser_594">594 nm</option>
+          <option value="laser_660">660 nm</option>
+          <option value="">Profile</option>
+        </select>
         <input
           type="number"
           min="1"
@@ -563,7 +569,7 @@
       </label>
       <label
         class="flex cursor-pointer items-center gap-1 text-xs text-fg-muted"
-        title="Sweep 3 Z planes (Z - 1 mm, Z, Z + 1 mm) per row and union XY tissue bounds"
+        title="Scan at your set Z level and search up to ±1 mm vertically for brightness / 3D Z bounds"
       >
         <input type="checkbox" bind:checked={scout3dBracket} class="accent-primary" />
         3D (±1mm)

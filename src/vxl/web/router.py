@@ -45,6 +45,7 @@ from vxl.instrument.config import (
     TaskPatch,
     WriterPatch,
 )
+from vxl.instrument.core import Illumination
 from vxl.instrument.metadata import discover_metadata_schema, resolve_metadata_class
 from vxl.instrument.roi_planner import plan_roi_task
 from vxl.instrument.scout import LiveOverviewGrid, ScoutConfig, run_continuous_scout, write_overview_omezarr
@@ -1110,10 +1111,13 @@ class _ScoutRequest(BaseModel):
     y_step_um: float = 4000.0
     edge_band_um: float = 2000.0
     z_positions_um: list[float] | None = None
+    z_probe_points: int | None = None
+    z_probe_span_um: float | None = None
     speed_um_s: float = 5000.0
     acceleration_um_s2: float = 2500.0
     ramptime_ms: float = 50.0
     exposure_ms: float | None = None
+    laser_id: str | None = None
     laser_power_mw: float | None = None
     task_id: str = "scout-roi"
     spacing_um: float = 4.0
@@ -1212,7 +1216,10 @@ async def start_scout(  # noqa: C901, PLR0915
         camera_id = state.imaging.channels[ch_id].detection
         break
     camera = instrument._hal.cameras[camera_id]  # noqa: SLF001
-    lasers = instrument._profile_lasers(profile)  # noqa: SLF001
+    if req.laser_id and req.laser_id in instrument._hal.lasers:  # noqa: SLF001
+        lasers = [Illumination(req.laser_id, instrument._hal.lasers[req.laser_id])]  # noqa: SLF001
+    else:
+        lasers = instrument._profile_lasers(profile)  # noqa: SLF001
 
     roots = _scout_roots(station)
     store_root = roots[0] if roots else (Path.home() / ".voxel" / "store")
@@ -1258,7 +1265,7 @@ async def start_scout(  # noqa: C901, PLR0915
                 except Exception:
                     prev_exp = None
             for ch in lasers:
-                await ch.prepare_laser(profile.lasers[ch.uid])
+                await ch.prepare_laser(profile.lasers.get(ch.uid, "software"))  # type: ignore[arg-type]
                 if req.laser_power_mw is not None and hasattr(ch.laser, "props"):
                     with contextlib.suppress(Exception):
                         old_p = await ch.laser.props.get_value("source_power_setpoint_mw")
@@ -1275,6 +1282,8 @@ async def start_scout(  # noqa: C901, PLR0915
                 y_step_um=req.y_step_um,
                 edge_band_um=req.edge_band_um,
                 z_positions_um=z_positions,
+                z_probe_points=req.z_probe_points if req.z_probe_points is not None else 9,
+                z_probe_span_um=req.z_probe_span_um if req.z_probe_span_um is not None else 2000.0,
                 speed_um_s=req.speed_um_s,
                 acceleration_um_s2=req.acceleration_um_s2,
                 ramptime_ms=req.ramptime_ms,

@@ -251,13 +251,29 @@ def write_overview_omezarr(
     store[...].write(grid).result()
 
     z0 = cfg.z_positions_um[0] if cfg.z_positions_um else 0.0
+    scout_attrs: dict[str, Any] = {
+        "z_positions_um": [float(z) for z in cfg.z_positions_um],
+    }
+    if samples:
+        hits = detect_tissue_samples(
+            samples,
+            snr_threshold=cfg.snr_threshold,
+            min_delta=cfg.min_delta,
+            min_run_length=cfg.min_run_length,
+        )
+        if hits:
+            with contextlib.suppress(ValueError):
+                env = build_envelope(hits, y_step_um=cfg.y_step_um, spacing_um=x_step_um)
+                scout_attrs["envelope_y_um"] = [float(y) for y in env.y_positions_um]
+                scout_attrs["envelope_z_bounds_um"] = [[float(za), float(zb)] for za, zb in env.z_bounds_um]
+                scout_attrs["z_tilt_slope_xz"] = float(env.z_tilt_slope_xz)
+                scout_attrs["z_tilt_slope_yz"] = float(env.z_tilt_slope_yz)
+
     root_meta = {
         "zarr_format": 3,
         "node_type": "group",
         "attributes": {
-            "voxel_scout": {
-                "z_positions_um": [float(z) for z in cfg.z_positions_um],
-            },
+            "voxel_scout": scout_attrs,
             "ome": {
                 "version": "0.6",
                 "multiscales": [
