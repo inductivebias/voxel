@@ -177,6 +177,18 @@ def _complete_trigger_loopbacks(recorded: RecordedPass, cameras: set[str], frame
     return matching_lines >= len(cameras)
 
 
+async def _sync_camera_scan_direction(cameras: Mapping[str, CameraHandle], direction: Literal[1, -1]) -> None:
+    """Hot-swap rolling-shutter readout direction to match serpentine scan direction when supported."""
+    target = "Down" if direction == 1 else "Up"
+    for camera in cameras.values():
+        with suppress(Exception):
+            prop = await camera.props.get("scan_direction")
+            if prop is not None and prop.value != target:
+                opts = getattr(prop.info, "options", None) or ()
+                if target in opts:
+                    await camera.props.set(scan_direction=target)
+
+
 async def _nominal_calibration(camera: CameraHandle) -> dict[str, Any]:
     """Uncalibrated row timing: no Expose Out delay, and the line time from the readout time over the rows.
 
@@ -185,6 +197,16 @@ async def _nominal_calibration(camera: CameraHandle) -> dict[str, Any]:
     and the readout order, which is taken to be top-down whatever the camera does.
     """
     line_time_s = 0.0
+    readout_order = "top_down"
+    readout_order_source = "nominal"
+    with suppress(Exception):
+        scan_dir = await camera.props.get_value("scan_direction")
+        if scan_dir == "Up":
+            readout_order = "bottom_up"
+            readout_order_source = "reported"
+        elif scan_dir == "Down":
+            readout_order = "top_down"
+            readout_order_source = "reported"
     with suppress(Exception):
         readout_ms = await camera.props.get_value("readout_time_ms")
         try:
@@ -201,12 +223,12 @@ async def _nominal_calibration(camera: CameraHandle) -> dict[str, Any]:
     return {
         "delta_s": 0.0,
         "line_time_s": line_time_s,
-        "readout_order": "top_down",
+        "readout_order": readout_order,
         "source": "nominal",
         "sources": {
             "delta_s": "nominal",
             "line_time_s": "nominal",
-            "readout_order": "nominal",
+            "readout_order": readout_order_source,
             "frame_end_s": "nominal",
         },
     }
@@ -3402,6 +3424,7 @@ class Instrument:
             for camera_id, camera in cameras.items()
         }
         direction: Literal[1, -1] = 1 if planned.end >= planned.start else -1
+        await _sync_camera_scan_direction(cameras, direction)
         start = (
             (volume.scan.end if direction == -1 else volume.scan.start) if volume.scan is not None else volume.z_start
         )

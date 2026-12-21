@@ -422,6 +422,12 @@ class PyvcamDevice:
         )
         self.exposure_modes: dict[str, int] = {str(k): int(v) for k, v in dict(camera.exp_modes).items()}
         self.expose_out_modes: dict[str, int] = {str(k): int(v) for k, v in dict(camera.exp_out_modes).items()}
+        scan_dir_param = getattr(self._const, "PARAM_SCAN_DIRECTION", None)
+        self.scan_directions: dict[str, int] = (
+            {str(k): int(v) for k, v in dict(camera.read_enum(scan_dir_param)).items()}
+            if scan_dir_param is not None and camera.check_param(scan_dir_param)
+            else {}
+        )
 
     @property
     def exposure_range_us(self) -> tuple[int, int]:
@@ -474,6 +480,20 @@ class PyvcamDevice:
     def set_expose_out_mode(self, mode: int) -> None:
         with self._lock:
             self._camera.exp_out_mode = mode
+
+    def scan_direction(self) -> int:
+        param_id = getattr(self._const, "PARAM_SCAN_DIRECTION", None)
+        if not self.scan_directions or param_id is None:
+            return 0
+        with self._lock:
+            return int(self._camera.get_param(param_id, self._const.ATTR_CURRENT))
+
+    def set_scan_direction(self, direction: int) -> None:
+        param_id = getattr(self._const, "PARAM_SCAN_DIRECTION", None)
+        if param_id is None:
+            return
+        with self._lock:
+            self._camera.set_param(param_id, direction)
 
     def temperature_c(self) -> float | None:
         with self._lock:
@@ -769,6 +789,7 @@ class Kinetix(Camera):
         self._roi_step = math.lcm(roi_step_px, *binning_options)
         self._trigger_modes = resolve_trigger_modes(device.exposure_modes)
         self._expose_out_modes: dict[str, int] = dict(device.expose_out_modes)
+        self._scan_directions: dict[str, int] = dict(getattr(device, "scan_directions", {}))
 
         # Desired state; pushed to PVCAM by _apply_settings, immediately or at the next restart.
         # _apply_settings also reads the exposure range and clamps the exposure into it.
@@ -779,6 +800,7 @@ class Kinetix(Camera):
         self._exposure_us = DEFAULT_EXPOSURE_US
         self._exposure_mode = self._trigger_modes[TriggerMode.OFF]
         self._expose_out_mode = device.expose_out_mode()
+        self._scan_direction = device.scan_direction() if self._scan_directions else 0
         self._running = False
         self._restart_needed = False
         self._closed = False
@@ -892,6 +914,23 @@ class Kinetix(Camera):
                 raise ValueError(f"unknown expose-out mode {value!r}; options: {list(self._expose_out_modes)}")
             self._expose_out_mode = self._expose_out_modes[value]
             self._commit()
+
+    @enumerated(options=lambda self: list(self._scan_directions))
+    @describe(label="Scan Direction", desc="Rolling-shutter readout direction across sensor rows.")
+    def scan_direction(self) -> str:
+        directions = self._scan_directions.items()
+        return next((name for name, value in directions if value == self._scan_direction), "")
+
+    @scan_direction.setter
+    def scan_direction(self, value: str) -> None:
+        with self._lock:
+            if value not in self._scan_directions:
+                raise ValueError(f"unknown scan direction {value!r}; options: {list(self._scan_directions)}")
+            self._scan_direction = self._scan_directions[value]
+            if not self._running:
+                self._device.set_scan_direction(self._scan_direction)
+            else:
+                self._restart_needed = True
 
     @numeric_int(options=lambda self: list(self._binning_options))
     @describe(label="Binning", stream=True)
@@ -1032,6 +1071,8 @@ class Kinetix(Camera):
         self._device.set_exposure_mode(self._exposure_mode)
         if self._expose_out_modes:
             self._device.set_expose_out_mode(self._expose_out_mode)
+        if self._scan_directions:
+            self._device.set_scan_direction(self._scan_direction)
         self._restart_needed = False
 
         delivered_bit_depth = self._device.bit_depth_host()
