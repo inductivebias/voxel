@@ -199,17 +199,15 @@ class LineScan(RecordModel):
             if not self.strips:
                 raise ValueError("strips must not be empty")
             for strip in self.strips:
-                sc = (strip.x_end - strip.x_start) / self.spacing
-                if sc < 1 or not math.isclose(sc, round(sc), rel_tol=1e-9, abs_tol=1e-9):
-                    raise ValueError("each strip x_end must exceed x_start by a whole number of sample spacings")
-        count = (self.end - self.start) / self.spacing
-        if count < 1 or not math.isclose(count, round(count), rel_tol=1e-9, abs_tol=1e-9):
-            raise ValueError("line scan end must exceed start by a whole number of sample spacings")
+                if strip.x_end <= strip.x_start:
+                    raise ValueError("each strip x_end must exceed x_start")
+        if self.end <= self.start:
+            raise ValueError("line scan end must exceed start")
         return self
 
     @property
     def frames_total(self) -> int:
-        return round((self.end - self.start) / self.spacing)
+        return max(1, math.ceil((self.end - self.start) / self.spacing - 1e-9))
 
 
 class PlannedVolume(RecordModel):
