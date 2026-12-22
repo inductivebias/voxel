@@ -2634,8 +2634,7 @@ class Instrument:
         out_dir.mkdir(parents=True, exist_ok=True)
         overview_path = out_dir / f"{primary_ch.uid}.overview.ome.zarr"
 
-        for idx in range(start_index, end_index):
-            manifest = await self._records.acquisitions.start_volume(manifest.id, volume_index=idx)
+        manifest = await self._records.acquisitions.start_volume(manifest.id, volume_index=start_index)
         await self._update_acquisition(
             manifest,
             volume_index=start_index,
@@ -2645,6 +2644,34 @@ class Instrument:
 
         strip_profiles: list[tuple[float, float, np.ndarray]] = []
         samples: list[Any] = []
+        completed_rows = 0
+        progress_tasks: list[asyncio.Task[None]] = []
+        progress_lock = asyncio.Lock()
+
+        async def _mark_row_done(row_num: int) -> None:
+            nonlocal manifest, completed_rows
+            async with progress_lock:
+                vol_idx = start_index + row_num - 1
+                if start_index <= vol_idx < end_index and vol_idx >= start_index + completed_rows:
+                    manifest = await self._records.acquisitions.complete_volume(
+                        manifest.id,
+                        volume_index=vol_idx,
+                        warnings=["overview mode: single 2D pass with lasers held on; stage speed may vary during ramps"],
+                    )
+                    completed_rows = row_num
+                    next_idx = vol_idx + 1
+                    if next_idx < end_index:
+                        manifest = await self._records.acquisitions.start_volume(manifest.id, volume_index=next_idx)
+                    await self._update_acquisition(
+                        manifest,
+                        volume_index=min(next_idx, end_index - 1),
+                        phase=AcquisitionPhase.CAPTURING,
+                        frames_captured=row_num,
+                    )
+
+        def _on_overview_row(row_idx: int, _total: int, _y: float, _z: float, _rs: Any) -> None:
+            progress_tasks.append(asyncio.create_task(_mark_row_done(row_idx)))
+
         cfg = ScoutConfig(
             x_range_um=(float(scan.start), float(scan.end)),
             y_range_um=y_range,
@@ -2670,8 +2697,11 @@ class Instrument:
                 camera=primary_ch.camera,
                 lasers=lasers,
                 cfg=cfg,
+                on_row=_on_overview_row,
                 strip_profiles_out=strip_profiles,
             )
+            if progress_tasks:
+                await asyncio.gather(*progress_tasks)
             await asyncio.to_thread(
                 write_overview_omezarr,
                 samples,
@@ -2684,7 +2714,9 @@ class Instrument:
         finally:
             await self._inhibit_laser_outputs()
 
-        for idx in range(start_index, end_index):
+        for idx in range(start_index + completed_rows, end_index):
+            if idx > start_index:
+                manifest = await self._records.acquisitions.start_volume(manifest.id, volume_index=idx)
             manifest = await self._records.acquisitions.complete_volume(
                 manifest.id,
                 volume_index=idx,
