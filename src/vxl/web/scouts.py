@@ -115,6 +115,8 @@ def _candidate_scout_dirs(roots: list[Path]) -> list[Path]:
             "scouts/*.ome.zarr",
             "*/volumes/*/*/*.overview.ome.zarr",
             "*/volumes/*/*/*.2d.ome.zarr",
+            "*/*/volumes/*/*/*.overview.ome.zarr",
+            "*/*/volumes/*/*/*.2d.ome.zarr",
         ):
             for match in root.glob(pattern):
                 if match.is_dir():
