@@ -1,8 +1,9 @@
-"""Standalone continuous 2D overview sweep (multi-camera, lasers held on, binned to pixel_um)."""
+"""Standalone continuous 2D overview sweep (multi-camera, lasers held on, exact pixel_um grid)."""
 
 import asyncio
 import contextlib
 import json
+import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -13,12 +14,7 @@ import numpy as np
 import tensorstore as ts
 
 from vxl.devices.camera.base import TriggerMode
-from vxl.instrument.scout import (
-    LiveOverviewGrid,
-    _capture_axis_motion,
-    _decode_frame,
-    _set_axis_motion,
-)
+from vxl.instrument.scout import _capture_axis_motion, _decode_frame, _set_axis_motion
 
 
 @dataclass(frozen=True)
@@ -40,6 +36,74 @@ class OverviewConfig:
 OverviewRowCallback = Callable[[int, int, float], None]
 
 
+class _OverviewAccumulator:
+    """Physical `(Y, X)` accumulator at exact `pixel_um` resolution (leaves un-imaged gaps as 0)."""
+
+    def __init__(
+        self,
+        *,
+        x_lo: float,
+        x_hi: float,
+        y_lo: float,
+        y_hi: float,
+        y_fov_um: float,
+        pixel_um: float,
+    ) -> None:
+        self.x_lo = x_lo
+        self.x_hi = x_hi
+        self.y_lo = y_lo
+        self.y_fov_um = y_fov_um
+        self.pixel_um = pixel_um
+        self.n_y = max(1, math.ceil((y_hi - y_lo) / pixel_um))
+        self.n_x = max(1, math.ceil((x_hi - x_lo) / pixel_um))
+        self.span_y = max(1, round(y_fov_um / pixel_um))
+        self._dst_u = np.linspace(0.0, 1.0, self.span_y)
+        self.sum_grid = np.zeros((self.n_y, self.n_x), dtype=np.float64)
+        self.cnt_grid = np.zeros((self.n_y, self.n_x), dtype=np.float64)
+
+    def add_strip(
+        self,
+        y_um: float,
+        start_x: float,
+        end_x: float,
+        x_samples: Sequence[tuple[float, np.ndarray]],
+    ) -> None:
+        """Bin and splat one sweep's `(x_um, prof_1d)` samples onto `[x_a, x_b]` × `[y_um - fov/2, y_um + fov/2]`."""
+        if not x_samples:
+            return
+        iy0 = round((y_um - 0.5 * self.y_fov_um - self.y_lo) / self.pixel_um)
+        src_start = max(0, -iy0)
+        dst_start = max(0, iy0)
+        dst_end = min(self.n_y, iy0 + self.span_y)
+        y_count = dst_end - dst_start
+        if y_count <= 0:
+            return
+
+        xs = [s[0] for s in x_samples]
+        n = len(xs)
+        for i, (x_um, prof) in enumerate(x_samples):
+            if prof.size == 0:
+                continue
+            x_a = start_x if i == 0 else 0.5 * (xs[i - 1] + x_um)
+            x_b = end_x if i == n - 1 else 0.5 * (x_um + xs[i + 1])
+            lo_x, hi_x = min(x_a, x_b), max(x_a, x_b)
+            ix0 = max(0, int(math.floor((lo_x - self.x_lo) / self.pixel_um)))
+            ix1 = min(self.n_x, int(math.floor((hi_x - self.x_lo) / self.pixel_um)) + 1)
+            if ix1 <= ix0:
+                continue
+            binned_y = np.interp(self._dst_u, np.linspace(0.0, 1.0, prof.size), prof.astype(np.float64))
+            col = binned_y[src_start : src_start + y_count, None]
+            self.sum_grid[dst_start:dst_end, ix0:ix1] += col
+            self.cnt_grid[dst_start:dst_end, ix0:ix1] += 1.0
+
+    def to_uint8(self) -> np.ndarray:
+        """Return `(Y, X)` uint8 image; unobserved pixels remain 0."""
+        out = np.zeros((self.n_y, self.n_x), dtype=np.float64)
+        mask = self.cnt_grid > 0
+        out[mask] = self.sum_grid[mask] / self.cnt_grid[mask]
+        return np.clip(np.round(out), 0, 255).astype(np.uint8)
+
+
 def _write_2d_overview_zarr(
     grid_2d: np.ndarray,
     *,
@@ -48,8 +112,7 @@ def _write_2d_overview_zarr(
     y_lo: float,
     z_um: float,
     z_step: float,
-    y_step_out: float,
-    x_step_out: float,
+    pixel_um: float,
 ) -> Path:
     """Write a 2D `(Y, X)` uint8 overview as a 4D `(1, 1, Y, X)` OME-Zarr v0.6 store."""
     if not target.name.endswith(".ome.zarr"):
@@ -100,7 +163,7 @@ def _write_2d_overview_zarr(
                                         "input": {"path": "0"},
                                         "output": {"name": "physical"},
                                         "transformations": [
-                                            {"type": "scale", "scale": [1.0, z_step, y_step_out, x_step_out]},
+                                            {"type": "scale", "scale": [1.0, z_step, pixel_um, pixel_um]},
                                             {"type": "translation", "translation": [0.0, z_um, y_lo, x_lo]},
                                         ],
                                     }
@@ -136,16 +199,17 @@ async def run_overview_pass(  # noqa: C901, PLR0915
     upper_x = await stage.x.get_upper_limit() if hasattr(stage.x, "get_upper_limit") else 1e9
     x_lo = max(lower_x, min(cfg.x_range_um))
     x_hi = min(upper_x, max(cfg.x_range_um))
-    y_range = (min(cfg.y_positions_um), max(cfg.y_positions_um))
+    y_lo = min(cfg.y_positions_um) - 0.5 * cfg.y_fov_um
+    y_hi = max(cfg.y_positions_um) + 0.5 * cfg.y_fov_um
 
-    grids: dict[str, LiveOverviewGrid] = {
-        ch_id: LiveOverviewGrid(
-            x_range_um=(x_lo, x_hi),
-            y_range_um=y_range,
+    grids: dict[str, _OverviewAccumulator] = {
+        ch_id: _OverviewAccumulator(
+            x_lo=x_lo,
+            x_hi=x_hi,
+            y_lo=y_lo,
+            y_hi=y_hi,
             y_fov_um=cfg.y_fov_um,
-            y_step_um=cfg.y_step_um,
-            x_step_um=cfg.pixel_um,
-            y_pixel_um=cfg.pixel_um,
+            pixel_um=cfg.pixel_um,
         )
         for ch_id in cameras
     }
@@ -237,7 +301,7 @@ async def run_overview_pass(  # noqa: C901, PLR0915
             span_t = max(t1 - t0, 1e-6)
             use_enc = len(enc_t) >= 4 and (enc_t[-2] > enc_t[0])
             for ch_id, buf in row_profiles.items():
-                grid = grids[ch_id]
+                x_samples: list[tuple[float, np.ndarray]] = []
                 for tf, prof in buf:
                     x_um = (
                         float(np.interp(tf, enc_t, enc_x))
@@ -245,7 +309,8 @@ async def run_overview_pass(  # noqa: C901, PLR0915
                         else start_x + max(0.0, min(1.0, (tf - t0) / span_t)) * (end_x - start_x)
                     )
                     if x_lo <= x_um <= x_hi:
-                        grid.add_profile(x_um, y_um, prof)
+                        x_samples.append((x_um, prof))
+                grids[ch_id].add_strip(y_um, start_x, end_x, x_samples)
 
             if on_row is not None:
                 on_row(idx, total, y_um)
@@ -278,10 +343,9 @@ async def run_overview_pass(  # noqa: C901, PLR0915
             grid.to_uint8(),
             target=targets[ch_id],
             x_lo=x_lo,
-            y_lo=y_range[0],
+            y_lo=y_lo,
             z_um=cfg.z_um,
             z_step=cfg.y_fov_um,
-            y_step_out=grid.ov_y_step,
-            x_step_out=grid.x_step_um,
+            pixel_um=cfg.pixel_um,
         )
     return written
