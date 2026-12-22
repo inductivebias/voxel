@@ -215,3 +215,29 @@ def test_overview_sheet_axis_mapping_y_vs_x() -> None:
     nz_x2 = np.where(np.any(out_x > 0, axis=0))[0]
     assert int(nz_y2[-1] - nz_y2[0] + 1) <= 22
     assert int(nz_x2[-1] - nz_x2[0] + 1) >= 28
+
+
+def test_overview_frame_area_scales_binned_frames() -> None:
+    """Verify frame_area_um / (frame_w, frame_h) automatically accounts for gpu_bin_x."""
+    from vxl.instrument.overview import CameraOverviewGeometry, _OverviewAccumulator  # noqa: PLC0415
+
+    # Full ROI is 960 um wide x 300 um tall; gpu_bin_x=3 produces a (100, 320) frame instead of (100, 960).
+    binned_frame = np.full((100, 320), 120, dtype=np.uint16)
+    acc = _OverviewAccumulator(
+        x_lo=0.0,
+        x_hi=1000.0,
+        y_lo=0.0,
+        y_hi=1200.0,
+        y_fov_um=960.0,
+        pixel_x_um=10.0,
+        pixel_y_um=10.0,
+        sheet_angle_deg=62.0,
+        sheet_axis="y",
+        geometry=CameraOverviewGeometry(frame_area_um=(960.0, 300.0)),
+    )
+    acc.add_strip(600.0, [(500.0, binned_frame)])
+    img, counts = acc.to_uint8_and_counts()
+    nz_y = np.where(np.any(img > 0, axis=1))[0]
+    assert int(nz_y[-1] - nz_y[0] + 1) >= 94
+    assert np.all(img[counts > 0] == 120)
+    assert float(counts.max()) > 0.0

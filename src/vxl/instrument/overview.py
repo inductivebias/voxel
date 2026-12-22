@@ -77,9 +77,15 @@ if _HAS_CUDA:
 
 @dataclass(frozen=True)
 class CameraOverviewGeometry:
-    """Optical sampling geometry of one camera for 2D overview projection."""
+    """Optical sampling geometry of one camera for 2D overview projection.
 
-    pixel_size_um: tuple[float, float]
+    Prefer ``frame_area_um=(stage_w_um, stage_h_um)`` so per-frame pixel size is
+    derived from ``frame_area_um / (frame_w, frame_h)`` and automatically tracks
+    hardware binning, GPU binning, and preview downscaling.
+    """
+
+    pixel_size_um: tuple[float, float] | None = None
+    frame_area_um: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -146,6 +152,8 @@ class _OverviewAccumulator:
         if self._use_gpu:
             self._d_sum = _cuda.to_device(np.zeros((self.n_y, self.n_x), dtype=np.float32))
             self._d_wgt = _cuda.to_device(np.zeros((self.n_y, self.n_x), dtype=np.float32))
+            self._d_frame: Any = None
+            self._d_frame_sig: tuple[tuple[int, int], np.dtype[Any]] | None = None
             self._stream = _cuda.stream()
         else:
             self.sum_grid = np.zeros((self.n_y, self.n_x), dtype=np.float64)
@@ -153,7 +161,10 @@ class _OverviewAccumulator:
 
     def _frame_affine(self, h: int, w: int) -> tuple[float, float, float, float, float, float]:
         """Return `(c0, r0, dxg_dc, dxg_dr, dyg_dc, dyg_dr)` for a `(h, w)` camera frame."""
-        if self.geometry is not None:
+        if self.geometry is not None and self.geometry.frame_area_um is not None:
+            dx_um = self.geometry.frame_area_um[0] / max(w, 1)
+            dy_um = self.geometry.frame_area_um[1] / max(h, 1)
+        elif self.geometry is not None and self.geometry.pixel_size_um is not None:
             dx_um, dy_um = self.geometry.pixel_size_um
         elif self.sheet_axis == "y":
             dx_um = self.y_fov_um / max(w, 1)
@@ -183,18 +194,22 @@ class _OverviewAccumulator:
         if self._use_gpu:
             threads = (16, 16)
             for x_um, frame in x_samples:
-                arr = np.ascontiguousarray(frame, dtype=np.float32)
+                arr = np.ascontiguousarray(frame)
                 if arr.ndim == 1:
                     arr = arr[None, :]
                 h, w = arr.shape
                 if h == 0 or w == 0:
                     continue
+                sig = ((h, w), arr.dtype)
+                if self._d_frame is None or self._d_frame_sig != sig:
+                    self._d_frame = _cuda.device_array((h, w), dtype=arr.dtype)
+                    self._d_frame_sig = sig
+                self._d_frame.copy_to_device(arr, stream=self._stream)
                 c0, r0, dxg_dc, dxg_dr, dyg_dc, dyg_dr = self._frame_affine(h, w)
                 base_xg = (x_um - self.x_lo) / self.pixel_x_um
                 blocks = ((h + threads[0] - 1) // threads[0], (w + threads[1] - 1) // threads[1])
-                d_frame = _cuda.to_device(arr, stream=self._stream)
                 _splat_frame_2d_kernel[blocks, threads, self._stream](
-                    d_frame,
+                    self._d_frame,
                     self._d_sum,
                     self._d_wgt,
                     c0,
@@ -238,8 +253,8 @@ class _OverviewAccumulator:
                         np.add.at(self.sum_grid, (iy[valid], ix[valid]), arr[valid] * wgt[valid])
                         np.add.at(self.cnt_grid, (iy[valid], ix[valid]), wgt[valid])
 
-    def to_uint8(self) -> np.ndarray:
-        """Return `(Y, X)` uint8 image; unobserved pixels remain 0."""
+    def to_uint8_and_counts(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return `(image_uint8, weights_float32)` of shape `(Y, X)`; unobserved pixels remain 0."""
         if self._use_gpu:
             self._stream.synchronize()
             sum_grid = self._d_sum.copy_to_host()
@@ -250,7 +265,12 @@ class _OverviewAccumulator:
         out = np.zeros((self.n_y, self.n_x), dtype=np.float64)
         mask = cnt_grid > 0
         out[mask] = sum_grid[mask] / cnt_grid[mask]
-        return np.clip(np.round(out), 0, 255).astype(np.uint8)
+        return np.clip(np.round(out), 0, 255).astype(np.uint8), cnt_grid.astype(np.float32)
+
+    def to_uint8(self) -> np.ndarray:
+        """Return `(Y, X)` uint8 image; unobserved pixels remain 0."""
+        img, _ = self.to_uint8_and_counts()
+        return img
 
 
 def _write_2d_overview_zarr(
@@ -264,10 +284,11 @@ def _write_2d_overview_zarr(
     pixel_x_um: float,
     pixel_y_um: float,
 ) -> Path:
-    """Write a 2D `(Y, X)` uint8 overview as a 4D `(1, 1, Y, X)` OME-Zarr v0.6 store."""
+    """Write a 2D `(Y, X)` array as a 4D `(1, 1, Y, X)` OME-Zarr v0.6 store."""
     if not target.name.endswith(".ome.zarr"):
         target = target.with_name(f"{target.name}.ome.zarr")
     grid = grid_2d[None, None, :, :]
+    dtype_str = "float32" if np.issubdtype(grid.dtype, np.floating) else "uint8"
     target.mkdir(parents=True, exist_ok=True)
     store = ts.open(
         {
@@ -275,7 +296,7 @@ def _write_2d_overview_zarr(
             "kvstore": {"driver": "file", "path": str(target / "0")},
             "metadata": {
                 "shape": list(grid.shape),
-                "data_type": "uint8",
+                "data_type": dtype_str,
                 "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": list(grid.shape)}},
                 "dimension_names": ["c", "z", "y", "x"],
             },
@@ -492,10 +513,23 @@ async def run_overview_pass(  # noqa: C901, PLR0915
 
     written: dict[str, Path] = {}
     for ch_id, grid in grids.items():
+        img, counts = grid.to_uint8_and_counts()
         written[ch_id] = await asyncio.to_thread(
             _write_2d_overview_zarr,
-            grid.to_uint8(),
+            img,
             target=targets[ch_id],
+            x_lo=x_lo,
+            y_lo=y_lo,
+            z_um=cfg.z_um,
+            z_step=cfg.y_fov_um,
+            pixel_x_um=px_x_um,
+            pixel_y_um=px_y_um,
+        )
+        counts_name = targets[ch_id].name.removesuffix(".ome.zarr") + ".counts.ome.zarr"
+        await asyncio.to_thread(
+            _write_2d_overview_zarr,
+            counts,
+            target=targets[ch_id].with_name(counts_name),
             x_lo=x_lo,
             y_lo=y_lo,
             z_um=cfg.z_um,

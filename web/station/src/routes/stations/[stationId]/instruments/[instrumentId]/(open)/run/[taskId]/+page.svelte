@@ -568,9 +568,9 @@
             <FieldRow label="Output pixel">
               <NumberBox
                 value={task.scan.overview_pixel_x_um ?? task.scan.overview_pixel_um ?? 10}
-                min={0.5}
-                step={1}
-                bigStep={5}
+                min={0.001}
+                step={0.001}
+                bigStep={1}
                 prefix="X"
                 suffix="µm"
                 aria-label="Overview 2D output X pixel size in micrometres"
@@ -580,9 +580,9 @@
               />
               <NumberBox
                 value={task.scan.overview_pixel_y_um ?? task.scan.overview_pixel_um ?? 10}
-                min={0.5}
-                step={1}
-                bigStep={5}
+                min={0.001}
+                step={0.001}
+                bigStep={1}
                 prefix="Y"
                 suffix="µm"
                 aria-label="Overview 2D output Y pixel size in micrometres"

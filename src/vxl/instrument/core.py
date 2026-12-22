@@ -2656,19 +2656,15 @@ class Instrument:
         for ch_id, ch in channels.items():
             cam_id = self._channel_config(ch_id).detection
             path = self._hal.topology.detection[cam_id]
-            px_sz = ch.camera.pixel_size_um.value or await ch.camera.pixel_size_um.get()
-            raw_bin = await ch.camera.props.get_value("binning")
-            binning = max(1, int(raw_bin)) if raw_bin is not None else 1
-            cam_geom[ch_id] = CameraOverviewGeometry(
-                pixel_size_um=(
-                    float(px_sz.x * binning / path.magnification),
-                    float(px_sz.y * binning / path.magnification),
-                ),
-            )
+            frame_area = await ch.camera.frame_area_um.get()
+            stage_w_um = float(frame_area.x / path.magnification)
+            stage_h_um = float(frame_area.y / path.magnification)
+            # Derive per-frame pixel size from frame_area_um / frame.shape so hardware binning,
+            # gpu_bin_x/y, and preview downscaling are all accounted for automatically.
+            cam_geom[ch_id] = CameraOverviewGeometry(frame_area_um=(stage_w_um, stage_h_um))
             if y_fov_um is None:
-                frame_area = await ch.camera.frame_area_um.get()
                 # sheet_axis="y" means camera rows (y) are the tilted sheet and cols (x) span stage Y.
-                y_fov_um = float((frame_area.x if sheet_axis == "y" else frame_area.y) / path.magnification)
+                y_fov_um = stage_w_um if sheet_axis == "y" else stage_h_um
         resolved_y_fov_um = y_fov_um if y_fov_um is not None else 624.0
         subpath = PurePosixPath("volumes", f"{start_index + 1:06d}", first.profile)
         out_dir = self._system.resolve_storage(manifest.storage, subpath).target
