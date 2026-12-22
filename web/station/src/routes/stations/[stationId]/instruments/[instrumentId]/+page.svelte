@@ -590,6 +590,26 @@
     if (instrument === target) await goto(resolve(TASK_ROUTE, { ...routeParams, taskId: task.id }));
   }
 
+  async function addOverview(): Promise<void> {
+    const target = instrument;
+    const z = target?.stage.z.position?.value;
+    if (!target || !currentPosition || z == null || !currentProfile || locked) return;
+    const task = createLineTask({ ...currentPosition, z }, currentProfile, target.hal.continuous_scan?.axis ?? 'x');
+    task.save_2d_image = true;
+    task.scan = {
+      axis: 'x',
+      start: currentPosition.x,
+      end: currentPosition.x + 1000,
+      spacing: 10,
+      dwell_time_ms: 1,
+      runway_s: 1,
+      overview: true,
+      y_stack: { start: currentPosition.y, end: currentPosition.y + 500, step: 500, serpentine: true }
+    };
+    await target.addTask(task);
+    if (instrument === target) await goto(resolve(TASK_ROUTE, { ...routeParams, taskId: task.id }));
+  }
+
   async function addArea(): Promise<void> {
     const target = instrument;
     if (!target || !areaBounds || !currentZRange || !currentProfile || !currentFov || locked) return;
@@ -677,6 +697,16 @@
     >
       <Plus class="size-3.5" /> XY-Scan
     </Button>
+    <Button
+      variant="outline"
+      disabled={!canAddPosition ||
+        instrument?.stage.z.position?.value == null ||
+        instrument?.hal.continuous_scan?.axis !== 'x'}
+      onclick={() => reportFailure(addOverview())}
+      title="Fast 10 mm/s free-run XY overview sweep"
+    >
+      <Plus class="size-3.5" /> Overview
+    </Button>
     <Button variant="outline" disabled={!canAddArea} onclick={() => reportFailure(addArea())}>
       <Plus class="size-3.5" />
       Area
@@ -749,7 +779,15 @@
                   {#if task.acquire_dark_frames}
                     <Badge tone="neutral">Dark ({task.dark_frame_count ?? 256})</Badge>
                   {/if}
-                  <Badge>{task.scan?.y_stack ? 'XY-Scan' : task.scan ? 'X-Scan' : TASK_TYPES[task.xy.mode]}</Badge>
+                  <Badge>
+                    {task.scan?.overview
+                      ? 'Overview'
+                      : task.scan?.y_stack
+                        ? 'XY-Scan'
+                        : task.scan
+                          ? 'X-Scan'
+                          : TASK_TYPES[task.xy.mode]}
+                  </Badge>
                   {#if instrument}
                     <span class="text-sm text-fg-muted tabular-nums">{plural(taskVolumes(task.id), 'volume')}</span>
                   {/if}

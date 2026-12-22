@@ -506,7 +506,10 @@
   {@const stage = instrument.stage}
   <div class="flex page-body flex-col gap-4 pb-0!">
     {#if task.scan}
-      <Section heading={task.scan.z_stack ? 'XYZ-Scan' : task.scan.y_stack ? 'XY-Scan' : 'X-Scan'} variant="bordered">
+      <Section
+        heading={task.scan.overview ? 'Overview' : task.scan.z_stack ? 'XYZ-Scan' : task.scan.y_stack ? 'XY-Scan' : 'X-Scan'}
+        variant="bordered"
+      >
         <div class="flex flex-col gap-3">
           <FieldRow label="Axis">
             <Select
