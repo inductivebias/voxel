@@ -312,6 +312,8 @@ class CudaPlaneAccumulator:
         first_plane: int = 0,
         dtype: np.dtype | type = np.uint16,
         cval: float = 0.0,
+        light_range: tuple[np.ndarray, np.ndarray] | None = None,
+        ttl_s: np.ndarray | None = None,
     ) -> None:
         n_out, out_h, out_w = out_shape
         self.out_shape = out_shape
@@ -334,15 +336,27 @@ class CudaPlaneAccumulator:
         )
         self._g_host = g
 
-        # Slot capacity only needs to cover one exposure's Z' span + skew margin (~8-16 slots)
-        slot_cap = 16
-
         us = np.array([0, out_h - 1], dtype=np.float64)
         vs = np.array([0, out_w - 1], dtype=np.float64)
         shifts = np.floor(g[0] * us[:, None] + g[1] * vs[None, :] + g[2]).astype(np.int64)
         self._max_shift = int(shifts.max())
         self._min_shift = int(shifts.min())
         self._margin = math.ceil(abs(g[0]) + abs(g[1])) + 2
+        self._n_planes = float(k[1, -1])
+        self._n_planes_int = int(ttl_s.shape[0] - 1) if ttl_s is not None else int(self._n_planes)
+        self._ttl: np.ndarray | None = np.ascontiguousarray(ttl_s, dtype=np.float64) if ttl_s is not None else None
+
+        # Size the slot ring from light_range exactly like CPU PlaneAccumulator so wide exposures never wrap.
+        if light_range is not None:
+            z_first, z_last = light_range
+            if z_first.size == 0:
+                slot_cap = 1
+            else:
+                first_s, last_s = self._slot_range(z_first, z_last)
+                still_open = np.minimum.accumulate(first_s[::-1])[::-1]
+                slot_cap = max(1, int(np.max(np.maximum.accumulate(last_s) - still_open)) + 1)
+        else:
+            slot_cap = 16
         ring_cap = max(8, self._max_shift - self._min_shift + 4)
 
         self._knots_host = k
@@ -356,6 +370,7 @@ class CudaPlaneAccumulator:
         self._d_out = _device_array((ring_cap, out_h, out_w), dtype=self.dtype)
 
         h, w = in_shape
+        self._in_shape = in_shape
         self._d_frame = _device_array((h, w), dtype=self.dtype)
         self._d_t0 = _device_array(h, dtype=np.float64)
         self._d_t1 = _device_array(h, dtype=np.float64)
@@ -372,36 +387,47 @@ class CudaPlaneAccumulator:
         self._next_close_j = min(first_plane - self._max_shift, -self._margin)
         self._end_j = first_plane + n_out - 1 - self._min_shift
         self._next_emit_p = 0
-        self._n_planes = float(k[1, -1])
 
         self._uniform_rows = bool(
             abs(m[0, 1]) < 1e-12 and abs(m[1, 1]) < 1e-12 and abs(m[2, 1] - 1.0) < 1e-9 and abs(g[1]) < 1e-12
         )
+        self._max_items = 0
         if self._uniform_rows:
-            max_items = 24
             self._d_row_count = _device_array(h, dtype=np.int32)
-            self._d_row_slot = _device_array((h, max_items), dtype=np.int32)
-            self._d_row_uu = _device_array((h, max_items), dtype=np.int32)
-            self._d_row_iv = _device_array((h, max_items), dtype=np.int32)
-            self._d_row_w0 = _device_array((h, max_items), dtype=np.float32)
-            self._d_row_w1 = _device_array((h, max_items), dtype=np.float32)
+            self._alloc_row_piece_buffers(24)
             self._row_grid = (h + 127) // 128
 
         self._splat_block = (32, 8)
         self._splat_grid = ((w + 31) // 32, (h + 7) // 8)
         self._close_grid = ((out_w + 31) // 32, (out_h + 7) // 8)
-        self.coverage = np.zeros((int(self._n_planes), h), dtype=np.float64)
+        self.coverage = np.zeros((self._n_planes_int, h), dtype=np.float64)
+
+    def _alloc_row_piece_buffers(self, max_items: int) -> None:
+        h = self._in_shape[0]
+        self._max_items = int(max_items)
+        self._d_row_slot = _device_array((h, self._max_items), dtype=np.int32)
+        self._d_row_uu = _device_array((h, self._max_items), dtype=np.int32)
+        self._d_row_iv = _device_array((h, self._max_items), dtype=np.int32)
+        self._d_row_w0 = _device_array((h, self._max_items), dtype=np.float32)
+        self._d_row_w1 = _device_array((h, self._max_items), dtype=np.float32)
+
+    def _slot_range(self, z_first: np.ndarray, z_last: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        first = np.floor(np.clip(z_first, 0.0, self._n_planes)) - self._margin
+        last = np.ceil(np.clip(z_last, 0.0, self._n_planes)) + self._margin
+        return first, last
 
     def _emit_ready(self) -> Iterator[np.ndarray]:
+        pending: list[np.ndarray] = []
         while self._next_emit_p < self.n_out:
             p_abs = self.first_plane + self._next_emit_p
             needed_j = p_abs - self._min_shift
             if needed_j >= self._next_close_j:
                 break
-            plane = self._d_out[self._next_emit_p % self._ring_cap].copy_to_host(stream=self._stream)
-            self._stream.synchronize()
-            yield plane
+            pending.append(self._d_out[self._next_emit_p % self._ring_cap].copy_to_host(stream=self._stream))
             self._next_emit_p += 1
+        if pending:
+            self._stream.synchronize()
+            yield from pending
 
     def _close_through(self, stop_j: int) -> None:
         while self._next_close_j <= stop_j and self._next_close_j <= self._end_j:
@@ -429,18 +455,41 @@ class CudaPlaneAccumulator:
             z[hi_mask] = zs[-1] + (t[hi_mask] - times[-1]) / self._last_span
         return z
 
+    def _close_and_emit(self, stop_j: int) -> Iterator[np.ndarray]:
+        end_j = min(stop_j, self._end_j)
+        while self._next_close_j <= end_j:
+            if self._next_emit_p < self.n_out:
+                # Never write past `_next_emit_p + ring_cap - 1` before draining `_d_out` to the host.
+                safe_j = (self._next_emit_p + self.first_plane) - self._max_shift + self._ring_cap - 1
+                chunk_end = min(end_j, max(self._next_close_j, safe_j))
+            else:
+                chunk_end = end_j
+            self._close_through(chunk_end)
+            yield from self._emit_ready()
+
     def close_before(self, z_lo: float) -> Iterator[np.ndarray]:
-        safe_j = math.floor(float(z_lo)) - self._margin
+        if math.isfinite(z_lo):
+            first, _ = self._slot_range(np.array(float(z_lo)), np.array(float(z_lo)))
+            safe_j = min(int(first) - 1, self._end_j)
+        else:
+            safe_j = self._end_j
         if safe_j >= self._next_close_j:
-            self._close_through(safe_j)
-            return self._emit_ready()
+            return self._close_and_emit(safe_j)
         return iter(())
 
     def add(self, frame: np.ndarray, t0: np.ndarray, t1: np.ndarray) -> None:
+        if frame.shape != self._in_shape or t0.shape != (frame.shape[0],) or t1.shape != t0.shape:
+            raise ValueError(f"frame {frame.shape} and row times {t0.shape}, {t1.shape} do not match the mapping")
         t0_c = np.ascontiguousarray(t0, dtype=np.float64)
         t1_c = np.ascontiguousarray(t1, dtype=np.float64)
         z0_c = self._plane_coords_host(t0_c)
         z1_c = self._plane_coords_host(t1_c)
+        first, last = self._slot_range(np.array(float(np.min(z0_c))), np.array(float(np.max(z1_c))))
+        if first < self._next_close_j or last >= self._next_close_j + self._slot_cap:
+            raise ValueError(
+                f"Frame reaches slots {first:.0f}..{last:.0f}, outside the open slots "
+                f"{self._next_close_j}..{self._next_close_j + self._slot_cap - 1}; frames must arrive in time order"
+            )
 
         self._d_frame.copy_to_device(np.ascontiguousarray(frame), stream=self._stream)
         self._d_t0.copy_to_device(t0_c, stream=self._stream)
@@ -449,6 +498,12 @@ class CudaPlaneAccumulator:
         self._d_z1.copy_to_device(z1_c, stream=self._stream)
 
         if self._uniform_rows:
+            z_lo_clip = float(np.floor(np.min(np.clip(z0_c, 0.0, self._n_planes))))
+            z_hi_clip = float(np.ceil(np.max(np.clip(z1_c, 0.0, self._n_planes))))
+            span_planes = max(1, int(z_hi_clip - z_lo_clip) + 2)
+            needed_items = 2 * span_planes
+            if needed_items > self._max_items:
+                self._alloc_row_piece_buffers(max(needed_items, self._max_items * 2))
             _cuda_compute_row_pieces[self._row_grid, 128, self._stream](  # type: ignore[index]
                 self._d_t0,
                 self._d_t1,
@@ -490,10 +545,13 @@ class CudaPlaneAccumulator:
                 self._d_total,
                 self._d_weight,
             )
+        if self._ttl is not None:
+            from ome_zarr_writer.resample import _accumulate_coverage  # noqa: PLC0415
+
+            _accumulate_coverage(self.coverage, t0_c, t1_c, self._ttl)
 
     def close_all(self) -> Iterator[np.ndarray]:
-        self._close_through(self._end_j)
-        return self._emit_ready()
+        return self._close_and_emit(self._end_j)
 
     def add_frame(self, frame: np.ndarray, t0: np.ndarray, t1: np.ndarray) -> Iterator[np.ndarray]:
         self.add(frame, t0, t1)

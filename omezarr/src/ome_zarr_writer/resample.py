@@ -838,6 +838,8 @@ class FrameResampler:
                 first_plane=mapping.first_plane,
                 dtype=dtype,
                 cval=cval,
+                light_range=(z_first, z_last),
+                ttl_s=self._model.ttl_s,
             )
         else:
             self.accumulator = PlaneAccumulator(
