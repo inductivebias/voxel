@@ -561,8 +561,8 @@ def test_resample_command_reverse_pass_in_the_stage_frame_records_the_frame_writ
     record = json.loads((pass_dir / "resampled" / "green.ome.zarr" / RESAMPLE_RECORD).read_text())
     assert record["output_frame"] == "stage"
     assert record["stage_frame_mapping"] == record["matrix"], "C1 was written through the stage-frame mapping"
-    assert np.asarray(record["camera_frame_mapping"])[2, 2] == pytest.approx(0.5 * 2.0 / 0.4), (
-        "the camera frame would shift a pixel 2.5 columns per 2 um plane"
+    assert np.asarray(record["camera_frame_mapping"])[2, 2] == pytest.approx(-0.5 * 2.0 / 0.4), (
+        "for a reverse pass the camera-frame shear is negated, shifting -2.5 columns per 2 um plane"
     )
     written = SourceGeometry.read(c1)
     grid = record["output_grid"]

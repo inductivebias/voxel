@@ -287,14 +287,21 @@ class _Outputs:
         return (*self.datasets, self.coverage, self.beside)
 
 
-def _refuse_outputs_among_inputs(scan: FreeRunPass, out_dir: Path, selected: Sequence[str]) -> None:
+def _refuse_outputs_among_inputs(
+    scan: FreeRunPass,
+    out_dir: Path,
+    selected: Sequence[str],
+    *,
+    source_dir: Path | None = None,
+) -> None:
     """Refuse an output directory that would put an output on, inside or around something the pass reads.
 
     Raises:
         ValueError: naming the output and what it would write over.
     """
     read = [scan.directory / "scan.json", scan.events_path]
-    read += [scan.directory / f"{camera.channel}.ome.zarr" for camera in scan.cameras.values()]
+    input_dir = source_dir or scan.directory
+    read += [input_dir / f"{camera.channel}.ome.zarr" for camera in scan.cameras.values()]
     for camera_id in selected:
         for name in _Outputs.of(scan.cameras[camera_id].channel).names:
             output = (out_dir / name).resolve()
@@ -527,7 +534,9 @@ def _resample_camera(run: _Run, camera_id: str, acquired: AcquiredImage | None, 
         overview_storage=Local(target=staging / outputs.overview) if save_2d else None,
         overview_pixel_um=1.0,
         overview_drop_axis=("y" if scan.scan_axis == "x" else "z"),
-        on_plane=((lambda plane, ch=camera.channel: run.on_plane(ch, plane)) if run.on_plane is not None else None),
+        on_plane=(
+            (lambda plane, _cb=cb, _ch=camera.channel: _cb(_ch, plane)) if (cb := run.on_plane) is not None else None
+        ),
         reverse_pass=in_stage_coordinates and scan.scan_direction == -1,
     )
     target = out_dir / outputs.c1
@@ -651,7 +660,7 @@ def resample_pass(
     if unknown := sorted(set(selected) - set(scan.cameras)):
         raise ValueError(f"Unknown camera(s) {unknown}; scan.json lists {sorted(scan.cameras)}")
     # Every camera is checked before the first is resampled, so a refused run changes nothing.
-    _refuse_outputs_among_inputs(scan, out_dir, selected)
+    _refuse_outputs_among_inputs(scan, out_dir, selected, source_dir=source_dir)
     if not overwrite:
         _refuse_earlier_datasets(scan, out_dir, selected)
     # Read before anything is written, so a damaged record stops the command with the output untouched.

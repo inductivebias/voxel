@@ -940,31 +940,30 @@ def stored_positions(grid: WriterConfig) -> np.ndarray:
     return _shear_matrix(grid) @ np.column_stack([np.diag([voxel.z, voxel.y, voxel.x]), start])
 
 
-def _reverse_pass_positions(
-    grid: WriterConfig, mapping: OutputMapping, *, source_z: float, n_planes: int, plane_spacing: float
-) -> np.ndarray:
+def _reverse_pass_positions(grid: WriterConfig, *, source_z: float, n_planes: int, plane_spacing: float) -> np.ndarray:
     """As `stored_positions`, but where C1's voxels really were in a reverse pass (see `resample_dataset`).
 
     C1's transform puts TTL 0 at the source's z origin `source_z` and counts z up in the order the planes
     were acquired. The pass started `n_planes * plane_spacing` beyond that origin and came down to it, so a
-    plane's true z is its stored z mirrored about the middle of that window. The mirrored z is also what
-    the shear of a camera-frame C1 acts on, because the source's shear is per unit of stage position.
+    plane's true z is its stored z mirrored about the middle of that window.
 
-    The stage frame was built by taking that same shear along the direction of travel, the wrong way for
-    such a pass. Each voxel is then off along the scan axis by twice its pixel's offset along the motion
-    (`OutputMapping.skew`); its other two coordinates do not depend on the direction.
+    For a reverse pass (`scan_direction == -1`), `resample_dataset` negates `shear_xz`/`shear_yz` before
+    resampling so the stage-frame C1 is already straightened (`grid.shear_* == 0`). For a camera-frame C1,
+    `grid.shear_*` is negated relative to the source stage coordinates, so applying `-grid.shear_*` to the
+    mirrored true z recovers the physical `(y, x)` positions.
     """
     voxel, origin = grid.voxel_size, grid.origin
     oz, oy, ox = (0.0, 0.0, 0.0) if origin is None else (origin.z, origin.y, origin.x)
-    per_row, per_column, constant = 2.0 * plane_spacing * mapping.skew
     unsheared = np.array(
         [
-            [-voxel.z, per_row, per_column, 2.0 * source_z + n_planes * plane_spacing - oz + constant],
+            [-voxel.z, 0.0, 0.0, 2.0 * source_z + n_planes * plane_spacing - oz],
             [0.0, voxel.y, 0.0, oy],
             [0.0, 0.0, voxel.x, ox],
         ]
     )
-    return _shear_matrix(grid) @ unsheared
+    shear = np.eye(3)
+    shear[1, 0], shear[2, 0] = -grid.shear_yz, -grid.shear_xz
+    return shear @ unsheared
 
 
 def projection_map(
@@ -1271,7 +1270,7 @@ def _write_overview_outputs(
     return image_2d, overview_2d
 
 
-def resample_dataset(
+def resample_dataset(  # noqa: C901
     source: Path | S3Path,
     storage: Storage,
     *,
@@ -1396,7 +1395,7 @@ def resample_dataset(
         positions = None
         if reverse_pass:
             positions = _reverse_pass_positions(
-                config, mapping, source_z=geometry.origin.z, n_planes=model.n_planes, plane_spacing=plane_spacing
+                config, source_z=geometry.origin.z, n_planes=model.n_planes, plane_spacing=plane_spacing
             )
         image_2d, overview_2d = _write_overview_outputs(
             overview,
