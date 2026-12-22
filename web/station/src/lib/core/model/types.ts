@@ -281,6 +281,7 @@ export interface LineScan {
   dwell_time_ms?: number | null;
   y_stack?: { start: number; end: number; step: number; serpentine?: boolean } | null;
   z_stack?: { start: number; end: number; step: number } | null;
+  strips?: Array<{ y: number; z: number; x_start: number; x_end: number; direction?: number }> | null;
   camera_sampling_yz?: Record<string, CameraSamplingYZ>;
   overview?: boolean;
   overview_pixel_um?: number;

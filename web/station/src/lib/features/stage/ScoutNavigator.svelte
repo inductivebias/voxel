@@ -22,6 +22,7 @@
     translation: [number, number, number, number];
     bounds: { x: number; y: number; width: number; height: number };
     z_positions: number[];
+    dtype?: string;
     live?: boolean;
   }
 
@@ -56,11 +57,19 @@
   let loading = $state(false);
   let error = $state<string | null>(null);
 
+  const CONTRAST_EXP = Math.log(0.1) / Math.log(0.5); // s=0.5 maps to 0.1 (bottom 10% across bottom 50% of slider)
+  const sliderToNorm = (s: number) => Math.pow(Math.max(0, Math.min(1, s)), CONTRAST_EXP);
+  const normToSlider = (u: number) => Math.pow(Math.max(0, Math.min(1, u)), 1 / CONTRAST_EXP);
+
   let zMode = $state<ZMode>('mean');
   let zIdx = $state(0);
   let maxDim = $state(2048);
-  let vmin = $state(19);
-  let vmax = $state(60);
+  let vminSlider = $state(0.0);
+  let vmaxSlider = $state(1.0);
+  const activeRun = $derived(runs.find((r) => r.id === (selectedIds[0] ?? runs[0]?.id)) ?? null);
+  const bitMax = $derived(activeRun?.dtype?.includes('16') ? 65535 : 255);
+  const vmin = $derived(sliderToNorm(vminSlider) * bitMax);
+  const vmax = $derived(sliderToNorm(vmaxSlider) * bitMax);
   let opacity = $state(0.85);
   let showHeatmap = $state(false);
   let showRoi = $state(true);
@@ -345,12 +354,14 @@
       runs = list;
       const liveNow = list.filter((r) => r.live);
       let shouldTick = false;
+      let shouldAutoContrast = false;
       for (const r of liveNow) {
         if (!knownLiveIds.has(r.id)) {
           // Auto-select newly started live 2D overview so it appears immediately on the stage map.
           if (hiddenIds.includes(r.id)) persistHidden(hiddenIds.filter((id) => id !== r.id));
           if (!selectedIds.includes(r.id)) selectedIds = [r.id, ...selectedIds];
           shouldTick = true;
+          shouldAutoContrast = true;
         } else if (lastLiveMtime[r.id] !== r.modified_at) {
           shouldTick = true;
         }
@@ -369,6 +380,7 @@
       } else {
         selectedIds = selectedIds.filter((id) => list.some((r) => r.id === id));
       }
+      if (shouldAutoContrast) void autoContrast();
       if (shouldTick) liveTick += 1;
     } catch (e) {
       if (!quiet) error = e instanceof Error ? e.message : String(e);
@@ -387,8 +399,11 @@
       );
       if (!res.ok) return;
       const stats: { min: number; max: number; p1: number; p99: number } = await res.json();
-      vmin = Math.round(stats.min * 4) / 4;
-      vmax = Math.max(vmin + 0.5, Math.round(stats.p99 * 4) / 4);
+      const maxScale = bitMax;
+      const uMin = Math.max(0, Math.min(1, stats.min / maxScale));
+      const uMax = Math.max(uMin + 1 / maxScale, Math.min(1, stats.p99 / maxScale));
+      vminSlider = normToSlider(uMin);
+      vmaxSlider = normToSlider(uMax);
     } catch {
       // ignore transient errors
     }
@@ -520,7 +535,7 @@
   });
 
   $effect(() => {
-    const ids = selectedIds;
+    const ids = [...selectedIds];
     const mode = zMode;
     const zi = zIdx;
     const md = maxDim;
@@ -529,48 +544,51 @@
     const sid = stationId;
     const _tick = liveTick;
 
-    for (const id of ids) {
-      const params = new URLSearchParams({
-        z_mode: mode,
-        z_idx: String(zi),
-        max_dim: String(md),
-        vmin: String(lo),
-        vmax: String(hi),
-        t: String(_tick)
-      });
-      const seq = (imageSeq[id] ?? 0) + 1;
-      imageSeq[id] = seq;
-      const url = `/api/stations/${encodeURIComponent(sid)}/scouts/${encodeURIComponent(id)}/image?${params}`;
-      const el = new globalThis.Image();
-      el.crossOrigin = 'anonymous';
-      el.onload = () => {
-        if (imageSeq[id] !== seq) return;
-        const prevRev = images[id]?.rev ?? 0;
-        images = { ...images, [id]: { img: el, rev: prevRev + 1 } };
-      };
-      el.src = url;
-
-      if (showHeatmap) {
-        const hmSeq = (heatmapSeq[id] ?? 0) + 1;
-        heatmapSeq[id] = hmSeq;
-        const hmParams = new URLSearchParams({
+    const timer = setTimeout(() => {
+      for (const id of ids) {
+        const params = new URLSearchParams({
           z_mode: mode,
           z_idx: String(zi),
-          confidence: String(confidence),
           max_dim: String(md),
+          vmin: String(lo),
+          vmax: String(hi),
           t: String(_tick)
         });
-        const hmUrl = `/api/stations/${encodeURIComponent(sid)}/scouts/${encodeURIComponent(id)}/heatmap?${hmParams}`;
-        const hmEl = new globalThis.Image();
-        hmEl.crossOrigin = 'anonymous';
-        hmEl.onload = () => {
-          if (heatmapSeq[id] !== hmSeq) return;
-          const prevRev = heatmapImages[id]?.rev ?? 0;
-          heatmapImages = { ...heatmapImages, [id]: { img: hmEl, rev: prevRev + 1 } };
+        const seq = (imageSeq[id] ?? 0) + 1;
+        imageSeq[id] = seq;
+        const url = `/api/stations/${encodeURIComponent(sid)}/scouts/${encodeURIComponent(id)}/image?${params}`;
+        const el = new globalThis.Image();
+        el.crossOrigin = 'anonymous';
+        el.onload = () => {
+          if (imageSeq[id] !== seq) return;
+          const prevRev = images[id]?.rev ?? 0;
+          images = { ...images, [id]: { img: el, rev: prevRev + 1 } };
         };
-        hmEl.src = hmUrl;
+        el.src = url;
+
+        if (showHeatmap) {
+          const hmSeq = (heatmapSeq[id] ?? 0) + 1;
+          heatmapSeq[id] = hmSeq;
+          const hmParams = new URLSearchParams({
+            z_mode: mode,
+            z_idx: String(zi),
+            confidence: String(confidence),
+            max_dim: String(md),
+            t: String(_tick)
+          });
+          const hmUrl = `/api/stations/${encodeURIComponent(sid)}/scouts/${encodeURIComponent(id)}/heatmap?${hmParams}`;
+          const hmEl = new globalThis.Image();
+          hmEl.crossOrigin = 'anonymous';
+          hmEl.onload = () => {
+            if (heatmapSeq[id] !== hmSeq) return;
+            const prevRev = heatmapImages[id]?.rev ?? 0;
+            heatmapImages = { ...heatmapImages, [id]: { img: hmEl, rev: prevRev + 1 } };
+          };
+          hmEl.src = hmUrl;
+        }
       }
-    }
+    }, 60);
+    return () => clearTimeout(timer);
   });
 
   let roiSeq = 0;
@@ -822,41 +840,27 @@
         <input
           type="range"
           min="0"
-          max="254"
-          step="0.25"
-          bind:value={vmin}
+          max="1"
+          step="0.0005"
+          bind:value={vminSlider}
           class="accent-primary w-20"
-          title="Black level"
+          title={`Black level (nonlinear: bottom 10% across 50% of slider, 0–${bitMax})`}
         />
-        <input
-          type="number"
-          min="0"
-          max="254"
-          step="0.25"
-          bind:value={vmin}
-          class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
-        />
+        <span class="w-12 text-right font-mono text-xs text-fg">{Math.round(vmin)}</span>
       </label>
 
       <label class="flex items-center gap-1 text-fg-muted">
         Max:
         <input
           type="range"
-          min="0.5"
-          max="255"
-          step="0.25"
-          bind:value={vmax}
+          min="0"
+          max="1"
+          step="0.0005"
+          bind:value={vmaxSlider}
           class="accent-primary w-20"
-          title="White level"
+          title={`White level (nonlinear: bottom 10% across 50% of slider, 0–${bitMax})`}
         />
-        <input
-          type="number"
-          min="0.5"
-          max="255"
-          step="0.25"
-          bind:value={vmax}
-          class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
-        />
+        <span class="w-12 text-right font-mono text-xs text-fg">{Math.round(vmax)}</span>
       </label>
 
       <Button
@@ -1064,7 +1068,7 @@
           }}
         >
           <div
-            class="flex max-h-[80vh] w-full max-w-3xl flex-col gap-3 rounded-lg border border-line bg-panel p-4 shadow-2xl"
+            class="bg-panel flex max-h-[80vh] w-full max-w-3xl flex-col gap-3 frame-dialog rounded-lg border border-line p-4"
           >
             <div class="flex items-center justify-between gap-2">
               <h3 class="text-sm font-medium text-fg">Open OME-Zarr</h3>
@@ -1101,7 +1105,9 @@
             {#if browseError}
               <div class="text-xs text-danger">{browseError}</div>
             {/if}
-            <div class="min-h-48 flex-1 overflow-y-auto rounded border border-line-faint bg-canvas p-1 font-mono text-xs">
+            <div
+              class="min-h-48 flex-1 overflow-y-auto rounded border border-line-faint bg-canvas p-1 font-mono text-xs"
+            >
               {#if browseParent}
                 <button
                   type="button"
@@ -1165,7 +1171,9 @@
                 <span class="flex items-center gap-1.5 font-medium text-fg">
                   <span class="truncate">{run.name}</span>
                   {#if run.live}
-                    <span class="shrink-0 rounded bg-emerald-500/20 px-1 py-px text-[9px] font-semibold text-emerald-400">
+                    <span
+                      class="shrink-0 rounded bg-emerald-500/20 px-1 py-px text-[9px] font-semibold text-emerald-400"
+                    >
                       LIVE
                     </span>
                   {/if}
@@ -1228,6 +1236,7 @@
         <RoiOverlay
           strips={roiPreview?.strips ?? []}
           {bounds}
+          yFovUm={fov?.height ?? 624}
           visible={showRoi && !scoutRunning}
           {brushMode}
           brushRadiusUm={brushSizeMm * 500}

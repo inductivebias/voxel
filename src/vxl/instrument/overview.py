@@ -372,6 +372,7 @@ def _write_live_overview_snapshot(
 
     meta = {
         "name": target.name.removesuffix(".ome.zarr"),
+        "dtype": str(grid_2d.dtype),
         "shape": [1, 1, int(new_h), int(new_w)],
         "scale": [1.0, float(z_step), float(live_px_y), float(live_px_x)],
         "translation": [0.0, float(z_um), float(y_lo), float(x_lo)],
@@ -487,6 +488,7 @@ async def run_overview_pass(  # noqa: C901, PLR0915
     cfg: OverviewConfig,
     targets: Mapping[str, Path],
     on_row: OverviewRowCallback | None = None,
+    on_preview: Callable[[str, np.ndarray], None] | None = None,
     cancel_event: asyncio.Event | None = None,
 ) -> dict[str, Path]:
     """Sweep `cfg.y_positions_um` with lasers held on and write one 2D overview OME-Zarr per channel."""
@@ -566,6 +568,7 @@ async def run_overview_pass(  # noqa: C901, PLR0915
                     enc_x.append(pos)
             await asyncio.sleep(0.015)
 
+    finished_ok = False
     try:
         await stage.z.move_abs(cfg.z_um, wait=True)
         total = len(cfg.y_positions_um)
@@ -683,7 +686,11 @@ async def run_overview_pass(  # noqa: C901, PLR0915
 
             if on_row is not None:
                 on_row(idx, total, y_um)
+        finished_ok = True
     finally:
+        if not finished_ok:
+            for ch_id in grids:
+                _remove_live_overview_snapshot(targets[ch_id])
         active = False
         for unsub in unsubscribes:
             unsub()
@@ -763,6 +770,7 @@ async def run_daq_overview_pass(
     exposure_s_by_cam: Mapping[str, float],
     magnification_by_cam: Mapping[str, float],
     on_row: OverviewRowCallback | None = None,
+    on_preview: Callable[[str, np.ndarray], None] | None = None,
     cancel_event: asyncio.Event | None = None,
 ) -> dict[str, Path]:
     """Run a laser-on 2D overview using the free-run DAQ hardware encoder + ``open_stack`` (zero polling).
@@ -837,6 +845,7 @@ async def run_daq_overview_pass(
         else:
             await laser.enable_output()
 
+    finished_ok = False
     try:
         await stage.z.move_abs(cfg.z_um, wait=True)
         total = len(cfg.y_positions_um)
@@ -878,6 +887,7 @@ async def run_daq_overview_pass(
             row_subpath = tmp_base_subpath / f".ov_tmp_{idx:04d}"
             row_dir = tmp_base_dir / f".ov_tmp_{idx:04d}"
             opened = False
+            row_ok = False
             try:
                 if use_hw_scan:
                     prepared = await stage.x.prepare_continuous_scan(float(start_x), float(cfg.speed_um_s))
@@ -945,6 +955,7 @@ async def run_daq_overview_pass(
                         await asyncio.sleep(0.05)
                 else:
                     await stage.x.move_abs(end_x, wait=True)
+                row_ok = True
             finally:
                 with contextlib.suppress(Exception):
                     await asyncio.gather(*(cam.stop_batch() for _, cam in channels.values()), return_exceptions=True)
@@ -956,6 +967,12 @@ async def run_daq_overview_pass(
                     if all(s is CaptureState.DONE or isinstance(s, BaseException) for s in states):
                         break
                     await asyncio.sleep(0.02)
+                if not row_ok and opened:
+                    with contextlib.suppress(Exception):
+                        await asyncio.gather(
+                            *(cam.close_stack() for _, cam in channels.values()), return_exceptions=True
+                        )
+                    opened = False
                 if window_armed and hasattr(stage.x, "disarm_scan_window"):
                     with contextlib.suppress(Exception):
                         await stage.x.disarm_scan_window()
@@ -963,10 +980,13 @@ async def run_daq_overview_pass(
                     with contextlib.suppress(Exception):
                         await stage.x.reset_continuous_scan()
 
-            recording = await recorder.finish_free_run(10.0)
-            numbers_by_ch = {ch_id: await cam.frame_numbers() for ch_id, (_, cam) in channels.items()}
-            if opened:
-                await asyncio.gather(*(cam.close_stack() for _, cam in channels.values()), return_exceptions=True)
+            try:
+                recording = await recorder.finish_free_run(10.0)
+                numbers_by_ch = {ch_id: await cam.frame_numbers() for ch_id, (_, cam) in channels.items()}
+            finally:
+                if opened:
+                    await asyncio.gather(*(cam.close_stack() for _, cam in channels.values()), return_exceptions=True)
+                    opened = False
 
             enc_t = np.asarray(recording.encoder_t_s, dtype=np.float64)
             enc_x = np.asarray(recording.encoder_position, dtype=np.float64)
@@ -1037,6 +1057,8 @@ async def run_daq_overview_pass(
             await asyncio.to_thread(shutil.rmtree, row_dir, True)
             for ch_id, grid in grids.items():
                 snap_img, _ = grid.to_array_and_counts(dtype="uint16")
+                if on_preview is not None:
+                    on_preview(ch_id, snap_img)
                 await asyncio.to_thread(
                     _write_live_overview_snapshot,
                     snap_img,
@@ -1052,7 +1074,11 @@ async def run_daq_overview_pass(
                 )
             if on_row is not None:
                 on_row(idx, total, y_um)
+        finished_ok = True
     finally:
+        if not finished_ok:
+            for ch_id in grids:
+                _remove_live_overview_snapshot(targets[ch_id])
         with contextlib.suppress(Exception):
             await recorder.abort()
         await asyncio.gather(

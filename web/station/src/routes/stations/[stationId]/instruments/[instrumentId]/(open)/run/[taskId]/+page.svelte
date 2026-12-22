@@ -524,7 +524,13 @@
   <div class="flex page-body flex-col gap-4 pb-0!">
     {#if task.scan}
       <Section
-        heading={task.scan.overview ? '2D overview' : task.scan.z_stack ? 'XYZ-Scan' : task.scan.y_stack ? 'XY-Scan' : 'X-Scan'}
+        heading={task.scan.overview
+          ? '2D overview'
+          : task.scan.z_stack
+            ? 'XYZ-Scan'
+            : task.scan.y_stack
+              ? 'XY-Scan'
+              : 'X-Scan'}
         variant="bordered"
       >
         <div class="flex flex-col gap-3">
@@ -578,19 +584,49 @@
             </FieldRow>
           {/if}
           {#if task.scan.overview}
+            {@const ovCamId = cameraIds[0]}
+            {@const ovCam = ovCamId ? instrument.cameras.get(ovCamId) : undefined}
+            {@const ovMag = ovCamId ? instrument.hal.detection[ovCamId]?.magnification : undefined}
+            {@const ovPx = ovCam?.pixelSizeUm}
+            {@const ovAxis = instrument.state.output.sheet_axis ?? 'y'}
+            {@const ovAngle = instrument.state.output.sheet_angle_deg ?? 62}
+            {@const nativeXUm =
+              ovPx && ovMag
+                ? Math.max(
+                    0.001,
+                    Math.round(
+                      ((ovAxis === 'y' ? ovPx.y : ovPx.x) / ovMag) *
+                        Math.abs(Math.cos((ovAngle * Math.PI) / 180)) *
+                        1000
+                    ) / 1000
+                  )
+                : null}
             <FieldRow label="Output pixel">
-              <NumberBox
-                value={task.scan.overview_pixel_x_um ?? task.scan.overview_pixel_um ?? 10}
-                min={0.001}
-                step={0.001}
-                bigStep={1}
-                prefix="X"
-                suffix="µm"
-                aria-label="Overview 2D output X pixel size in micrometres"
-                onEditStart={() => instrument.edits.hold()}
-                onChange={(overview_pixel_x_um, edit) => updateScan({ overview_pixel_x_um }, edit)}
-                {disabled}
-              />
+              <div class="flex min-w-0 items-center gap-1">
+                <NumberBox
+                  value={task.scan.overview_pixel_x_um ?? task.scan.overview_pixel_um ?? 10}
+                  min={0.001}
+                  step={0.001}
+                  bigStep={1}
+                  prefix="X"
+                  suffix="µm"
+                  aria-label="Overview 2D output X pixel size in micrometres"
+                  onEditStart={() => instrument.edits.hold()}
+                  onChange={(overview_pixel_x_um, edit) => updateScan({ overview_pixel_x_um }, edit)}
+                  {disabled}
+                />
+                {#if nativeXUm != null}
+                  <Button
+                    variant="quiet"
+                    size="xs"
+                    {disabled}
+                    title={`Set output X pixel to native projected pitch (${nativeXUm.toFixed(3)} µm)`}
+                    onclick={() => updateScan({ overview_pixel_x_um: nativeXUm })}
+                  >
+                    Native
+                  </Button>
+                {/if}
+              </div>
               <NumberBox
                 value={task.scan.overview_pixel_y_um ?? task.scan.overview_pixel_um ?? 10}
                 min={0.001}
@@ -631,31 +667,44 @@
               ? (task.scan.overview_pixel_x_um ?? task.scan.overview_pixel_um ?? 10)
               : task.scan.spacing}
             {@const speedMmS = task.scan.dwell_time_ms ? stepUm / task.scan.dwell_time_ms : null}
+            {@const dwellDisabled = disabled || (!task.scan.overview && !instrument.state.output.live_resample)}
             <FieldRow label="Dwell time">
-              <div class="flex items-center gap-2">
+              <div class="grid grid-cols-2 items-center gap-2">
+                <div class={dwellDisabled ? 'opacity-50' : ''}>
+                  <NumberBox
+                    value={task.scan.dwell_time_ms ?? undefined}
+                    min={0.001}
+                    step={0.001}
+                    bigStep={1}
+                    suffix="ms"
+                    aria-label="Dwell time per plane in milliseconds"
+                    onEditStart={() => instrument.edits.hold()}
+                    onChange={(dwell_time_ms, edit) => updateScan({ dwell_time_ms }, edit)}
+                    disabled={dwellDisabled}
+                  />
+                </div>
                 <NumberBox
-                  value={task.scan.dwell_time_ms ?? undefined}
+                  value={speedMmS ?? undefined}
                   min={0.001}
-                  step={0.001}
+                  step={0.1}
                   bigStep={1}
-                  suffix="ms"
-                  aria-label="Dwell time per plane in milliseconds"
+                  suffix="mm/s"
+                  aria-label="Target stage speed in millimeters per second"
                   onEditStart={() => instrument.edits.hold()}
-                  onChange={(dwell_time_ms, edit) => updateScan({ dwell_time_ms }, edit)}
+                  onChange={(nextSpeedMmS, edit) => {
+                    if (nextSpeedMmS == null || !Number.isFinite(nextSpeedMmS) || nextSpeedMmS <= 0) return;
+                    const dwell_time_ms = Math.max(0.001, Math.round((stepUm / nextSpeedMmS) * 1000) / 1000);
+                    return updateScan({ dwell_time_ms }, edit);
+                  }}
                   {disabled}
                 />
-                {#if speedMmS != null}
-                  <span
-                    class="font-mono text-xs whitespace-nowrap tabular-nums {speedMmS < 1
-                      ? 'text-warning'
-                      : 'text-fg-muted'}"
-                    title={`${(speedMmS * 1000).toFixed(0)} µm/s target stage speed`}
-                  >
-                    → {speedMmS >= 0.01 ? speedMmS.toFixed(2) : speedMmS.toPrecision(2)} mm/s
-                  </span>
-                {/if}
               </div>
             </FieldRow>
+            {#if speedMmS != null && speedMmS < 1}
+              <p class="text-xs text-warning">
+                Target stage speed is {speedMmS.toFixed(2)} mm/s ({(speedMmS * 1000).toFixed(0)} µm/s) — below 1 mm/s.
+              </p>
+            {/if}
             <p class="text-xs text-fg-muted">
               {#if task.scan.dwell_time_ms == null}
                 Required: free-run scans set the stage speed from the time to cross one {task.scan.overview

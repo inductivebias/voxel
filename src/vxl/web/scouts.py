@@ -2,6 +2,8 @@
 
 import datetime
 import json
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,6 +16,9 @@ from vxl.instrument.roi_planner import TissueEnvelope
 
 ZProjectionMode = Literal["mean", "max", "slice"]
 _REGISTERED_SCOUT_PATHS: list[Path] = []
+_SCOUT_PREVIEW_CACHE: OrderedDict[tuple[str, int, ZProjectionMode, int, int], np.ndarray] = OrderedDict()
+_SCOUT_PREVIEW_CACHE_LOCK = threading.Lock()
+_SCOUT_PREVIEW_CACHE_MAX = 4
 
 
 class ScoutBounds(BaseModel):
@@ -37,6 +42,7 @@ class ScoutRunInfo(BaseModel):
     translation: list[float] = Field(min_length=4, max_length=4)
     bounds: ScoutBounds
     z_positions: list[float]
+    dtype: str = "uint8"
     live: bool = False
 
 
@@ -103,6 +109,7 @@ def _read_scout_run(zarr_dir: Path, run_id: str) -> ScoutRunInfo | None:
             height=float(n_y) * y_step,
         ),
         z_positions=z_positions,
+        dtype=str(arr_meta.get("data_type", "uint8")),
     )
 
 
@@ -136,6 +143,7 @@ def _read_live_scout_run(live_json: Path, run_id: str) -> ScoutRunInfo | None:
         translation=translation,
         bounds=ScoutBounds(x=x0, y=y0, width=float(n_x) * x_step, height=float(n_y) * y_step),
         z_positions=z_positions,
+        dtype=str(meta.get("dtype", "uint16")),
         live=True,
     )
 
@@ -328,6 +336,38 @@ def render_array_png(
     return buf.tobytes()
 
 
+def _load_scout_preview_cached(
+    zarr_dir: Path,
+    *,
+    z_mode: ZProjectionMode = "mean",
+    z_idx: int = 0,
+    max_dim: int = 2048,
+) -> np.ndarray:
+    """Return a cached downsampled 2D float32 projection so slider drags skip 100+ MB Zarr reloads."""
+    arr_meta = zarr_dir / "0" / "zarr.json"
+    mtime_ns = arr_meta.stat().st_mtime_ns if arr_meta.is_file() else 0
+    key = (str(zarr_dir.resolve()), mtime_ns, z_mode, z_idx, max_dim)
+    with _SCOUT_PREVIEW_CACHE_LOCK:
+        cached = _SCOUT_PREVIEW_CACHE.get(key)
+        if cached is not None:
+            _SCOUT_PREVIEW_CACHE.move_to_end(key)
+            return cached
+    proj = _project_scout(zarr_dir, z_mode=z_mode, z_idx=z_idx)
+    h, w = proj.shape
+    if max_dim > 0 and max(h, w) > max_dim:
+        scale_factor = max_dim / float(max(h, w))
+        new_w = max(1, round(w * scale_factor))
+        new_h = max(1, round(h * scale_factor))
+        proj = cv2.resize(proj, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    if max_dim > 0:
+        with _SCOUT_PREVIEW_CACHE_LOCK:
+            _SCOUT_PREVIEW_CACHE[key] = proj
+            _SCOUT_PREVIEW_CACHE.move_to_end(key)
+            while len(_SCOUT_PREVIEW_CACHE) > _SCOUT_PREVIEW_CACHE_MAX:
+                _SCOUT_PREVIEW_CACHE.popitem(last=False)
+    return proj
+
+
 def render_scout_png(
     zarr_dir: Path,
     *,
@@ -338,8 +378,8 @@ def render_scout_png(
     vmax: float = 255.0,
 ) -> bytes:
     """Project a `(1, Z, Y, X)` scout OME-Zarr to 2D, downsample to ``max_dim``, and encode PNG."""
-    proj = _project_scout(zarr_dir, z_mode=z_mode, z_idx=z_idx)
-    return render_array_png(proj, max_dim=max_dim, vmin=vmin, vmax=vmax)
+    proj = _load_scout_preview_cached(zarr_dir, z_mode=z_mode, z_idx=z_idx, max_dim=max_dim)
+    return render_array_png(proj, max_dim=0, vmin=vmin, vmax=vmax)
 
 
 def compute_tissue_confidence(proj: np.ndarray) -> np.ndarray:

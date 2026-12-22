@@ -16,6 +16,7 @@ from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal, Self
 
+import numpy as np
 from cloudpathlib import S3Path
 from pydantic import BaseModel, Field, ValidationError
 from vxl_records import (
@@ -47,7 +48,7 @@ from vxl.devices.daq.clocked import EdgePacing, GenerationCountDiscrepancy, Sign
 from vxl.devices.daq.recording import FreeRunArm, FreeRunRecording, PositionRecorderHandle, RecordedPass, RecorderArm
 from vxl.hal import HAL, ContinuousScan, HardwareTopology
 from vxl.preview import PreviewLayer, PreviewSourceEmission, PreviewViewport, preview_source_header
-from vxl.preview.protocol import StagePosition
+from vxl.preview.protocol import PreviewFrame, StagePosition
 from vxl.system import Remote, System, remote_store_fingerprint
 
 from .config import (
@@ -2158,6 +2159,13 @@ class Instrument:
                 cx = (x + width_px / 2 - sensor_size.x / 2) * factor.x
                 cy = (y + height_px / 2 - sensor_size.y / 2) * factor.y
                 width, height = width_px * factor.x, height_px * factor.y
+                output = self._store.value.output
+                sheet_axis = output.sheet_axis or "y"
+                cos_theta = abs(math.cos(math.radians(float(output.sheet_angle_deg or 62.0))))
+                if sheet_axis == "y":
+                    cx, cy, width, height = cy * cos_theta, cx, height * cos_theta, width
+                else:
+                    cx, width = cx * cos_theta, width * cos_theta
                 match path.rotation_deg % 360:
                     case 90:
                         cx, cy, width, height = -cy, cx, height, width
@@ -2176,11 +2184,18 @@ class Instrument:
         if not self._hal.cameras:
             raise RuntimeError("Instrument is not open")
         detection = self._hal.topology.detection
+        output = self._store.value.output
+        sheet_axis = output.sheet_axis or "y"
+        cos_theta = abs(math.cos(math.radians(float(output.sheet_angle_deg or 62.0))))
         fovs: list[tuple[float, float]] = []
         for ch_id, channel in self.active_channels.items():
             frame_area = await channel.camera.frame_area_um.get()
             path = detection[self._channel_config(ch_id).detection]
             w, h = frame_area.x / path.magnification, frame_area.y / path.magnification
+            if sheet_axis == "y":
+                w, h = h * cos_theta, w
+            else:
+                w = w * cos_theta
             if path.rotation_deg % 180 != 0:
                 w, h = h, w
             fovs.append((w, h))
@@ -2754,6 +2769,9 @@ class Instrument:
                     mag_by_cam[cam_id] = float(self._hal.topology.detection[cam_id].magnification)
                     exp_ms = await ch.camera.props.get_value("exposure_time_ms")
                     exposure_s_by_cam[cam_id] = float(exp_ms) / 1000.0 if exp_ms is not None else 0.001
+                def _on_overview_preview(ch_id: str, frame: np.ndarray) -> None:
+                    self._schedule_output_preview(ch_id, frame, stream_id="overview-live")
+
                 written = await run_daq_overview_pass(
                     stage=self._hal.stage,
                     channels=ch_map,
@@ -2767,6 +2785,7 @@ class Instrument:
                     exposure_s_by_cam=exposure_s_by_cam,
                     magnification_by_cam=mag_by_cam,
                     on_row=_on_overview_row,
+                    on_preview=_on_overview_preview,
                 )
             else:
                 written = await run_overview_pass(
@@ -2951,13 +2970,45 @@ class Instrument:
                     *(cam.release_writer() for cam in self._hal.cameras.values()),
                     return_exceptions=True,
                 )
-            await asyncio.to_thread(self._finalize_live_resample, manifest, subpath, channel_ids)
+            loop = asyncio.get_running_loop()
+            await asyncio.to_thread(self._finalize_live_resample, manifest, subpath, channel_ids, loop)
+
+    def _schedule_output_preview(
+        self,
+        channel_id: str,
+        frame: np.ndarray,
+        *,
+        stream_id: str,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        """Pack a 2D output frame (overview or resampled C1 plane) and emit it to the FOV preview stream."""
+        if frame.ndim != 2 or not frame.size:
+            return
+        arr = frame if frame.dtype == np.uint16 else np.clip(np.round(frame), 0, 65535).astype(np.uint16)
+        cam_id = self._channel_config(channel_id).detection if channel_id in self._store.value.imaging.channels else channel_id
+        frame_idx = int(time.monotonic() * 1000)
+        packed = PreviewFrame.from_source(
+            arr,
+            camera_id=cam_id,
+            source_stream_id=stream_id,
+            layer=PreviewLayer.OVERVIEW,
+            frame_idx=frame_idx,
+            viewport=PreviewViewport(),
+            target_width=1024,
+            valid_bits=16,
+        ).pack()
+        emission: PreviewSourceEmission = (channel_id, PreviewLayer.OVERVIEW, packed, None)
+        if loop is not None:
+            asyncio.run_coroutine_threadsafe(self._preview.emit(emission), loop)
+        else:
+            asyncio.create_task(self._preview.emit(emission))
 
     def _finalize_live_resample(
         self,
         manifest: AcquisitionManifest,
         subpath: PurePosixPath,
         channel_ids: Sequence[str],
+        loop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
         """Move S1 stacks into ``sensor-stream/``, resample to C1 at the pass root, and optionally prune S1."""
         from vxl.cli.resample import resample_pass  # noqa: PLC0415 — break cli <-> instrument import cycle
@@ -2976,6 +3027,16 @@ class Instrument:
                 if dst.exists():
                     shutil.rmtree(dst)
                 shutil.move(str(src), str(dst))
+        last_preview_t: dict[str, float] = {}
+
+        def _on_plane(ch_id: str, plane: np.ndarray) -> None:
+            now = time.monotonic()
+            if now - last_preview_t.get(ch_id, 0.0) < 0.066:
+                return
+            last_preview_t[ch_id] = now
+            with suppress(Exception):
+                self._schedule_output_preview(ch_id, plane, stream_id="live-resample", loop=loop)
+
         resample_pass(
             pass_dir,
             source_dir=sensor_dir,
@@ -2984,6 +3045,7 @@ class Instrument:
             sheet_angle_deg=output.sheet_angle_deg,
             sheet_axis=output.sheet_axis,
             use_gpu=output.use_gpu,
+            on_plane=_on_plane if loop is not None else None,
             stdout=io.StringIO(),
         )
         if not output.keep_sensor_stream:

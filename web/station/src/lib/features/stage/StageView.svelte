@@ -278,16 +278,26 @@
     shape: [number, number, number, number];
     bounds: { x: number; y: number; width: number; height: number };
     z_positions: number[];
+    dtype?: string;
+    live?: boolean;
   }
 
   const SCOUT_COLORS = ['#38bdf8', '#f472b6', '#34d399', '#fbbf24', '#a78bfa'];
+  const CONTRAST_EXP = Math.log(0.1) / Math.log(0.5); // s=0.5 maps to 0.1 (bottom 10% across bottom 50% of slider)
+  const sliderToNorm = (s: number) => Math.pow(Math.max(0, Math.min(1, s)), CONTRAST_EXP);
+  const normToSlider = (u: number) => Math.pow(Math.max(0, Math.min(1, u)), 1 / CONTRAST_EXP);
+
   let scoutRuns = $state<ScoutRunInfo[]>([]);
   let scoutSelectedIds = $state<string[]>([]);
   let scoutZMode = $state<'mean' | 'max' | 'slice'>('mean');
   let scoutZIdx = $state(0);
   let scoutMaxDim = $state(2048);
-  let scoutVmin = $state(19);
-  let scoutVmax = $state(60);
+  let scoutVminSlider = $state(0.0);
+  let scoutVmaxSlider = $state(1.0);
+  const scoutActiveRun = $derived(scoutRuns.find((r) => r.id === (scoutSelectedIds[0] ?? scoutRuns[0]?.id)) ?? null);
+  const scoutBitMax = $derived(scoutActiveRun?.dtype?.includes('16') ? 65535 : 255);
+  const scoutVmin = $derived(sliderToNorm(scoutVminSlider) * scoutBitMax);
+  const scoutVmax = $derived(sliderToNorm(scoutVmaxSlider) * scoutBitMax);
   let scoutOpacity = $state(0.85);
   let scoutClickToMove = $state(false);
   let scoutOpen = $state(true);
@@ -385,8 +395,11 @@
       );
       if (!res.ok) return;
       const stats: { min: number; max: number; p1: number; p99: number } = await res.json();
-      scoutVmin = Math.round(stats.p1 * 4) / 4;
-      scoutVmax = Math.max(scoutVmin + 0.5, Math.round(stats.p99 * 4) / 4);
+      const maxScale = scoutBitMax;
+      const uMin = Math.max(0, Math.min(1, stats.min / maxScale));
+      const uMax = Math.max(uMin + 1 / maxScale, Math.min(1, stats.p99 / maxScale));
+      scoutVminSlider = normToSlider(uMin);
+      scoutVmaxSlider = normToSlider(uMax);
     } catch {
       // ignore transient errors
     }
@@ -406,30 +419,33 @@
   $effect(() => {
     const sid = instrument?.stationId;
     if (!sid) return;
-    const ids = scoutSelectedIds;
+    const ids = [...scoutSelectedIds];
     const mode = scoutZMode;
     const zi = scoutZIdx;
     const md = scoutMaxDim;
     const lo = scoutVmin;
     const hi = scoutVmax;
     const _tick = scoutLiveTick;
-    for (const id of ids) {
-      const params = new URLSearchParams({
-        z_mode: mode,
-        z_idx: String(zi),
-        max_dim: String(md),
-        vmin: String(lo),
-        vmax: String(hi),
-        t: String(_tick)
-      });
-      const el = new globalThis.Image();
-      el.crossOrigin = 'anonymous';
-      el.onload = () => {
-        const prev = scoutImages[id]?.rev ?? 0;
-        scoutImages = { ...scoutImages, [id]: { img: el, rev: prev + 1 } };
-      };
-      el.src = `/api/stations/${encodeURIComponent(sid)}/scouts/${encodeURIComponent(id)}/image?${params}`;
-    }
+    const timer = setTimeout(() => {
+      for (const id of ids) {
+        const params = new URLSearchParams({
+          z_mode: mode,
+          z_idx: String(zi),
+          max_dim: String(md),
+          vmin: String(lo),
+          vmax: String(hi),
+          t: String(_tick)
+        });
+        const el = new globalThis.Image();
+        el.crossOrigin = 'anonymous';
+        el.onload = () => {
+          const prev = scoutImages[id]?.rev ?? 0;
+          scoutImages = { ...scoutImages, [id]: { img: el, rev: prev + 1 } };
+        };
+        el.src = `/api/stations/${encodeURIComponent(sid)}/scouts/${encodeURIComponent(id)}/image?${params}`;
+      }
+    }, 60);
+    return () => clearTimeout(timer);
   });
 </script>
 
@@ -559,7 +575,7 @@
               </label>
               <div class="col-span-2 flex flex-col gap-1">
                 <div class="flex items-center justify-between">
-                  <span>Contrast ({scoutVmin.toFixed(1)}–{scoutVmax.toFixed(1)})</span>
+                  <span>Contrast ({Math.round(scoutVmin)}–{Math.round(scoutVmax)})</span>
                   <button
                     type="button"
                     class="rounded border border-line bg-canvas px-1.5 py-0.5 text-[10px] font-medium text-fg hover:bg-element-hover"
@@ -574,38 +590,26 @@
                   <input
                     type="range"
                     min="0"
-                    max="254"
-                    step="0.25"
-                    bind:value={scoutVmin}
+                    max="1"
+                    step="0.0005"
+                    bind:value={scoutVminSlider}
+                    title={`Black level (nonlinear: bottom 10% across 50% of slider, 0–${scoutBitMax})`}
                     class="accent-primary min-w-0 flex-1"
                   />
-                  <input
-                    type="number"
-                    min="0"
-                    max="254"
-                    step="0.25"
-                    bind:value={scoutVmin}
-                    class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-[11px] text-fg"
-                  />
+                  <span class="w-12 text-right font-mono text-[11px] text-fg">{Math.round(scoutVmin)}</span>
                 </label>
                 <label class="flex items-center gap-1">
                   <span class="w-7">Max</span>
                   <input
                     type="range"
-                    min="0.5"
-                    max="255"
-                    step="0.25"
-                    bind:value={scoutVmax}
+                    min="0"
+                    max="1"
+                    step="0.0005"
+                    bind:value={scoutVmaxSlider}
+                    title={`White level (nonlinear: bottom 10% across 50% of slider, 0–${scoutBitMax})`}
                     class="accent-primary min-w-0 flex-1"
                   />
-                  <input
-                    type="number"
-                    min="0.5"
-                    max="255"
-                    step="0.25"
-                    bind:value={scoutVmax}
-                    class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-[11px] text-fg"
-                  />
+                  <span class="w-12 text-right font-mono text-[11px] text-fg">{Math.round(scoutVmax)}</span>
                 </label>
               </div>
               <label class="col-span-2 flex items-center gap-1">

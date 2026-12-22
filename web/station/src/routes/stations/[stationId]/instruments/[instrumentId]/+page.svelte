@@ -225,6 +225,7 @@
   let sampleOpen = $state(false);
   let destinationOpen = $state(false);
   let formatOpen = $state(false);
+  let resampleOpen = $state(false);
   let checksOpen = $state(true);
 
   const missing = $derived(
@@ -572,13 +573,33 @@
     if (instrument === target) await goto(resolve(TASK_ROUTE, { ...routeParams, taskId: task.id }));
   }
 
+  function scanTaskKind(candidate: {
+    scan?: { axis?: string; overview?: boolean; strips?: unknown[] | null; y_stack?: unknown } | null;
+  }): 'overview' | 'scout_roi' | 'xy_array' | 'line' | null {
+    const scan = candidate.scan;
+    if (!scan || scan.axis !== 'x') return null;
+    if (scan.overview) return 'overview';
+    if (scan.strips?.length) return 'scout_roi';
+    return scan.y_stack ? 'xy_array' : 'line';
+  }
+
   async function addLine(array = false): Promise<void> {
     const target = instrument;
     const z = target?.stage.z.position?.value;
     if (!target || !currentPosition || z == null || !currentProfile || locked) return;
     const task = createLineTask({ ...currentPosition, z }, currentProfile, target.hal.continuous_scan?.axis ?? 'x');
-    const previous = [...target.plan].reverse().find((candidate) => candidate.scan?.axis === 'x');
-    if (array && previous?.scan) task.scan = { ...previous.scan };
+    const wantedKind = array ? 'xy_array' : 'line';
+    const previous = [...target.plan].reverse().find((candidate) => scanTaskKind(candidate) === wantedKind);
+    if (array && previous?.scan) {
+      task.scan = {
+        ...previous.scan,
+        strips: null,
+        overview: false,
+        overview_pixel_um: undefined,
+        overview_pixel_x_um: undefined,
+        overview_pixel_y_um: undefined
+      };
+    }
     if (task.scan) {
       const sync = target.imaging.profiles[currentProfile]?.sync[target.hal.continuous_scan?.generator ?? ''];
       task.scan.target_frame_rate_hz ??= sync ? 1 / (sync.duration + sync.rest_time) : 100;
@@ -596,17 +617,33 @@
     const z = target?.stage.z.position?.value;
     if (!target || !currentPosition || z == null || !currentProfile || locked) return;
     const task = createLineTask({ ...currentPosition, z }, currentProfile, target.hal.continuous_scan?.axis ?? 'x');
+    const previous = [...target.plan].reverse().find((candidate) => scanTaskKind(candidate) === 'overview');
     task.save_2d_image = true;
-    task.scan = {
-      axis: 'x',
-      start: currentPosition.x,
-      end: currentPosition.x + 1000,
-      spacing: 10,
-      dwell_time_ms: 1,
-      runway_s: 1,
-      overview: true,
-      y_stack: { start: currentPosition.y, end: currentPosition.y + 500, step: 500, serpentine: true }
-    };
+    task.scan = previous?.scan
+      ? {
+          ...previous.scan,
+          axis: 'x',
+          start: currentPosition.x,
+          end: currentPosition.x + 1000,
+          strips: null,
+          overview: true,
+          y_stack: {
+            start: currentPosition.y,
+            end: currentPosition.y + 500,
+            step: previous.scan.y_stack?.step ?? 500,
+            serpentine: previous.scan.y_stack?.serpentine ?? true
+          }
+        }
+      : {
+          axis: 'x',
+          start: currentPosition.x,
+          end: currentPosition.x + 1000,
+          spacing: 10,
+          dwell_time_ms: 1,
+          runway_s: 1,
+          overview: true,
+          y_stack: { start: currentPosition.y, end: currentPosition.y + 500, step: 500, serpentine: true }
+        };
     await target.addTask(task);
     if (instrument === target) await goto(resolve(TASK_ROUTE, { ...routeParams, taskId: task.id }));
   }
@@ -949,9 +986,14 @@
               />
             </Field>
           </fieldset>
-          <div class="mt-4 border-t border-line pt-4">
-            <OutputProcessingControls {instrument} disabled={Boolean(capture)} reportError={reportFailure} />
-          </div>
+        </CollapsibleSection>
+        <CollapsibleSection heading="Live Resample" bind:open={resampleOpen}>
+          {#snippet trailing()}
+            <span class="truncate text-sm text-fg-muted">
+              {output.live_resample ? (output.deskew ? 'Stage frame' : 'Camera frame') : 'Off'}
+            </span>
+          {/snippet}
+          <OutputProcessingControls {instrument} disabled={Boolean(capture)} reportError={reportFailure} />
         </CollapsibleSection>
       </Section>
     {/if}

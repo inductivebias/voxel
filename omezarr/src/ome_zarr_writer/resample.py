@@ -23,7 +23,7 @@ interval ``[ttl_s[k], ttl_s[k + 1])``. This module builds C1, one image per plan
 """
 
 import math
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -1134,6 +1134,7 @@ def resample_dataset(
     overview_storage: Storage | None = None,
     overview_pixel_um: float = 1.0,
     overview_drop_axis: Literal["z", "y", "x"] = "z",
+    on_plane: Callable[[np.ndarray], None] | None = None,
 ) -> ResampleResult:
     """Stream S1 frames from `source` onto the TTL planes and write C1 to `storage`.
 
@@ -1212,6 +1213,8 @@ def resample_dataset(
                 np.copyto(frame, plane)
             if overview is not None:
                 overview.add(plane)
+            if on_plane is not None:
+                on_plane(plane)
         target = writer.target
         writer.end_stack()
     finally:
