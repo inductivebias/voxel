@@ -183,6 +183,7 @@ class LineScan(RecordModel):
     y_stack: YScanRows | None = None
     z_stack: ZScanPlanes | None = None
     strips: list[ScanStrip] | None = None
+    overview: bool = False
 
     def resolve_camera_sampling_yz(self, camera_id: str) -> CameraSamplingYZ | None:
         """Return the configured (y, z) sampling in µm, or ``None`` to keep the magnification-derived size."""

@@ -279,9 +279,10 @@ export interface LineScan {
   target_frame_rate_hz?: number | null;
   /** Free-run only: time to cross one sampling step; speed = spacing / dwell. */
   dwell_time_ms?: number | null;
-  y_stack?: { start: number; end: number; step: number } | null;
+  y_stack?: { start: number; end: number; step: number; serpentine?: boolean } | null;
   z_stack?: { start: number; end: number; step: number } | null;
   camera_sampling_yz?: Record<string, CameraSamplingYZ>;
+  overview?: boolean;
 }
 
 /** Persisted acquisition intent expanded into concrete volumes by the instrument. */
