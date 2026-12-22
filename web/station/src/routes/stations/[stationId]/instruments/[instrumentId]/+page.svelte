@@ -858,9 +858,6 @@
               />
             </Field>
           </fieldset>
-          <div class="mt-4 border-t border-line pt-4">
-            <OutputProcessingControls {instrument} disabled={Boolean(capture)} reportError={reportFailure} />
-          </div>
         </CollapsibleSection>
 
         <CollapsibleSection heading="Format" bind:open={formatOpen}>
