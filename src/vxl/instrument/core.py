@@ -2664,7 +2664,6 @@ class Instrument:
             await self._inhibit_laser_outputs()
             await self._apply_profile(first.profile)
             await _gather_hardware(*(ch.prepare_laser(profile.lasers[ch.laser.uid]) for ch in lasers))
-            await _gather_hardware(*(ch.enable_laser() for ch in lasers))
             samples, _ = await run_continuous_scout(
                 stage=self._hal.stage,
                 camera=primary_ch.camera,
