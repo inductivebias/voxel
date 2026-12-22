@@ -2631,11 +2631,10 @@ class Instrument:
             phase=AcquisitionPhase.CONFIGURING,
             frames_captured=0,
         )
-        settings = self._store.value.output
         channels = {uid: self._channels[uid] for uid in self._store.value.imaging.profiles[volume.profile].channels}
         scanning_axis = self._volume_scan_axis(volume)
         num_frames = volume.frames_total
-        batch_z = settings.batch_z
+        batch_z = self._store.value.output.batch_z
         subpath = PurePosixPath(
             "volumes",
             f"{volume_index + 1:06d}",
@@ -2644,6 +2643,7 @@ class Instrument:
         frames_done = 0
         capture_warnings: list[str] = []
         capture_error: BaseException | None = None
+        planned: ContinuousPass | None = None
         progress = _PassProgress() if self._uses_continuous(volume) else None
         try:
             await self._inhibit_laser_outputs()
@@ -2759,7 +2759,10 @@ class Instrument:
         if planned is not None and planned.free_run is not None and self._store.value.output.live_resample:
             if self._store.value.output.use_gpu:
                 # Release camera writer rings (up to ~19 GB VRAM with 16 GPU slots) before CUDA resampling.
-                await asyncio.gather(*(cam.release_writer() for cam in self._hal.cameras.values()), return_exceptions=True)
+                await asyncio.gather(
+                    *(cam.release_writer() for cam in self._hal.cameras.values()),
+                    return_exceptions=True,
+                )
             await asyncio.to_thread(self._finalize_live_resample, manifest, subpath, channel_ids)
 
     def _finalize_live_resample(
@@ -2773,6 +2776,8 @@ class Instrument:
 
         output = self._store.value.output
         pass_dir = self._system.resolve_storage(manifest.storage, subpath).target
+        if not isinstance(pass_dir, Path):
+            raise TypeError(f"Live resampling requires local storage, got {pass_dir!r}")
         sensor_dir = pass_dir / "sensor-stream"
         sensor_dir.mkdir(parents=True, exist_ok=True)
         for ch_id in channel_ids:

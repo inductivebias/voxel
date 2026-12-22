@@ -12,8 +12,8 @@ from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
-import zarr
 from ome_zarr_writer import OMEZarrWriter, ScaleLevel, WriterConfig
+from ome_zarr_writer.array.ts import TSArrayReader
 from ome_zarr_writer.storage import Local
 from vxl_records import (
     AcquisitionStatus,
@@ -1877,8 +1877,11 @@ async def test_live_resample_matches_offline_and_respects_keep_sensor_stream(
             use_gpu=False,
             stdout=io.StringIO(),
         )
-        live_arr = np.asarray(zarr.open_array(volume / "gfp.ome.zarr/0", mode="r"))
-        offline_arr = np.asarray(zarr.open_array(offline_out / "gfp.ome.zarr/0", mode="r"))
+        live_reader = TSArrayReader(volume / "gfp.ome.zarr/0")
+        offline_reader = TSArrayReader(offline_out / "gfp.ome.zarr/0")
+        assert live_reader.shape == offline_reader.shape
+        live_arr = live_reader.read_3d(0, z1=live_reader.shape[-3])
+        offline_arr = offline_reader.read_3d(0, z1=offline_reader.shape[-3])
         assert np.array_equal(live_arr, offline_arr)
     else:
         assert not sensor_dir.exists()

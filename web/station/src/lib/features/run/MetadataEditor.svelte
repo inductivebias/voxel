@@ -16,11 +16,12 @@
   const existingSubjects = $derived.by(() => {
     const seen = new Set<string>();
     for (const manifest of app.acquisitions) {
+      const rawMetaSubject = manifest.state_snapshot.metadata?.subject_id;
       const candidate =
         manifest.tracker?.subject_id && !manifest.tracker.subject_id.startsWith('unknown-')
           ? manifest.tracker.subject_id
-          : typeof manifest.metadata?.subject_id === 'string'
-            ? manifest.metadata.subject_id.trim()
+          : typeof rawMetaSubject === 'string'
+            ? rawMetaSubject.trim()
             : '';
       if (candidate) seen.add(candidate);
     }

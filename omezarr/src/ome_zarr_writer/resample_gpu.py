@@ -295,6 +295,10 @@ def _cuda_close_slot(
     weight[slot, u, v] = 0.0
 
 
+def _device_array(shape: int | tuple[int, ...], dtype: Any) -> Any:
+    return cuda.device_array(shape, dtype=dtype)
+
+
 class CudaPlaneAccumulator:
     """GPU-resident weighted-mean accumulation of S1 frames into C1 planes."""
 
@@ -345,18 +349,18 @@ class CudaPlaneAccumulator:
         self._d_knots = cuda.to_device(k)
         self._d_m = cuda.to_device(m)
         self._d_g = cuda.to_device(g)
-        self._d_total = cuda.device_array((slot_cap, out_h, out_w), dtype=np.float32)
-        self._d_weight = cuda.device_array((slot_cap, out_h, out_w), dtype=np.float32)
+        self._d_total = _device_array((slot_cap, out_h, out_w), dtype=np.float32)
+        self._d_weight = _device_array((slot_cap, out_h, out_w), dtype=np.float32)
         self._d_total[:] = 0.0
         self._d_weight[:] = 0.0
-        self._d_out = cuda.device_array((ring_cap, out_h, out_w), dtype=self.dtype)
+        self._d_out = _device_array((ring_cap, out_h, out_w), dtype=self.dtype)
 
         h, w = in_shape
-        self._d_frame = cuda.device_array((h, w), dtype=self.dtype)
-        self._d_t0 = cuda.device_array(h, dtype=np.float64)
-        self._d_t1 = cuda.device_array(h, dtype=np.float64)
-        self._d_z0 = cuda.device_array(h, dtype=np.float64)
-        self._d_z1 = cuda.device_array(h, dtype=np.float64)
+        self._d_frame = _device_array((h, w), dtype=self.dtype)
+        self._d_t0 = _device_array(h, dtype=np.float64)
+        self._d_t1 = _device_array(h, dtype=np.float64)
+        self._d_z0 = _device_array(h, dtype=np.float64)
+        self._d_z1 = _device_array(h, dtype=np.float64)
         self._first_span = float(k[0, np.searchsorted(k[1], 1.0, side="left")] - k[0, 0])
         self._last_span = float(k[0, -1] - k[0, np.searchsorted(k[1], k[1, -1] - 1.0, side="left")])
 
@@ -375,12 +379,12 @@ class CudaPlaneAccumulator:
         )
         if self._uniform_rows:
             max_items = 24
-            self._d_row_count = cuda.device_array(h, dtype=np.int32)
-            self._d_row_slot = cuda.device_array((h, max_items), dtype=np.int32)
-            self._d_row_uu = cuda.device_array((h, max_items), dtype=np.int32)
-            self._d_row_iv = cuda.device_array((h, max_items), dtype=np.int32)
-            self._d_row_w0 = cuda.device_array((h, max_items), dtype=np.float32)
-            self._d_row_w1 = cuda.device_array((h, max_items), dtype=np.float32)
+            self._d_row_count = _device_array(h, dtype=np.int32)
+            self._d_row_slot = _device_array((h, max_items), dtype=np.int32)
+            self._d_row_uu = _device_array((h, max_items), dtype=np.int32)
+            self._d_row_iv = _device_array((h, max_items), dtype=np.int32)
+            self._d_row_w0 = _device_array((h, max_items), dtype=np.float32)
+            self._d_row_w1 = _device_array((h, max_items), dtype=np.float32)
             self._row_grid = (h + 127) // 128
 
         self._splat_block = (32, 8)
@@ -401,7 +405,7 @@ class CudaPlaneAccumulator:
 
     def _close_through(self, stop_j: int) -> None:
         while self._next_close_j <= stop_j and self._next_close_j <= self._end_j:
-            _cuda_close_slot[self._close_grid, self._splat_block, self._stream](
+            _cuda_close_slot[self._close_grid, self._splat_block, self._stream](  # type: ignore[index]
                 self._d_total,
                 self._d_weight,
                 self._next_close_j,
@@ -445,7 +449,7 @@ class CudaPlaneAccumulator:
         self._d_z1.copy_to_device(z1_c, stream=self._stream)
 
         if self._uniform_rows:
-            _cuda_compute_row_pieces[self._row_grid, 128, self._stream](
+            _cuda_compute_row_pieces[self._row_grid, 128, self._stream](  # type: ignore[index]
                 self._d_t0,
                 self._d_t1,
                 self._d_z0,
@@ -462,7 +466,7 @@ class CudaPlaneAccumulator:
                 self._d_row_w0,
                 self._d_row_w1,
             )
-            _cuda_splat_uniform_rows[self._splat_grid, self._splat_block, self._stream](
+            _cuda_splat_uniform_rows[self._splat_grid, self._splat_block, self._stream](  # type: ignore[index]
                 self._d_frame,
                 self._d_row_count,
                 self._d_row_slot,
@@ -474,7 +478,7 @@ class CudaPlaneAccumulator:
                 self._d_weight,
             )
         else:
-            _cuda_splat_pixels[self._splat_grid, self._splat_block, self._stream](
+            _cuda_splat_pixels[self._splat_grid, self._splat_block, self._stream](  # type: ignore[index]
                 self._d_frame,
                 self._d_t0,
                 self._d_t1,

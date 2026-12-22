@@ -120,7 +120,10 @@ class WriterSettings(BaseModel):
     )
     sheet_angle_deg: float | None = Field(
         default=62.0,
-        description="Light-sheet tilt angle in degrees relative to the scan axis for live resampling (62 deg = 28 deg from vertical)",
+        description=(
+            "Light-sheet tilt angle in degrees relative to the scan axis for live resampling "
+            "(62 deg = 28 deg from vertical)"
+        ),
     )
     sheet_axis: Literal["x", "y"] = Field(
         default="y",
