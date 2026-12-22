@@ -3160,6 +3160,7 @@ class Instrument:
             limits=limits,
             runway_s=volume.scan.runway_s,
             direction=volume.scan_direction,
+            allow_short_runway=volume.scan.overview,
         )
         if planned is not None and planned.free_run is not None:
             for warning in planned.free_run.warnings:
