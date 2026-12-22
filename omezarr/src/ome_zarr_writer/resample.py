@@ -1045,6 +1045,7 @@ def _output_geometry(
     output_frame: OutputFrame,
     plane_spacing: float,
     voxel_size_yx: tuple[float, float] | None,
+    anchor_source: SourceGeometry | None = None,
 ) -> tuple[OutputMapping, UVec3D, Vec3D, float, float]:
     """The mapping and C1 voxel size, pre-shear origin and shear for one output frame.
 
@@ -1072,10 +1073,11 @@ def _output_geometry(
         plane_spacing=plane_spacing,
         voxel_size_yx=voxel_size_yx,
     )
-    # Physical position of S1 pixel (0, 0) on the S1 z origin.
-    oz = source.origin.z
-    anchor_y = source.origin.y + source.shear_yz * oz
-    anchor_x = source.origin.x + source.shear_xz * oz
+    # Physical position of S1 pixel (0, 0) on the S1 z origin (always in un-negated stage coordinates).
+    anchor = source if anchor_source is None else anchor_source
+    oz = anchor.origin.z
+    anchor_y = anchor.origin.y + anchor.shear_yz * oz
+    anchor_x = anchor.origin.x + anchor.shear_xz * oz
     origin = Vec3D(z=oz + (mapping.first_plane + 0.5) * plane_spacing, y=anchor_y + u0, x=anchor_x + v0)
     return mapping, UVec3D(z=plane_spacing, y=du, x=dv), origin, 0.0, 0.0
 
@@ -1333,6 +1335,7 @@ def resample_dataset(  # noqa: C901
             shear_xz = math.copysign(tilt, geometry.shear_xz or 1.0)
             shear_yz = geometry.shear_yz
         geometry = SourceGeometry(geometry.voxel_size, geometry.origin, shear_xz, shear_yz)
+    anchor_geometry = geometry
     if scan_direction == -1:
         geometry = SourceGeometry(geometry.voxel_size, geometry.origin, -geometry.shear_xz, -geometry.shear_yz)
     mapping, voxel, origin, shear_xz, shear_yz = _output_geometry(
@@ -1342,6 +1345,7 @@ def resample_dataset(  # noqa: C901
         output_frame=output_frame,
         plane_spacing=plane_spacing,
         voxel_size_yx=voxel_size_yx,
+        anchor_source=anchor_geometry,
     )
 
     resampler = FrameResampler(model, timing, mapping, dtype=meta.dtype.dtype, cval=cval, use_gpu=use_gpu)

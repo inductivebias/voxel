@@ -594,6 +594,7 @@ def test_resample_pictures_show_a_linear_scene_at_the_positions_they_report(
         timing=FrameTiming(frame_start_s=ttl[:-1], frame_end_s=ttl[1:]),
         plane_spacing=spacing,
         output_frame=output_frame,
+        scan_direction=-1 if reverse else 1,
         reverse_pass=reverse,
         image_2d_storage=Local(target=tmp_path / "c1.2d"),
         overview_storage=Local(target=tmp_path / "c1.overview"),
