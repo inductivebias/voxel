@@ -158,7 +158,7 @@
       }
       const info: ScoutRunInfo = await res.json();
       if (hiddenIds.includes(info.id)) persistHidden(hiddenIds.filter((id) => id !== info.id));
-      await refreshRuns();
+      await loadRuns();
       if (!selectedIds.includes(info.id)) selectedIds = [info.id, ...selectedIds];
       browseOpen = false;
     } catch (e) {
