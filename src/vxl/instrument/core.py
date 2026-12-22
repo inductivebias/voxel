@@ -2612,7 +2612,7 @@ class Instrument:
         end_index: int,
     ) -> AcquisitionManifest:
         """Execute an overview XY task as one laser-on continuous sweep, writing a single 2D overview OME-Zarr."""
-        from vxl.instrument.scout import ScoutConfig, run_continuous_scout, write_overview_omezarr  # noqa: PLC0415
+        from vxl.instrument.overview import OverviewConfig, run_overview_pass  # noqa: PLC0415
 
         vols = manifest.volumes[start_index:end_index]
         first = vols[0]
@@ -2620,19 +2620,19 @@ class Instrument:
         scan = first.scan
         profile = self._store.value.imaging.profiles[first.profile]
         channels = {uid: self._channels[uid] for uid in profile.channels}
-        primary_ch = next(iter(channels.values()))
         lasers = self._profile_lasers(profile)
 
-        ys = sorted({v.y for v in vols})
-        y_step = scan.y_stack.step if scan.y_stack is not None else (abs(ys[1] - ys[0]) if len(ys) > 1 else 500.0)
-        y_range = (min(ys), max(ys) if len(ys) > 1 else ys[0] + y_step)
+        y_positions = tuple(v.y for v in vols)
+        y_step = scan.y_stack.step if scan.y_stack is not None else (
+            abs(y_positions[1] - y_positions[0]) if len(y_positions) > 1 else 500.0
+        )
         dwell_s = (scan.dwell_time_ms if scan.dwell_time_ms is not None else 1.0) / 1000.0
         speed_um_s = scan.spacing / max(dwell_s, 1e-6)
         px_um = float(scan.overview_pixel_um)
         subpath = PurePosixPath("volumes", f"{start_index + 1:06d}", first.profile)
         out_dir = self._system.resolve_storage(manifest.storage, subpath).target
         out_dir.mkdir(parents=True, exist_ok=True)
-        overview_path = out_dir / f"{primary_ch.uid}.overview.ome.zarr"
+        targets = {ch_id: out_dir / f"{ch_id}.overview.ome.zarr" for ch_id in channels}
 
         manifest = await self._records.acquisitions.start_volume(manifest.id, volume_index=start_index)
         await self._update_acquisition(
@@ -2642,8 +2642,6 @@ class Instrument:
             frames_captured=0,
         )
 
-        strip_profiles: list[tuple[float, float, np.ndarray]] = []
-        samples: list[Any] = []
         completed_rows = 0
         progress_tasks: list[asyncio.Task[None]] = []
         progress_lock = asyncio.Lock()
@@ -2669,48 +2667,34 @@ class Instrument:
                         frames_captured=row_num,
                     )
 
-        def _on_overview_row(row_idx: int, _total: int, _y: float, _z: float, _rs: Any) -> None:
+        def _on_overview_row(row_idx: int, _total: int, _y: float) -> None:
             progress_tasks.append(asyncio.create_task(_mark_row_done(row_idx)))
 
-        cfg = ScoutConfig(
+        cfg = OverviewConfig(
             x_range_um=(float(scan.start), float(scan.end)),
-            y_range_um=y_range,
+            y_positions_um=y_positions,
             y_step_um=float(y_step),
-            edge_follow=False,
-            adaptive=False,
-            z_positions_um=(float(first.z_start),),
-            z_probe_points=0,
-            z_probe_span_um=0.0,
+            z_um=float(first.z_start),
+            serpentine=bool(scan.y_stack.serpentine) if scan.y_stack is not None else True,
             speed_um_s=float(speed_um_s),
             acceleration_um_s2=6000.0,
             ramptime_ms=50.0,
-            x_step_um=px_um,
-            y_pixel_um=px_um,
-            skip_snr=True,
+            pixel_um=px_um,
         )
         try:
             await self._inhibit_laser_outputs()
             await self._apply_profile(first.profile)
             await _gather_hardware(*(ch.prepare_laser(profile.lasers[ch.laser.uid]) for ch in lasers))
-            samples, _ = await run_continuous_scout(
+            written = await run_overview_pass(
                 stage=self._hal.stage,
-                camera=primary_ch.camera,
+                cameras={ch_id: ch.camera for ch_id, ch in channels.items()},
                 lasers=lasers,
                 cfg=cfg,
+                targets=targets,
                 on_row=_on_overview_row,
-                strip_profiles_out=strip_profiles,
             )
             if progress_tasks:
                 await asyncio.gather(*progress_tasks)
-            await asyncio.to_thread(
-                write_overview_omezarr,
-                samples,
-                cfg=cfg,
-                target=overview_path,
-                x_step_um=px_um,
-                y_pixel_um=px_um,
-                strip_profiles=strip_profiles,
-            )
         finally:
             await self._inhibit_laser_outputs()
 
@@ -2723,7 +2707,7 @@ class Instrument:
                 warnings=["overview mode: single 2D pass with lasers held on; stage speed may vary during ramps"],
             )
         await self._update_acquisition(manifest)
-        logger.info("Overview pass complete: %d strips → %s (%.1f µm/px)", len(vols), overview_path, px_um)
+        logger.info("Overview pass complete: %d strips → %s (%.1f µm/px)", len(vols), list(written.values()), px_um)
         return manifest
 
     async def _execute_volume(
