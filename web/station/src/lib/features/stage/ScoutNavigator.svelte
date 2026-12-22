@@ -83,6 +83,11 @@
     strips: RoiStrip[];
   } | null>(null);
   let clickToMove = $state(true);
+  let useCustomXyWindow = $state(false);
+  let xMinMm = $state(20);
+  let xMaxMm = $state(130);
+  let yMinMm = $state(20);
+  let yMaxMm = $state(82);
   let scoutRunning = $state(false);
   let scoutProgress = $state('');
   let activeRunId = $state<string | null>(null);
@@ -150,7 +155,13 @@
           laser_power_mw: scoutPowerMw > 0 ? scoutPowerMw : null,
           z_positions_um: zPositionsUm,
           z_probe_points: scout3dBracket ? 9 : 0,
-          z_probe_span_um: scout3dBracket ? 2000 : 0
+          z_probe_span_um: scout3dBracket ? 2000 : 0,
+          ...(useCustomXyWindow && xMaxMm > xMinMm && yMaxMm > yMinMm
+            ? {
+                x_range_um: [xMinMm * 1000, xMaxMm * 1000],
+                y_range_um: [yMinMm * 1000, yMaxMm * 1000]
+              }
+            : {})
         })
       });
       if (!res.ok) {
@@ -574,6 +585,46 @@
         <input type="checkbox" bind:checked={scout3dBracket} class="accent-primary" />
         3D (±1mm)
       </label>
+      <label class="flex cursor-pointer items-center gap-1 text-xs text-fg-muted" title="Override default Scout X/Y bounds">
+        <input type="checkbox" bind:checked={useCustomXyWindow} class="accent-primary" />
+        use custom XY window
+      </label>
+      {#if useCustomXyWindow}
+        <label class="flex items-center gap-1 text-xs text-fg-muted">
+          X:
+          <input
+            type="number"
+            step="1"
+            bind:value={xMinMm}
+            class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
+          />
+          –
+          <input
+            type="number"
+            step="1"
+            bind:value={xMaxMm}
+            class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
+          />
+          mm
+        </label>
+        <label class="flex items-center gap-1 text-xs text-fg-muted">
+          Y:
+          <input
+            type="number"
+            step="1"
+            bind:value={yMinMm}
+            class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
+          />
+          –
+          <input
+            type="number"
+            step="1"
+            bind:value={yMaxMm}
+            class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
+          />
+          mm
+        </label>
+      {/if}
       {#if scoutRunning}
         <div
           class="flex flex-wrap items-center gap-2 rounded border border-line bg-canvas px-2 py-0.5 font-mono text-xs"
