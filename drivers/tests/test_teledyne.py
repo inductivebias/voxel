@@ -83,6 +83,7 @@ class FakeDevice:
         self.exposure_range_us = exposure_range
         self.exposure_modes = KINETIX_EXPOSURE_MODES if exposure_modes is None else exposure_modes
         self.expose_out_modes = dict(KINETIX_EXPOSE_OUT_MODES)
+        self.scan_directions = {"Down": 0, "Up": 1, "Down/Up Alternate": 2}
         self._bit_depths = {
             (mode.port, mode.speed, gain.index): gain.bit_depth
             for mode in teledyne.readout_modes(self.port_speed_gain_table).values()
@@ -94,6 +95,7 @@ class FakeDevice:
         self.exposure_us = 0
         self.exposure_mode = INTERNAL
         self._expose_out_mode = 0
+        self._scan_direction = 0
         self.live = False
         self.live_settings: list[dict[str, object]] = []
         self.buffer_counts: list[int] = []
@@ -141,6 +143,14 @@ class FakeDevice:
         if mode not in self.expose_out_modes.values():
             raise ValueError(f"invalid expose-out mode {mode}")
         self._expose_out_mode = mode
+
+    def scan_direction(self) -> int:
+        return self._scan_direction
+
+    def set_scan_direction(self, direction: int) -> None:
+        if direction not in self.scan_directions.values():
+            raise ValueError(f"invalid scan direction {direction}")
+        self._scan_direction = direction
 
     def temperature_c(self) -> float | None:
         return -19.9
@@ -718,6 +728,20 @@ def test_expose_out_mode_uses_camera_names(camera: tuple[teledyne.Kinetix, FakeD
 
     assert device.expose_out_mode() == 1
     assert device_camera.expose_out_mode == "All Rows"
+
+
+def test_scan_direction_hot_swap(camera: tuple[teledyne.Kinetix, FakeDevice]) -> None:
+    device_camera, device = camera
+
+    assert device_camera.scan_direction == "Down"
+    device_camera.scan_direction = "Up"
+
+    assert device.scan_direction() == 1
+    assert device_camera.scan_direction == "Up"
+
+    device_camera.scan_direction = "Down"
+    assert device.scan_direction() == 0
+    assert device_camera.scan_direction == "Down"
 
 
 def test_frame_rate_uses_exposure_estimate_then_measured_rate_and_setter_is_inert(
