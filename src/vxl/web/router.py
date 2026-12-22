@@ -433,12 +433,18 @@ def _task_scan_params(
         else default_dwell
     )
     profile = existing.profiles[0] if existing and existing.profiles else instrument.active_profile_id.value
-    y_pitch = default_y_pitch
+    y_pitch: float | None = None
     if existing and existing.scan and existing.scan.strips and len(existing.scan.strips) >= 2:
         ys = sorted({round(float(s.y), 3) for s in existing.scan.strips})
         if len(ys) >= 2 and ys[1] > ys[0]:
             y_pitch = ys[1] - ys[0]
-    return spacing, dwell, y_pitch, profile
+    if y_pitch is None:
+        prof_fovs = instrument.profile_fovs.value.get(profile, {})
+        if prof_fovs:
+            heights = [b.height for b in prof_fovs.values() if b.height > 0]
+            if heights:
+                y_pitch = max(heights) * 0.9
+    return spacing, dwell, (y_pitch if y_pitch is not None else default_y_pitch), profile
 
 
 async def _build_scout_roi_response(
@@ -1319,12 +1325,17 @@ async def start_scout(  # noqa: C901, PLR0915
                     prev_exp = None
             for ch in lasers:
                 await ch.prepare_laser(profile.lasers.get(ch.uid, "software"))  # type: ignore[arg-type]
-                if req.laser_power_mw is not None and hasattr(ch.laser, "props"):
+                target_power = req.laser_power_mw
+                if target_power is None:
+                    prof_power = profile.props.get(ch.uid, {}).get("source_power_setpoint_mw")
+                    if prof_power is not None:
+                        target_power = float(prof_power)
+                if target_power is not None and hasattr(ch.laser, "props"):
                     with contextlib.suppress(Exception):
                         old_p = await ch.laser.props.get_value("source_power_setpoint_mw")
                         if old_p is not None:
                             prev_powers.append((ch.laser, float(old_p)))
-                        await ch.laser.props.set(source_power_setpoint_mw=float(req.laser_power_mw))
+                        await ch.laser.props.set(source_power_setpoint_mw=float(target_power))
             z_cur = await instrument._hal.stage.z.get_position()  # noqa: SLF001
             _, y_fov_um = await instrument.camera_fov_um(camera_id)
             z_positions = tuple(float(z) for z in req.z_positions_um) if req.z_positions_um else (float(z_cur),)
@@ -1391,7 +1402,7 @@ async def start_scout(  # noqa: C901, PLR0915
                     req.task_id,
                     default_spacing=req.spacing_um,
                     default_dwell=req.dwell_time_ms,
-                    default_y_pitch=cfg.y_fov_um * 0.9,
+                    default_y_pitch=y_fov_um * 0.9,
                 )
                 x_max_q = round(
                     cfg.x_range_um[0]

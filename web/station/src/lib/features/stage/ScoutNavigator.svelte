@@ -37,6 +37,7 @@
     target = null,
     fov = null,
     cameras = [],
+    lasers = [],
     activeCameraId = null,
     onMove
   }: {
@@ -50,6 +51,7 @@
     target?: Point | null;
     fov?: { width: number; height: number } | null;
     cameras?: string[];
+    lasers?: string[];
     activeCameraId?: string | null;
     onMove: (point: Point) => void;
   } = $props();
@@ -660,10 +662,9 @@
           class="rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
         >
           <option value="">Profile</option>
-          <option value="laser_488">488 nm</option>
-          <option value="laser_561">561 nm</option>
-          <option value="laser_594">594 nm</option>
-          <option value="laser_660">660 nm</option>
+          {#each lasers as lid (lid)}
+            <option value={lid}>{lid}</option>
+          {/each}
         </select>
         <input
           type="number"

@@ -227,7 +227,7 @@ def write_overview_omezarr(
         n_z = max(1, len(cfg.z_positions_um))
         n_y = int(np.floor((y_hi - y_lo) / cfg.y_step_um + 1e-9)) + 1
         n_x = max(1, math.ceil((x_hi - x_lo) / eff_x_step))
-        z_step = abs(cfg.z_positions_um[1] - cfg.z_positions_um[0]) if n_z > 1 else 624.0
+        z_step = abs(cfg.z_positions_um[1] - cfg.z_positions_um[0]) if n_z > 1 else cfg.y_fov_um
         y_step_out = cfg.y_step_um
 
         grid = np.zeros((1, n_z, n_y, n_x), dtype=np.uint8)

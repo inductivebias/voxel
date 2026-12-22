@@ -56,6 +56,7 @@
   });
   const fov = $derived(stage.fov ? { width: stage.fov[0], height: stage.fov[1] } : null);
   const cameras = $derived([...instrument.cameras.keys()]);
+  const lasers = $derived([...instrument.lasers.keys()]);
   const activeCameraId = $derived.by(() => {
     const p = instrument.activeProfile;
     if (!p) return null;
@@ -150,6 +151,7 @@
         target={xyTarget}
         {fov}
         {cameras}
+        {lasers}
         {activeCameraId}
         onMove={moveXY}
       />
