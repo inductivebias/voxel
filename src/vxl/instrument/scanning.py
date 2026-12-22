@@ -296,6 +296,7 @@ def plan_free_run_pass(
     limits: tuple[float, float],
     runway_s: float | None = None,
     direction: Literal[1, -1] = 1,
+    allow_short_runway: bool = False,
 ) -> tuple[ContinuousPass | None, list[str]]:
     """Plan a free-run pass whose stage TTLs bound ``planes`` planes ``spacing`` apart from ``start``.
 
@@ -370,6 +371,7 @@ def plan_free_run_pass(
         + speed * (longest_frame_s + _LEAD_OUT_S)
     )
     pass_end_0 = max(last_ttl_end_0, window_end_0 + speed * _LEAD_OUT_S) + ramp
+    runway_warnings: list[str] = []
     if runway_s is not None:
         pass_start_0, pass_end_0, initial_delay, runway_errors = _apply_runway(
             runway_s,
@@ -381,7 +383,11 @@ def plan_free_run_pass(
             start=pass_start_0,
             end=pass_end_0,
         )
-        violations.extend(runway_errors)
+        for err in runway_errors:
+            if allow_short_runway and "runway is too short" in err:
+                runway_warnings.append("runway is shorter than ramp distance; stage speed will not be consistent")
+            else:
+                violations.append(err)
     initial_delay = 2 if window is not None else initial_delay
     before = -pass_start_0
     after = pass_end_0 - window_length
@@ -424,7 +430,7 @@ def plan_free_run_pass(
                 n_planes=planes,
                 max_frames={cid: math.ceil(rate * timeout_s) for cid, rate in frame_rates_hz.items()},
                 ttl_division=division,
-                warnings=tuple(_frame_warnings(dwell_time_s, frame_rates_hz, scan.speed_tolerance)),
+                warnings=(*runway_warnings, *_frame_warnings(dwell_time_s, frame_rates_hz, scan.speed_tolerance)),
             ),
         ),
         [],
