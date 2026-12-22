@@ -61,6 +61,7 @@ from .scouts import (
     discover_scouts,
     envelope_from_overview,
     find_scout_path,
+    register_scout_path,
     render_array_heatmap_png,
     render_array_png,
     render_scout_heatmap_png,
@@ -244,6 +245,44 @@ async def list_scouts(station_id: UUID, station: ScopedStationDep) -> list[Scout
     """List discovered scout overview OME-Zarr runs with physical stage bounds."""
     del station_id
     return discover_scouts(_scout_roots(station))
+
+
+class _RegisterScoutRequest(BaseModel):
+    path: str
+
+
+@station_router.post("/{station_id}/scouts/register")
+async def register_scout(station_id: UUID, body: _RegisterScoutRequest) -> ScoutRunInfo:
+    """Register an explicit `.ome.zarr` path for display in the Stage map."""
+    del station_id
+    info = register_scout_path(Path(body.path))
+    if info is None:
+        raise HTTPException(status_code=400, detail=f"Not a valid 4D OME-Zarr v0.6 overview: {body.path}")
+    return info
+
+
+@station_router.get("/{station_id}/scouts/browse")
+async def browse_scouts(station_id: UUID, station: ScopedStationDep, dir: str | None = None) -> dict[str, Any]:
+    """List subdirectories and `.ome.zarr` stores under `dir` (default: station store root)."""
+    del station_id
+    roots = _scout_roots(station)
+    default_dir = roots[0] if roots else Path.home()
+    target = Path(dir).expanduser().resolve() if dir else default_dir.resolve()
+    if not target.is_dir():
+        raise HTTPException(status_code=404, detail=f"Directory not found: {target}")
+    folders: list[str] = []
+    zarrs: list[str] = []
+    try:
+        for entry in sorted(target.iterdir(), key=lambda p: (not p.name.endswith(".ome.zarr"), p.name.lower())):
+            if not entry.is_dir():
+                continue
+            if entry.name.endswith(".ome.zarr") and (entry / "zarr.json").is_file():
+                zarrs.append(str(entry))
+            elif not entry.name.startswith("."):
+                folders.append(str(entry))
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"dir": str(target), "parent": str(target.parent) if target.parent != target else None, "folders": folders, "zarrs": zarrs}
 
 
 @station_router.get("/{station_id}/scouts/{run_id}/stats")

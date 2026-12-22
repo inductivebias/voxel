@@ -88,6 +88,82 @@
   let xMaxMm = $state(130);
   let yMinMm = $state(20);
   let yMaxMm = $state(82);
+
+  let hiddenIds = $state<string[]>(
+    typeof localStorage !== 'undefined'
+      ? JSON.parse(localStorage.getItem(`voxel.scout.hidden.${stationId}`) ?? '[]')
+      : []
+  );
+  const visibleRuns = $derived(runs.filter((r) => !hiddenIds.includes(r.id)));
+
+  function persistHidden(next: string[]) {
+    hiddenIds = next;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(`voxel.scout.hidden.${stationId}`, JSON.stringify(next));
+    }
+  }
+
+  function hideRun(id: string) {
+    selectedIds = selectedIds.filter((s) => s !== id);
+    if (!hiddenIds.includes(id)) persistHidden([...hiddenIds, id]);
+  }
+
+  function clearAllRuns() {
+    selectedIds = [];
+    const next = [...new Set([...hiddenIds, ...runs.map((r) => r.id)])];
+    persistHidden(next);
+  }
+
+  function restoreHiddenRuns() {
+    persistHidden([]);
+  }
+
+  let browseOpen = $state(false);
+  let browseDir = $state<string>('');
+  let browseParent = $state<string | null>(null);
+  let browseFolders = $state<string[]>([]);
+  let browseZarrs = $state<string[]>([]);
+  let browseError = $state<string | null>(null);
+  let customZarrPath = $state('');
+
+  async function loadBrowse(dir?: string) {
+    browseError = null;
+    try {
+      const q = dir ? `?dir=${encodeURIComponent(dir)}` : '';
+      const res = await fetch(`/api/stations/${encodeURIComponent(stationId)}/scouts/browse${q}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      browseDir = data.dir;
+      browseParent = data.parent;
+      browseFolders = data.folders;
+      browseZarrs = data.zarrs;
+      customZarrPath = data.dir;
+    } catch (e) {
+      browseError = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  async function openZarrPath(path: string) {
+    browseError = null;
+    try {
+      const res = await fetch(`/api/stations/${encodeURIComponent(stationId)}/scouts/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path })
+      });
+      if (!res.ok) {
+        const msg = await res.json().catch(() => ({}));
+        throw new Error(msg.detail ?? `HTTP ${res.status}`);
+      }
+      const info: ScoutRunInfo = await res.json();
+      if (hiddenIds.includes(info.id)) persistHidden(hiddenIds.filter((id) => id !== info.id));
+      await refreshRuns();
+      if (!selectedIds.includes(info.id)) selectedIds = [info.id, ...selectedIds];
+      browseOpen = false;
+    } catch (e) {
+      browseError = e instanceof Error ? e.message : String(e);
+    }
+  }
   let scoutRunning = $state(false);
   let scoutProgress = $state('');
   let activeRunId = $state<string | null>(null);
@@ -895,9 +971,95 @@
     </div>
   </div>
 
-  <div class="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[220px_minmax(0,1fr)]">
+  <div class="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[240px_minmax(0,1fr)]">
     <div class="flex flex-col gap-1.5 overflow-y-auto border-b border-line-faint p-2 md:border-r md:border-b-0">
-      <div class="text-xs font-medium text-fg-muted">Scout Runs ({runs.length})</div>
+      <div class="flex items-center justify-between gap-1">
+        <span class="text-xs font-medium text-fg-muted">Scout Runs ({visibleRuns.length})</span>
+        <div class="flex items-center gap-1">
+          <Button
+            variant="quiet"
+            size="xs"
+            onclick={() => {
+              browseOpen = !browseOpen;
+              if (browseOpen && !browseDir) void loadBrowse();
+            }}
+            title="Open an .ome.zarr overview from server file browser"
+          >
+            Open…
+          </Button>
+          {#if visibleRuns.length > 0}
+            <Button variant="quiet" size="xs" onclick={clearAllRuns} title="Clear all items from this list">
+              Clear
+            </Button>
+          {/if}
+          {#if hiddenIds.length > 0}
+            <Button
+              variant="quiet"
+              size="xs"
+              onclick={restoreHiddenRuns}
+              title={`Restore ${hiddenIds.length} cleared item(s)`}
+            >
+              +{hiddenIds.length}
+            </Button>
+          {/if}
+        </div>
+      </div>
+      {#if browseOpen}
+        <div class="flex flex-col gap-1.5 rounded border border-line bg-canvas p-1.5 text-[11px]">
+          <div class="flex items-center gap-1">
+            <input
+              type="text"
+              bind:value={customZarrPath}
+              placeholder="/data/.../*.ome.zarr"
+              class="min-w-0 flex-1 rounded border border-line bg-panel px-1.5 py-0.5 font-mono text-[11px] text-fg"
+            />
+            <Button
+              variant="quiet"
+              size="xs"
+              onclick={() => {
+                if (customZarrPath.endsWith('.ome.zarr')) void openZarrPath(customZarrPath);
+                else void loadBrowse(customZarrPath);
+              }}
+            >
+              Go
+            </Button>
+          </div>
+          {#if browseError}
+            <div class="text-danger">{browseError}</div>
+          {/if}
+          <div class="max-h-36 overflow-y-auto font-mono">
+            {#if browseParent}
+              <button
+                type="button"
+                class="block w-full truncate rounded px-1 py-0.5 text-left text-fg-muted hover:bg-element-hover"
+                onclick={() => void loadBrowse(browseParent!)}
+              >
+                ..
+              </button>
+            {/if}
+            {#each browseZarrs as zp (zp)}
+              <button
+                type="button"
+                class="block w-full truncate rounded px-1 py-0.5 text-left text-emerald-400 hover:bg-element-hover"
+                title={zp}
+                onclick={() => void openZarrPath(zp)}
+              >
+                {zp.split('/').pop()}
+              </button>
+            {/each}
+            {#each browseFolders as fp (fp)}
+              <button
+                type="button"
+                class="block w-full truncate rounded px-1 py-0.5 text-left text-fg hover:bg-element-hover"
+                title={fp}
+                onclick={() => void loadBrowse(fp)}
+              >
+                {fp.split('/').pop()}/
+              </button>
+            {/each}
+          </div>
+        </div>
+      {/if}
       {#if error}
         <div class="text-xs text-danger">Failed to load: {error}</div>
       {:else if scoutWarnings.length > 0}
@@ -909,27 +1071,34 @@
           {/each}
         </div>
       {/if}
-      {#if !error && runs.length === 0}
+      {#if !error && visibleRuns.length === 0}
         <div class="text-xs text-fg-muted">
-          No scout OME-Zarr runs found yet. Run <code class="font-mono">vxl scout</code> to create one.
+          No overview images shown. Use <strong>Open…</strong> or run Scout/Overview.
         </div>
       {:else}
-        {#each runs as run, idx (run.id)}
+        {#each visibleRuns as run, idx (run.id)}
           {@const checked = selectedIds.includes(run.id)}
           {@const swatch = OVERLAY_COLORS[idx % OVERLAY_COLORS.length]}
-          <label
-            class="flex cursor-pointer items-start gap-2 rounded px-1.5 py-1 text-xs hover:bg-element-hover"
-            title={run.path}
-          >
-            <input type="checkbox" {checked} onchange={() => toggleRun(run.id)} class="accent-primary mt-0.5" />
-            <span class="mt-1 size-2 shrink-0 rounded-full" style:background={swatch}></span>
-            <span class="min-w-0 flex-1">
-              <span class="block truncate font-medium text-fg">{run.name}</span>
-              <span class="block font-mono text-[11px] text-fg-muted">
-                {run.shape[1]}Z × {run.shape[2]}Y × {run.shape[3]}X · Z {fmtZSummary(run.z_positions)}
+          <div class="flex items-start gap-1 rounded px-1.5 py-1 text-xs hover:bg-element-hover" title={run.path}>
+            <label class="flex min-w-0 flex-1 cursor-pointer items-start gap-2">
+              <input type="checkbox" {checked} onchange={() => toggleRun(run.id)} class="accent-primary mt-0.5" />
+              <span class="mt-1 size-2 shrink-0 rounded-full" style:background={swatch}></span>
+              <span class="min-w-0 flex-1">
+                <span class="block truncate font-medium text-fg">{run.name}</span>
+                <span class="block font-mono text-[11px] text-fg-muted">
+                  {run.shape[1]}Z × {run.shape[2]}Y × {run.shape[3]}X · Z {fmtZSummary(run.z_positions)}
+                </span>
               </span>
-            </span>
-          </label>
+            </label>
+            <button
+              type="button"
+              class="shrink-0 rounded px-1 text-fg-muted hover:bg-element-selected hover:text-fg"
+              title="Remove from list"
+              onclick={() => hideRun(run.id)}
+            >
+              ×
+            </button>
+          </div>
         {/each}
       {/if}
     </div>

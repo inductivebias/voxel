@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from vxl.instrument.roi_planner import TissueEnvelope
 
 ZProjectionMode = Literal["mean", "max", "slice"]
+_REGISTERED_SCOUT_PATHS: list[Path] = []
 
 
 class ScoutBounds(BaseModel):
@@ -122,7 +123,22 @@ def _candidate_scout_dirs(roots: list[Path]) -> list[Path]:
                 if match.is_dir():
                     resolved = match.resolve()
                     seen.setdefault(resolved, match)
+    for extra in _REGISTERED_SCOUT_PATHS:
+        if extra.is_dir():
+            seen.setdefault(extra.resolve(), extra)
     return sorted(seen.values(), key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def register_scout_path(path: Path) -> ScoutRunInfo | None:
+    """Register an explicit `.ome.zarr` path so it appears in Stage/Scout discovery."""
+    resolved = path.expanduser().resolve()
+    info = _read_scout_run(resolved, f"custom__{resolved.name.removesuffix('.ome.zarr')}")
+    if info is None:
+        return None
+    info.name = _scout_display_name(resolved)
+    if resolved not in [p.resolve() for p in _REGISTERED_SCOUT_PATHS]:
+        _REGISTERED_SCOUT_PATHS.append(resolved)
+    return info
 
 
 def _scout_display_name(zarr_dir: Path) -> str:
