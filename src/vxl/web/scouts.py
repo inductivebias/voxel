@@ -110,7 +110,12 @@ def _candidate_scout_dirs(roots: list[Path]) -> list[Path]:
     for root in roots:
         if not root.is_dir():
             continue
-        for pattern in ("scout*.ome.zarr", "scouts/*.ome.zarr"):
+        for pattern in (
+            "scout*.ome.zarr",
+            "scouts/*.ome.zarr",
+            "*/volumes/*/*/*.overview.ome.zarr",
+            "*/volumes/*/*/*.2d.ome.zarr",
+        ):
             for match in root.glob(pattern):
                 if match.is_dir():
                     resolved = match.resolve()
@@ -118,16 +123,26 @@ def _candidate_scout_dirs(roots: list[Path]) -> list[Path]:
     return sorted(seen.values(), key=lambda p: p.stat().st_mtime, reverse=True)
 
 
+def _scout_display_name(zarr_dir: Path) -> str:
+    stem = zarr_dir.name.removesuffix(".ome.zarr")
+    # Include the run folder name for per-volume 2D/overview stores so runs stay distinct.
+    if len(zarr_dir.parents) >= 4 and zarr_dir.parents[2].name == "volumes":
+        return f"{zarr_dir.parents[3].name}/{stem}"
+    return stem
+
+
 def discover_scouts(roots: list[Path]) -> list[ScoutRunInfo]:
     """Discover all valid scout overview OME-Zarr stores under ``roots``."""
     runs: list[ScoutRunInfo] = []
     used_ids: dict[str, int] = {}
     for zarr_dir in _candidate_scout_dirs(roots):
-        base_id = zarr_dir.name.removesuffix(".ome.zarr")
+        raw_name = _scout_display_name(zarr_dir)
+        base_id = raw_name.replace("/", "__")
         count = used_ids.get(base_id, 0)
         used_ids[base_id] = count + 1
         run_id = base_id if count == 0 else f"{base_id}-{count + 1}"
         if (info := _read_scout_run(zarr_dir, run_id)) is not None:
+            info.name = raw_name
             runs.append(info)
     return runs
 
