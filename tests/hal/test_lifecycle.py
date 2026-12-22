@@ -293,4 +293,3 @@ async def test_offline_hardware_devices_fall_back_to_simulated_counterparts() ->
         assert "filter" in hal.discrete_axes
     finally:
         await hal.close()
-

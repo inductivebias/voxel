@@ -505,6 +505,7 @@ class WriterPatch(Patch):
     keep_sensor_stream: bool | None = None
     sheet_angle_deg: float | None = None
     sheet_axis: Literal["x", "y"] | None = None
+    compensate_rolling_shutter: bool | None = None
     downscale_type: DownscaleType | None = None
     target_shard_gb: Annotated[float, Field(gt=0)] | None = None
 

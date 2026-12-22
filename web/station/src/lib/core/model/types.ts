@@ -279,9 +279,14 @@ export interface LineScan {
   target_frame_rate_hz?: number | null;
   /** Free-run only: time to cross one sampling step; speed = spacing / dwell. */
   dwell_time_ms?: number | null;
-  y_stack?: { start: number; end: number; step: number } | null;
+  y_stack?: { start: number; end: number; step: number; serpentine?: boolean } | null;
   z_stack?: { start: number; end: number; step: number } | null;
+  strips?: Array<{ y: number; z: number; x_start: number; x_end: number; direction?: number }> | null;
   camera_sampling_yz?: Record<string, CameraSamplingYZ>;
+  overview?: boolean;
+  overview_pixel_um?: number;
+  overview_pixel_x_um?: number | null;
+  overview_pixel_y_um?: number | null;
 }
 
 /** Persisted acquisition intent expanded into concrete volumes by the instrument. */
@@ -328,6 +333,7 @@ export interface WriterSettings {
   keep_sensor_stream: boolean;
   sheet_angle_deg: number | null;
   sheet_axis: 'x' | 'y';
+  compensate_rolling_shutter: boolean;
   downscale_type: DownscaleType;
   target_shard_gb: number;
 }
@@ -399,6 +405,7 @@ export interface WriterPatch {
   keep_sensor_stream?: boolean | null;
   sheet_angle_deg?: number | null;
   sheet_axis?: 'x' | 'y' | null;
+  compensate_rolling_shutter?: boolean | null;
   downscale_type?: DownscaleType | null;
   target_shard_gb?: number | null;
 }

@@ -13,7 +13,7 @@ For each camera this writes, under the output directory:
 
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TextIO
@@ -167,6 +167,7 @@ def resample_pass(
     cval: float = 0.0,
     use_gpu: bool = False,
     source_dir: Path | None = None,
+    on_plane: Callable[[str, np.ndarray], None] | None = None,
     stdout: TextIO,
 ) -> list[Path]:
     """Resample every (or each named) camera of a free-run pass; return the C1 dataset paths.
@@ -211,6 +212,7 @@ def resample_pass(
             overview_storage=Local(target=out_dir / f"{camera.channel}.overview") if save_2d else None,
             overview_pixel_um=1.0,
             overview_drop_axis=("y" if scan.scan_axis == "x" else "z"),
+            on_plane=((lambda plane, ch=camera.channel: on_plane(ch, plane)) if on_plane is not None else None),
         )
         target = Path(result.target)
         gaps = _planes_with_gaps(result.coverage)

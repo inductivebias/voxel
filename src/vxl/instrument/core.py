@@ -16,6 +16,7 @@ from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal, Self
 
+import numpy as np
 from cloudpathlib import S3Path
 from pydantic import BaseModel, Field, ValidationError
 from vxl_records import (
@@ -47,7 +48,7 @@ from vxl.devices.daq.clocked import EdgePacing, GenerationCountDiscrepancy, Sign
 from vxl.devices.daq.recording import FreeRunArm, FreeRunRecording, PositionRecorderHandle, RecordedPass, RecorderArm
 from vxl.hal import HAL, ContinuousScan, HardwareTopology
 from vxl.preview import PreviewLayer, PreviewSourceEmission, PreviewViewport, preview_source_header
-from vxl.preview.protocol import StagePosition
+from vxl.preview.protocol import PreviewFrame, StagePosition
 from vxl.system import Remote, System, remote_store_fingerprint
 
 from .config import (
@@ -2158,6 +2159,13 @@ class Instrument:
                 cx = (x + width_px / 2 - sensor_size.x / 2) * factor.x
                 cy = (y + height_px / 2 - sensor_size.y / 2) * factor.y
                 width, height = width_px * factor.x, height_px * factor.y
+                output = self._store.value.output
+                sheet_axis = output.sheet_axis or "y"
+                cos_theta = abs(math.cos(math.radians(float(output.sheet_angle_deg or 62.0))))
+                if sheet_axis == "y":
+                    cx, cy, width, height = cy * cos_theta, cx, height * cos_theta, width
+                else:
+                    cx, width = cx * cos_theta, width * cos_theta
                 match path.rotation_deg % 360:
                     case 90:
                         cx, cy, width, height = -cy, cx, height, width
@@ -2176,11 +2184,18 @@ class Instrument:
         if not self._hal.cameras:
             raise RuntimeError("Instrument is not open")
         detection = self._hal.topology.detection
+        output = self._store.value.output
+        sheet_axis = output.sheet_axis or "y"
+        cos_theta = abs(math.cos(math.radians(float(output.sheet_angle_deg or 62.0))))
         fovs: list[tuple[float, float]] = []
         for ch_id, channel in self.active_channels.items():
             frame_area = await channel.camera.frame_area_um.get()
             path = detection[self._channel_config(ch_id).detection]
             w, h = frame_area.x / path.magnification, frame_area.y / path.magnification
+            if sheet_axis == "y":
+                w, h = h * cos_theta, w
+            else:
+                w = w * cos_theta
             if path.rotation_deg % 180 != 0:
                 w, h = h, w
             fovs.append((w, h))
@@ -2419,7 +2434,7 @@ class Instrument:
             context=telemetry_context,
         )
 
-    async def _execute_acquisition(self, manifest: AcquisitionManifest) -> None:
+    async def _execute_acquisition(self, manifest: AcquisitionManifest) -> None:  # noqa: C901
         """Execute every volume in a running manifest and finalize the acquisition."""
         diagnostics: list[dict[str, Any]] = []
         last_vol = {(vol.task, vol.profile): idx for idx, vol in enumerate(manifest.volumes) if vol.acquire_dark_frames}
@@ -2427,7 +2442,24 @@ class Instrument:
         telemetry = self._make_laser_telemetry(manifest)
         try:
             await telemetry.start()
-            for volume_index, vol in enumerate(manifest.volumes):
+            volume_index = 0
+            while volume_index < len(manifest.volumes):
+                vol = manifest.volumes[volume_index]
+                if vol.scan is not None and vol.scan.overview:
+                    end_index = volume_index + 1
+                    while end_index < len(manifest.volumes):
+                        nxt = manifest.volumes[end_index]
+                        if (
+                            nxt.task != vol.task
+                            or nxt.profile != vol.profile
+                            or nxt.scan is None
+                            or not nxt.scan.overview
+                        ):
+                            break
+                        end_index += 1
+                    manifest = await self._execute_overview_group(manifest, volume_index, end_index)
+                    volume_index = end_index
+                    continue
                 key = (vol.task, vol.profile)
                 tracker = await self._ensure_darkfield_started(manifest, vol, volume_index, trackers)
                 try:
@@ -2463,6 +2495,7 @@ class Instrument:
                 await self._await_pause_if_requested(manifest, volume_index)
                 for open_tracker in trackers.values():  # operator pauses are not scan time
                     open_tracker.scan_started_mono += time.monotonic() - paused_at
+                volume_index += 1
             manifest = await self._records.acquisitions.complete_acquisition(manifest.id)
             await self._update_acquisition(manifest)
             logger.info(
@@ -2610,6 +2643,193 @@ class Instrument:
         await asyncio.to_thread(_patch_all_scan_jsons)
         manifest = await self._records.acquisitions.set_volumes_darkfield(manifest.id, vol_metas)
         await self._update_acquisition(manifest)
+        return manifest
+
+    async def _execute_overview_group(  # noqa: C901, PLR0915
+        self,
+        manifest: AcquisitionManifest,
+        start_index: int,
+        end_index: int,
+    ) -> AcquisitionManifest:
+        """Execute an overview XY task as one laser-on continuous sweep, writing a single 2D overview OME-Zarr."""
+        from vxl.instrument.overview import (  # noqa: PLC0415
+            CameraOverviewGeometry,
+            OverviewConfig,
+            run_daq_overview_pass,
+            run_overview_pass,
+        )
+
+        vols = manifest.volumes[start_index:end_index]
+        first = vols[0]
+        if first.scan is None:
+            raise RuntimeError("Overview volume has no scan plan")
+        scan = first.scan
+        profile = self._store.value.imaging.profiles[first.profile]
+        channels = {uid: self._channels[uid] for uid in profile.channels}
+        lasers = self._profile_lasers(profile)
+
+        y_positions = tuple(v.y for v in vols)
+        y_step = (
+            scan.y_stack.step
+            if scan.y_stack is not None
+            else (abs(y_positions[1] - y_positions[0]) if len(y_positions) > 1 else 500.0)
+        )
+        dwell_s = (scan.dwell_time_ms if scan.dwell_time_ms is not None else 1.0) / 1000.0
+        px_x_um, px_y_um = scan.resolved_overview_pixel_xy
+        speed_um_s = px_x_um / max(dwell_s, 1e-6)
+        sheet_angle_deg = float(self._store.value.output.sheet_angle_deg or 62.0)
+        sheet_axis = self._store.value.output.sheet_axis or "y"
+        compensate_rolling_shutter = bool(self._store.value.output.compensate_rolling_shutter)
+        cam_geom: dict[str, CameraOverviewGeometry] = {}
+        y_fov_um: float | None = None
+        for ch_id, ch in channels.items():
+            cam_id = self._channel_config(ch_id).detection
+            path = self._hal.topology.detection[cam_id]
+            frame_area = await ch.camera.frame_area_um.get()
+            stage_w_um = float(frame_area.x / path.magnification)
+            stage_h_um = float(frame_area.y / path.magnification)
+            readout_s = 0.0
+            with suppress(Exception):
+                raw_ro = await ch.camera.props.get_value("readout_time_ms")
+                if raw_ro is not None:
+                    readout_s = max(0.0, float(raw_ro) / 1000.0)
+            # Derive per-frame pixel size from frame_area_um / frame.shape so hardware binning,
+            # gpu_bin_x/y, and preview downscaling are all accounted for automatically.
+            cam_geom[ch_id] = CameraOverviewGeometry(
+                frame_area_um=(stage_w_um, stage_h_um),
+                readout_time_s=readout_s,
+            )
+            if y_fov_um is None:
+                # sheet_axis="y" means camera rows (y) are the tilted sheet and cols (x) span stage Y.
+                y_fov_um = stage_w_um if sheet_axis == "y" else stage_h_um
+        resolved_y_fov_um = y_fov_um if y_fov_um is not None else 624.0
+        subpath = PurePosixPath("volumes", f"{start_index + 1:06d}", first.profile)
+        out_dir = self._system.resolve_storage(manifest.storage, subpath).target
+        if not isinstance(out_dir, Path):
+            raise RuntimeError(f"2D overview requires local filesystem storage, got {type(out_dir).__name__}")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        targets = {ch_id: out_dir / f"{ch_id}.overview.ome.zarr" for ch_id in channels}
+
+        manifest = await self._records.acquisitions.start_volume(manifest.id, volume_index=start_index)
+        await self._update_acquisition(
+            manifest,
+            volume_index=start_index,
+            phase=AcquisitionPhase.CAPTURING,
+            frames_captured=0,
+        )
+
+        completed_rows = 0
+        progress_tasks: list[asyncio.Task[None]] = []
+        progress_lock = asyncio.Lock()
+
+        async def _mark_row_done(row_num: int) -> None:
+            nonlocal manifest, completed_rows
+            async with progress_lock:
+                vol_idx = start_index + row_num - 1
+                if start_index <= vol_idx < end_index and vol_idx >= start_index + completed_rows:
+                    manifest = await self._records.acquisitions.complete_volume(
+                        manifest.id,
+                        volume_index=vol_idx,
+                        warnings=[
+                            "overview mode: single 2D pass with lasers held on; stage speed may vary during ramps"
+                        ],
+                    )
+                    completed_rows = row_num
+                    next_idx = vol_idx + 1
+                    if next_idx < end_index:
+                        manifest = await self._records.acquisitions.start_volume(manifest.id, volume_index=next_idx)
+                    await self._update_acquisition(
+                        manifest,
+                        volume_index=min(next_idx, end_index - 1),
+                        phase=AcquisitionPhase.CAPTURING,
+                        frames_captured=row_num,
+                    )
+
+        def _on_overview_row(row_idx: int, _total: int, _y: float) -> None:
+            progress_tasks.append(asyncio.create_task(_mark_row_done(row_idx)))
+
+        cfg = OverviewConfig(
+            x_range_um=(float(scan.start), float(scan.end)),
+            y_positions_um=y_positions,
+            y_step_um=float(y_step),
+            z_um=float(first.z_start),
+            serpentine=bool(scan.y_stack.serpentine) if scan.y_stack is not None else True,
+            speed_um_s=float(speed_um_s),
+            acceleration_um_s2=6000.0,
+            ramptime_ms=50.0,
+            pixel_um=px_x_um,
+            pixel_x_um=px_x_um,
+            pixel_y_um=px_y_um,
+            y_fov_um=resolved_y_fov_um,
+            sheet_angle_deg=sheet_angle_deg,
+            sheet_axis=sheet_axis,
+            compensate_rolling_shutter=compensate_rolling_shutter,
+            camera_geometry=cam_geom,
+        )
+        try:
+            await self._inhibit_laser_outputs()
+            await self._apply_profile(first.profile)
+            await _gather_hardware(*(ch.prepare_laser(profile.lasers[ch.laser.uid]) for ch in lasers))
+            scan_hw = self._hal.topology.continuous_scan
+            if scan_hw is not None and scan_hw.mode == "free_run" and scan_hw.recorder in self._hal.recorders:
+                exposure_s_by_cam: dict[str, float] = {}
+                mag_by_cam: dict[str, float] = {}
+                ch_map: dict[str, tuple[str, Any]] = {}
+                for ch_id, ch in channels.items():
+                    cam_id = self._channel_config(ch_id).detection
+                    ch_map[ch_id] = (cam_id, ch.camera)
+                    mag_by_cam[cam_id] = float(self._hal.topology.detection[cam_id].magnification)
+                    exp_ms = await ch.camera.props.get_value("exposure_time_ms")
+                    exposure_s_by_cam[cam_id] = float(exp_ms) / 1000.0 if exp_ms is not None else 0.001
+
+                def _on_overview_preview(ch_id: str, frame: np.ndarray) -> None:
+                    self._schedule_output_preview(ch_id, frame, stream_id="overview-live")
+
+                written = await run_daq_overview_pass(
+                    stage=self._hal.stage,
+                    channels=ch_map,
+                    lasers=lasers,
+                    recorder=self._hal.recorders[scan_hw.recorder],
+                    storage=manifest.storage,
+                    tmp_base_subpath=subpath,
+                    tmp_base_dir=out_dir,
+                    cfg=cfg,
+                    targets=targets,
+                    exposure_s_by_cam=exposure_s_by_cam,
+                    magnification_by_cam=mag_by_cam,
+                    on_row=_on_overview_row,
+                    on_preview=_on_overview_preview,
+                )
+            else:
+                written = await run_overview_pass(
+                    stage=self._hal.stage,
+                    cameras={ch_id: ch.camera for ch_id, ch in channels.items()},
+                    lasers=lasers,
+                    cfg=cfg,
+                    targets=targets,
+                    on_row=_on_overview_row,
+                )
+            if progress_tasks:
+                await asyncio.gather(*progress_tasks)
+        finally:
+            await self._inhibit_laser_outputs()
+
+        for idx in range(start_index + completed_rows, end_index):
+            if idx > start_index:
+                manifest = await self._records.acquisitions.start_volume(manifest.id, volume_index=idx)
+            manifest = await self._records.acquisitions.complete_volume(
+                manifest.id,
+                volume_index=idx,
+                warnings=["overview mode: single 2D pass with lasers held on; stage speed may vary during ramps"],
+            )
+        await self._update_acquisition(manifest)
+        logger.info(
+            "Overview pass complete: %d strips → %s (%.1fx%.1f µm/px)",
+            len(vols),
+            list(written.values()),
+            px_x_um,
+            px_y_um,
+        )
         return manifest
 
     async def _execute_volume(
@@ -2763,13 +2983,49 @@ class Instrument:
                     *(cam.release_writer() for cam in self._hal.cameras.values()),
                     return_exceptions=True,
                 )
-            await asyncio.to_thread(self._finalize_live_resample, manifest, subpath, channel_ids)
+            loop = asyncio.get_running_loop()
+            await asyncio.to_thread(self._finalize_live_resample, manifest, subpath, channel_ids, loop)
+
+    def _schedule_output_preview(
+        self,
+        channel_id: str,
+        frame: np.ndarray,
+        *,
+        stream_id: str,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        """Pack a 2D output frame (overview or resampled C1 plane) and emit it to the FOV preview stream."""
+        if frame.ndim != 2 or not frame.size:
+            return
+        arr = frame if frame.dtype == np.uint16 else np.clip(np.round(frame), 0, 65535).astype(np.uint16)
+        cam_id = (
+            self._channel_config(channel_id).detection
+            if channel_id in self._store.value.imaging.channels
+            else channel_id
+        )
+        frame_idx = int(time.monotonic() * 1000)
+        packed = PreviewFrame.from_source(
+            arr,
+            camera_id=cam_id,
+            source_stream_id=stream_id,
+            layer=PreviewLayer.OVERVIEW,
+            frame_idx=frame_idx,
+            viewport=PreviewViewport(),
+            target_width=1024,
+            valid_bits=16,
+        ).pack()
+        emission: PreviewSourceEmission = (channel_id, PreviewLayer.OVERVIEW, packed, None)
+        if loop is not None:
+            asyncio.run_coroutine_threadsafe(self._preview.emit(emission), loop)
+        else:
+            asyncio.create_task(self._preview.emit(emission))  # noqa: RUF006
 
     def _finalize_live_resample(
         self,
         manifest: AcquisitionManifest,
         subpath: PurePosixPath,
         channel_ids: Sequence[str],
+        loop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
         """Move S1 stacks into ``sensor-stream/``, resample to C1 at the pass root, and optionally prune S1."""
         from vxl.cli.resample import resample_pass  # noqa: PLC0415 — break cli <-> instrument import cycle
@@ -2788,6 +3044,16 @@ class Instrument:
                 if dst.exists():
                     shutil.rmtree(dst)
                 shutil.move(str(src), str(dst))
+        last_preview_t: dict[str, float] = {}
+
+        def _on_plane(ch_id: str, plane: np.ndarray) -> None:
+            now = time.monotonic()
+            if now - last_preview_t.get(ch_id, 0.0) < 0.066:
+                return
+            last_preview_t[ch_id] = now
+            with suppress(Exception):
+                self._schedule_output_preview(ch_id, plane, stream_id="live-resample", loop=loop)
+
         resample_pass(
             pass_dir,
             source_dir=sensor_dir,
@@ -2796,6 +3062,7 @@ class Instrument:
             sheet_angle_deg=output.sheet_angle_deg,
             sheet_axis=output.sheet_axis,
             use_gpu=output.use_gpu,
+            on_plane=_on_plane if loop is not None else None,
             stdout=io.StringIO(),
         )
         if not output.keep_sensor_stream:
@@ -3111,6 +3378,15 @@ class Instrument:
         pacing = await self._hal.signal_generators[scan.generator].get_edge_pacing()
         if info is None or pacing is None:
             raise RuntimeError("the continuous-scan axis and generator lost the capabilities checked at startup")
+        if volume.scan is not None and volume.scan.overview and info.acceleration < 6000.0:
+            # Overview mode runs at 10 mm/s and needs >= 5.13 mm/s^2 for a 1 s runway.
+            try:
+                await axis.props.set(scan_acceleration=6000.0)
+                refreshed = await axis.get_continuous_scan_info()
+                if refreshed is not None:
+                    info = refreshed
+            except Exception as exc:
+                logger.warning("Failed to raise overview scan acceleration: %s", exc)
         return info, pacing, (await axis.get_lower_limit(), await axis.get_upper_limit())
 
     async def _plan_free_run_pass(
@@ -3151,6 +3427,7 @@ class Instrument:
             limits=limits,
             runway_s=volume.scan.runway_s,
             direction=volume.scan_direction,
+            allow_short_runway=volume.scan.overview,
         )
         if planned is not None and planned.free_run is not None:
             for warning in planned.free_run.warnings:

@@ -2,6 +2,8 @@
 
 import datetime
 import json
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Literal
 
@@ -13,6 +15,10 @@ from pydantic import BaseModel, Field
 from vxl.instrument.roi_planner import TissueEnvelope
 
 ZProjectionMode = Literal["mean", "max", "slice"]
+_REGISTERED_SCOUT_PATHS: list[Path] = []
+_SCOUT_PREVIEW_CACHE: OrderedDict[tuple[str, int, ZProjectionMode, int, int], np.ndarray] = OrderedDict()
+_SCOUT_PREVIEW_CACHE_LOCK = threading.Lock()
+_SCOUT_PREVIEW_CACHE_MAX = 4
 
 
 class ScoutBounds(BaseModel):
@@ -36,6 +42,8 @@ class ScoutRunInfo(BaseModel):
     translation: list[float] = Field(min_length=4, max_length=4)
     bounds: ScoutBounds
     z_positions: list[float]
+    dtype: str = "uint8"
+    live: bool = False
 
 
 def _extract_transforms(root_meta: dict[str, Any]) -> tuple[list[float], list[float]]:
@@ -101,7 +109,61 @@ def _read_scout_run(zarr_dir: Path, run_id: str) -> ScoutRunInfo | None:
             height=float(n_y) * y_step,
         ),
         z_positions=z_positions,
+        dtype=str(arr_meta.get("data_type", "uint8")),
     )
+
+
+def _read_live_scout_run(live_json: Path, run_id: str) -> ScoutRunInfo | None:
+    """Parse metadata for an in-progress `.live.json` + `.live.npy` overview snapshot."""
+    live_npy = live_json.with_name(live_json.name.removesuffix(".live.json") + ".live.npy")
+    if not live_json.is_file() or not live_npy.is_file():
+        return None
+    try:
+        meta = json.loads(live_json.read_text(encoding="utf-8"))
+        shape = [int(v) for v in meta["shape"]]
+        scale = [float(v) for v in meta["scale"]]
+        translation = [float(v) for v in meta["translation"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if len(shape) != 4 or len(scale) != 4 or len(translation) != 4:
+        return None
+    _, _, n_y, n_x = shape
+    _, _, y_step, x_step = scale
+    _, _, y0, x0 = translation
+    z_positions = [float(v) for v in meta.get("z_positions", [translation[1]])]
+    mtime = datetime.datetime.fromtimestamp(live_json.stat().st_mtime, tz=datetime.UTC).isoformat()
+    zarr_equiv = live_json.with_name(live_json.name.removesuffix(".live.json") + ".ome.zarr")
+    return ScoutRunInfo(
+        id=run_id,
+        name=_scout_display_name(zarr_equiv),
+        path=str(live_npy),
+        modified_at=mtime,
+        shape=shape,
+        scale=scale,
+        translation=translation,
+        bounds=ScoutBounds(x=x0, y=y0, width=float(n_x) * x_step, height=float(n_y) * y_step),
+        z_positions=z_positions,
+        dtype=str(meta.get("dtype", "uint16")),
+        live=True,
+    )
+
+
+def _candidate_live_jsons(roots: list[Path]) -> list[Path]:
+    """Return deduplicated in-progress `.live.json` overview snapshot paths sorted newest-first."""
+    seen: dict[Path, Path] = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for pattern in (
+            "*/volumes/*/*/*.overview.live.json",
+            "*/*/volumes/*/*/*.overview.live.json",
+            "scout*.live.json",
+            "scouts/*.live.json",
+        ):
+            for match in root.glob(pattern):
+                if match.is_file():
+                    seen.setdefault(match.resolve(), match)
+    return sorted(seen.values(), key=lambda p: p.stat().st_mtime, reverse=True)
 
 
 def _candidate_scout_dirs(roots: list[Path]) -> list[Path]:
@@ -115,12 +177,29 @@ def _candidate_scout_dirs(roots: list[Path]) -> list[Path]:
             "scouts/*.ome.zarr",
             "*/volumes/*/*/*.overview.ome.zarr",
             "*/volumes/*/*/*.2d.ome.zarr",
+            "*/*/volumes/*/*/*.overview.ome.zarr",
+            "*/*/volumes/*/*/*.2d.ome.zarr",
         ):
             for match in root.glob(pattern):
                 if match.is_dir():
                     resolved = match.resolve()
                     seen.setdefault(resolved, match)
+    for extra in _REGISTERED_SCOUT_PATHS:
+        if extra.is_dir():
+            seen.setdefault(extra.resolve(), extra)
     return sorted(seen.values(), key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def register_scout_path(path: Path) -> ScoutRunInfo | None:
+    """Register an explicit `.ome.zarr` path so it appears in Stage/Scout discovery."""
+    resolved = path.expanduser().resolve()
+    info = _read_scout_run(resolved, f"custom__{resolved.name.removesuffix('.ome.zarr')}")
+    if info is None:
+        return None
+    info.name = _scout_display_name(resolved)
+    if resolved not in [p.resolve() for p in _REGISTERED_SCOUT_PATHS]:
+        _REGISTERED_SCOUT_PATHS.append(resolved)
+    return info
 
 
 def _scout_display_name(zarr_dir: Path) -> str:
@@ -132,11 +211,28 @@ def _scout_display_name(zarr_dir: Path) -> str:
 
 
 def discover_scouts(roots: list[Path]) -> list[ScoutRunInfo]:
-    """Discover all valid scout overview OME-Zarr stores under ``roots``."""
+    """Discover all valid scout overview OME-Zarr stores and active live snapshots under ``roots``."""
     runs: list[ScoutRunInfo] = []
+    seen_names: set[str] = set()
     used_ids: dict[str, int] = {}
+
+    # Live snapshots appear first and shadow any matching final store until removed.
+    for live_json in _candidate_live_jsons(roots):
+        zarr_equiv = live_json.with_name(live_json.name.removesuffix(".live.json") + ".ome.zarr")
+        raw_name = _scout_display_name(zarr_equiv)
+        base_id = raw_name.replace("/", "__")
+        count = used_ids.get(base_id, 0)
+        used_ids[base_id] = count + 1
+        run_id = base_id if count == 0 else f"{base_id}-{count + 1}"
+        if (info := _read_live_scout_run(live_json, run_id)) is not None:
+            info.name = raw_name
+            seen_names.add(raw_name)
+            runs.append(info)
+
     for zarr_dir in _candidate_scout_dirs(roots):
         raw_name = _scout_display_name(zarr_dir)
+        if raw_name in seen_names:
+            continue
         base_id = raw_name.replace("/", "__")
         count = used_ids.get(base_id, 0)
         used_ids[base_id] = count + 1
@@ -145,6 +241,14 @@ def discover_scouts(roots: list[Path]) -> list[ScoutRunInfo]:
             info.name = raw_name
             runs.append(info)
     return runs
+
+
+def find_scout_live_npy(roots: list[Path], run_id: str) -> Path | None:
+    """Resolve an active live ``run_id`` to its `.live.npy` snapshot file, or None."""
+    for info in discover_scouts(roots):
+        if info.id == run_id and info.live:
+            return Path(info.path)
+    return None
 
 
 def find_scout_path(roots: list[Path], run_id: str) -> Path | None:
@@ -232,6 +336,38 @@ def render_array_png(
     return buf.tobytes()
 
 
+def _load_scout_preview_cached(
+    zarr_dir: Path,
+    *,
+    z_mode: ZProjectionMode = "mean",
+    z_idx: int = 0,
+    max_dim: int = 2048,
+) -> np.ndarray:
+    """Return a cached downsampled 2D float32 projection so slider drags skip 100+ MB Zarr reloads."""
+    arr_meta = zarr_dir / "0" / "zarr.json"
+    mtime_ns = arr_meta.stat().st_mtime_ns if arr_meta.is_file() else 0
+    key = (str(zarr_dir.resolve()), mtime_ns, z_mode, z_idx, max_dim)
+    with _SCOUT_PREVIEW_CACHE_LOCK:
+        cached = _SCOUT_PREVIEW_CACHE.get(key)
+        if cached is not None:
+            _SCOUT_PREVIEW_CACHE.move_to_end(key)
+            return cached
+    proj = _project_scout(zarr_dir, z_mode=z_mode, z_idx=z_idx)
+    h, w = proj.shape
+    if max_dim > 0 and max(h, w) > max_dim:
+        scale_factor = max_dim / float(max(h, w))
+        new_w = max(1, round(w * scale_factor))
+        new_h = max(1, round(h * scale_factor))
+        proj = cv2.resize(proj, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    if max_dim > 0:
+        with _SCOUT_PREVIEW_CACHE_LOCK:
+            _SCOUT_PREVIEW_CACHE[key] = proj
+            _SCOUT_PREVIEW_CACHE.move_to_end(key)
+            while len(_SCOUT_PREVIEW_CACHE) > _SCOUT_PREVIEW_CACHE_MAX:
+                _SCOUT_PREVIEW_CACHE.popitem(last=False)
+    return proj
+
+
 def render_scout_png(
     zarr_dir: Path,
     *,
@@ -242,8 +378,8 @@ def render_scout_png(
     vmax: float = 255.0,
 ) -> bytes:
     """Project a `(1, Z, Y, X)` scout OME-Zarr to 2D, downsample to ``max_dim``, and encode PNG."""
-    proj = _project_scout(zarr_dir, z_mode=z_mode, z_idx=z_idx)
-    return render_array_png(proj, max_dim=max_dim, vmin=vmin, vmax=vmax)
+    proj = _load_scout_preview_cached(zarr_dir, z_mode=z_mode, z_idx=z_idx, max_dim=max_dim)
+    return render_array_png(proj, max_dim=0, vmin=vmin, vmax=vmax)
 
 
 def compute_tissue_confidence(proj: np.ndarray) -> np.ndarray:

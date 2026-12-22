@@ -22,6 +22,8 @@
     translation: [number, number, number, number];
     bounds: { x: number; y: number; width: number; height: number };
     z_positions: number[];
+    dtype?: string;
+    live?: boolean;
   }
 
   type ZMode = 'mean' | 'max' | 'slice';
@@ -55,11 +57,19 @@
   let loading = $state(false);
   let error = $state<string | null>(null);
 
+  const CONTRAST_EXP = Math.log(0.1) / Math.log(0.5); // s=0.5 maps to 0.1 (bottom 10% across bottom 50% of slider)
+  const sliderToNorm = (s: number) => Math.pow(Math.max(0, Math.min(1, s)), CONTRAST_EXP);
+  const normToSlider = (u: number) => Math.pow(Math.max(0, Math.min(1, u)), 1 / CONTRAST_EXP);
+
   let zMode = $state<ZMode>('mean');
   let zIdx = $state(0);
   let maxDim = $state(2048);
-  let vmin = $state(19);
-  let vmax = $state(60);
+  let vminSlider = $state(0.0);
+  let vmaxSlider = $state(1.0);
+  const activeRun = $derived(runs.find((r) => r.id === (selectedIds[0] ?? runs[0]?.id)) ?? null);
+  const bitMax = $derived(activeRun?.dtype?.includes('16') ? 65535 : 255);
+  const vmin = $derived(sliderToNorm(vminSlider) * bitMax);
+  const vmax = $derived(sliderToNorm(vmaxSlider) * bitMax);
   let opacity = $state(0.85);
   let showHeatmap = $state(false);
   let showRoi = $state(true);
@@ -88,6 +98,82 @@
   let xMaxMm = $state(130);
   let yMinMm = $state(20);
   let yMaxMm = $state(82);
+
+  let hiddenIds = $state<string[]>(
+    typeof localStorage !== 'undefined'
+      ? JSON.parse(localStorage.getItem(`voxel.scout.hidden.${stationId}`) ?? '[]')
+      : []
+  );
+  const visibleRuns = $derived(runs.filter((r) => !hiddenIds.includes(r.id)));
+
+  function persistHidden(next: string[]) {
+    hiddenIds = next;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(`voxel.scout.hidden.${stationId}`, JSON.stringify(next));
+    }
+  }
+
+  function hideRun(id: string) {
+    selectedIds = selectedIds.filter((s) => s !== id);
+    if (!hiddenIds.includes(id)) persistHidden([...hiddenIds, id]);
+  }
+
+  function clearAllRuns() {
+    selectedIds = [];
+    const next = [...new Set([...hiddenIds, ...runs.map((r) => r.id)])];
+    persistHidden(next);
+  }
+
+  function restoreHiddenRuns() {
+    persistHidden([]);
+  }
+
+  let browseOpen = $state(false);
+  let browseDir = $state<string>('');
+  let browseParent = $state<string | null>(null);
+  let browseFolders = $state<string[]>([]);
+  let browseZarrs = $state<string[]>([]);
+  let browseError = $state<string | null>(null);
+  let customZarrPath = $state('');
+
+  async function loadBrowse(dir?: string) {
+    browseError = null;
+    try {
+      const q = dir ? `?dir=${encodeURIComponent(dir)}` : '';
+      const res = await fetch(`/api/stations/${encodeURIComponent(stationId)}/scouts/browse${q}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      browseDir = data.dir;
+      browseParent = data.parent;
+      browseFolders = data.folders;
+      browseZarrs = data.zarrs;
+      customZarrPath = data.dir;
+    } catch (e) {
+      browseError = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  async function openZarrPath(path: string) {
+    browseError = null;
+    try {
+      const res = await fetch(`/api/stations/${encodeURIComponent(stationId)}/scouts/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path })
+      });
+      if (!res.ok) {
+        const msg = await res.json().catch(() => ({}));
+        throw new Error(msg.detail ?? `HTTP ${res.status}`);
+      }
+      const info: ScoutRunInfo = await res.json();
+      if (hiddenIds.includes(info.id)) persistHidden(hiddenIds.filter((id) => id !== info.id));
+      await loadRuns();
+      if (!selectedIds.includes(info.id)) selectedIds = [info.id, ...selectedIds];
+      browseOpen = false;
+    } catch (e) {
+      browseError = e instanceof Error ? e.message : String(e);
+    }
+  }
   let scoutRunning = $state(false);
   let scoutProgress = $state('');
   let activeRunId = $state<string | null>(null);
@@ -250,23 +336,56 @@
 
   const OVERLAY_COLORS = ['#38bdf8', '#f472b6', '#34d399', '#fbbf24', '#a78bfa'];
 
-  async function loadRuns() {
-    loading = true;
-    error = null;
+  let knownLiveIds = new Set<string>();
+  const lastLiveMtime: Record<string, string> = {};
+
+  async function loadRuns(quiet = false) {
+    if (!quiet) {
+      loading = true;
+      error = null;
+    }
     try {
       const res = await fetch(`/api/stations/${encodeURIComponent(stationId)}/scouts`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        if (!quiet) throw new Error(`HTTP ${res.status}`);
+        return;
+      }
       const list: ScoutRunInfo[] = await res.json();
       runs = list;
+      const liveNow = list.filter((r) => r.live);
+      let shouldTick = false;
+      let shouldAutoContrast = false;
+      for (const r of liveNow) {
+        if (!knownLiveIds.has(r.id)) {
+          // Auto-select newly started live 2D overview so it appears immediately on the stage map.
+          if (hiddenIds.includes(r.id)) persistHidden(hiddenIds.filter((id) => id !== r.id));
+          if (!selectedIds.includes(r.id)) selectedIds = [r.id, ...selectedIds];
+          shouldTick = true;
+          shouldAutoContrast = true;
+        } else if (lastLiveMtime[r.id] !== r.modified_at) {
+          shouldTick = true;
+        }
+        lastLiveMtime[r.id] = r.modified_at;
+      }
+      for (const oldId of knownLiveIds) {
+        if (!liveNow.some((r) => r.id === oldId)) {
+          // Transitioned from live snapshot to final full-res OME-Zarr: reload once.
+          delete lastLiveMtime[oldId];
+          shouldTick = true;
+        }
+      }
+      knownLiveIds = new Set(liveNow.map((r) => r.id));
       if (selectedIds.length === 0 && list.length > 0) {
         selectedIds = [list[0].id];
       } else {
         selectedIds = selectedIds.filter((id) => list.some((r) => r.id === id));
       }
+      if (shouldAutoContrast) void autoContrast();
+      if (shouldTick) liveTick += 1;
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      if (!quiet) error = e instanceof Error ? e.message : String(e);
     } finally {
-      loading = false;
+      if (!quiet) loading = false;
     }
   }
 
@@ -280,8 +399,11 @@
       );
       if (!res.ok) return;
       const stats: { min: number; max: number; p1: number; p99: number } = await res.json();
-      vmin = Math.round(stats.p1 * 4) / 4;
-      vmax = Math.max(vmin + 0.5, Math.round(stats.p99 * 4) / 4);
+      const maxScale = bitMax;
+      const uMin = Math.max(0, Math.min(1, stats.min / maxScale));
+      const uMax = Math.max(uMin + 1 / maxScale, Math.min(1, stats.p99 / maxScale));
+      vminSlider = normToSlider(uMin);
+      vmaxSlider = normToSlider(uMax);
     } catch {
       // ignore transient errors
     }
@@ -413,7 +535,7 @@
   });
 
   $effect(() => {
-    const ids = selectedIds;
+    const ids = [...selectedIds];
     const mode = zMode;
     const zi = zIdx;
     const md = maxDim;
@@ -422,48 +544,51 @@
     const sid = stationId;
     const _tick = liveTick;
 
-    for (const id of ids) {
-      const params = new URLSearchParams({
-        z_mode: mode,
-        z_idx: String(zi),
-        max_dim: String(md),
-        vmin: String(lo),
-        vmax: String(hi),
-        t: String(_tick)
-      });
-      const seq = (imageSeq[id] ?? 0) + 1;
-      imageSeq[id] = seq;
-      const url = `/api/stations/${encodeURIComponent(sid)}/scouts/${encodeURIComponent(id)}/image?${params}`;
-      const el = new globalThis.Image();
-      el.crossOrigin = 'anonymous';
-      el.onload = () => {
-        if (imageSeq[id] !== seq) return;
-        const prevRev = images[id]?.rev ?? 0;
-        images = { ...images, [id]: { img: el, rev: prevRev + 1 } };
-      };
-      el.src = url;
-
-      if (showHeatmap) {
-        const hmSeq = (heatmapSeq[id] ?? 0) + 1;
-        heatmapSeq[id] = hmSeq;
-        const hmParams = new URLSearchParams({
+    const timer = setTimeout(() => {
+      for (const id of ids) {
+        const params = new URLSearchParams({
           z_mode: mode,
           z_idx: String(zi),
-          confidence: String(confidence),
           max_dim: String(md),
+          vmin: String(lo),
+          vmax: String(hi),
           t: String(_tick)
         });
-        const hmUrl = `/api/stations/${encodeURIComponent(sid)}/scouts/${encodeURIComponent(id)}/heatmap?${hmParams}`;
-        const hmEl = new globalThis.Image();
-        hmEl.crossOrigin = 'anonymous';
-        hmEl.onload = () => {
-          if (heatmapSeq[id] !== hmSeq) return;
-          const prevRev = heatmapImages[id]?.rev ?? 0;
-          heatmapImages = { ...heatmapImages, [id]: { img: hmEl, rev: prevRev + 1 } };
+        const seq = (imageSeq[id] ?? 0) + 1;
+        imageSeq[id] = seq;
+        const url = `/api/stations/${encodeURIComponent(sid)}/scouts/${encodeURIComponent(id)}/image?${params}`;
+        const el = new globalThis.Image();
+        el.crossOrigin = 'anonymous';
+        el.onload = () => {
+          if (imageSeq[id] !== seq) return;
+          const prevRev = images[id]?.rev ?? 0;
+          images = { ...images, [id]: { img: el, rev: prevRev + 1 } };
         };
-        hmEl.src = hmUrl;
+        el.src = url;
+
+        if (showHeatmap) {
+          const hmSeq = (heatmapSeq[id] ?? 0) + 1;
+          heatmapSeq[id] = hmSeq;
+          const hmParams = new URLSearchParams({
+            z_mode: mode,
+            z_idx: String(zi),
+            confidence: String(confidence),
+            max_dim: String(md),
+            t: String(_tick)
+          });
+          const hmUrl = `/api/stations/${encodeURIComponent(sid)}/scouts/${encodeURIComponent(id)}/heatmap?${hmParams}`;
+          const hmEl = new globalThis.Image();
+          hmEl.crossOrigin = 'anonymous';
+          hmEl.onload = () => {
+            if (heatmapSeq[id] !== hmSeq) return;
+            const prevRev = heatmapImages[id]?.rev ?? 0;
+            heatmapImages = { ...heatmapImages, [id]: { img: hmEl, rev: prevRev + 1 } };
+          };
+          hmEl.src = hmUrl;
+        }
       }
-    }
+    }, 60);
+    return () => clearTimeout(timer);
   });
 
   let roiSeq = 0;
@@ -517,6 +642,20 @@
   onMount(() => {
     void loadRuns();
     void loadSavedRoi();
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const tick = async () => {
+      if (cancelled) return;
+      await loadRuns(true);
+      if (cancelled) return;
+      const delay = runs.some((r) => r.live) ? 1000 : 2500;
+      timer = setTimeout(() => void tick(), delay);
+    };
+    timer = setTimeout(() => void tick(), 2500);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
   });
 </script>
 
@@ -701,41 +840,27 @@
         <input
           type="range"
           min="0"
-          max="254"
-          step="0.25"
-          bind:value={vmin}
+          max="1"
+          step="0.0005"
+          bind:value={vminSlider}
           class="accent-primary w-20"
-          title="Black level"
+          title={`Black level (nonlinear: bottom 10% across 50% of slider, 0–${bitMax})`}
         />
-        <input
-          type="number"
-          min="0"
-          max="254"
-          step="0.25"
-          bind:value={vmin}
-          class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
-        />
+        <span class="w-12 text-right font-mono text-xs text-fg">{Math.round(vmin)}</span>
       </label>
 
       <label class="flex items-center gap-1 text-fg-muted">
         Max:
         <input
           type="range"
-          min="0.5"
-          max="255"
-          step="0.25"
-          bind:value={vmax}
+          min="0"
+          max="1"
+          step="0.0005"
+          bind:value={vmaxSlider}
           class="accent-primary w-20"
-          title="White level"
+          title={`White level (nonlinear: bottom 10% across 50% of slider, 0–${bitMax})`}
         />
-        <input
-          type="number"
-          min="0.5"
-          max="255"
-          step="0.25"
-          bind:value={vmax}
-          class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
-        />
+        <span class="w-12 text-right font-mono text-xs text-fg">{Math.round(vmax)}</span>
       </label>
 
       <Button
@@ -895,9 +1020,130 @@
     </div>
   </div>
 
-  <div class="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[220px_minmax(0,1fr)]">
+  <div class="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[240px_minmax(0,1fr)]">
     <div class="flex flex-col gap-1.5 overflow-y-auto border-b border-line-faint p-2 md:border-r md:border-b-0">
-      <div class="text-xs font-medium text-fg-muted">Scout Runs ({runs.length})</div>
+      <div class="flex items-center justify-between gap-1">
+        <span class="text-xs font-medium text-fg-muted">Scout Runs ({visibleRuns.length})</span>
+        <div class="flex items-center gap-1">
+          <Button
+            variant="quiet"
+            size="xs"
+            onclick={() => {
+              browseOpen = !browseOpen;
+              if (browseOpen && !browseDir) void loadBrowse();
+            }}
+            title="Open an .ome.zarr overview from server file browser"
+          >
+            Open…
+          </Button>
+          {#if visibleRuns.length > 0}
+            <Button variant="quiet" size="xs" onclick={clearAllRuns} title="Clear all items from this list">
+              Clear
+            </Button>
+          {/if}
+          {#if hiddenIds.length > 0}
+            <Button
+              variant="quiet"
+              size="xs"
+              onclick={restoreHiddenRuns}
+              title={`Restore ${hiddenIds.length} cleared item(s)`}
+            >
+              +{hiddenIds.length}
+            </Button>
+          {/if}
+        </div>
+      </div>
+      {#if browseOpen}
+        <div
+          class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Open overview OME-Zarr"
+          tabindex="-1"
+          onclick={(e) => {
+            if (e.target === e.currentTarget) browseOpen = false;
+          }}
+          onkeydown={(e) => {
+            if (e.key === 'Escape') browseOpen = false;
+          }}
+        >
+          <div
+            class="bg-panel flex max-h-[80vh] w-full max-w-3xl flex-col gap-3 frame-dialog rounded-lg border border-line p-4"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <h3 class="text-sm font-medium text-fg">Open OME-Zarr</h3>
+              <Button variant="quiet" size="xs" onclick={() => (browseOpen = false)}>Close</Button>
+            </div>
+            <div class="flex items-center gap-2">
+              {#if browseParent}
+                <Button variant="outline" size="xs" onclick={() => void loadBrowse(browseParent!)}>Up</Button>
+              {/if}
+              <input
+                type="text"
+                bind:value={customZarrPath}
+                placeholder="/data/.../*.ome.zarr"
+                onkeydown={(e) => {
+                  if (e.key === 'Enter') {
+                    if (customZarrPath.endsWith('.ome.zarr')) void openZarrPath(customZarrPath);
+                    else void loadBrowse(customZarrPath);
+                  }
+                }}
+                class="min-w-0 flex-1 rounded border border-line bg-canvas px-2 py-1 font-mono text-xs text-fg"
+              />
+              <Button
+                variant="outline"
+                size="xs"
+                onclick={() => {
+                  if (customZarrPath.endsWith('.ome.zarr')) void openZarrPath(customZarrPath);
+                  else void loadBrowse(customZarrPath);
+                }}
+              >
+                Go
+              </Button>
+            </div>
+            <div class="font-mono text-[11px] break-all text-fg-muted">{browseDir}</div>
+            {#if browseError}
+              <div class="text-xs text-danger">{browseError}</div>
+            {/if}
+            <div
+              class="min-h-48 flex-1 overflow-y-auto rounded border border-line-faint bg-canvas p-1 font-mono text-xs"
+            >
+              {#if browseParent}
+                <button
+                  type="button"
+                  class="block w-full rounded px-2 py-1 text-left text-fg-muted hover:bg-element-hover"
+                  onclick={() => void loadBrowse(browseParent!)}
+                >
+                  ..
+                </button>
+              {/if}
+              {#each browseZarrs as zp (zp)}
+                <button
+                  type="button"
+                  class="block w-full rounded px-2 py-1 text-left break-all text-emerald-400 hover:bg-element-hover"
+                  title={zp}
+                  onclick={() => void openZarrPath(zp)}
+                >
+                  {zp.split('/').pop()}
+                </button>
+              {/each}
+              {#each browseFolders as fp (fp)}
+                <button
+                  type="button"
+                  class="block w-full rounded px-2 py-1 text-left break-all text-fg hover:bg-element-hover"
+                  title={fp}
+                  onclick={() => void loadBrowse(fp)}
+                >
+                  {fp.split('/').pop()}/
+                </button>
+              {/each}
+              {#if !browseParent && browseZarrs.length === 0 && browseFolders.length === 0}
+                <div class="px-2 py-4 text-center text-fg-muted">Empty directory</div>
+              {/if}
+            </div>
+          </div>
+        </div>
+      {/if}
       {#if error}
         <div class="text-xs text-danger">Failed to load: {error}</div>
       {:else if scoutWarnings.length > 0}
@@ -909,27 +1155,43 @@
           {/each}
         </div>
       {/if}
-      {#if !error && runs.length === 0}
+      {#if !error && visibleRuns.length === 0}
         <div class="text-xs text-fg-muted">
-          No scout OME-Zarr runs found yet. Run <code class="font-mono">vxl scout</code> to create one.
+          No overview images shown. Use <strong>Open…</strong> or run Scout/Overview.
         </div>
       {:else}
-        {#each runs as run, idx (run.id)}
+        {#each visibleRuns as run, idx (run.id)}
           {@const checked = selectedIds.includes(run.id)}
           {@const swatch = OVERLAY_COLORS[idx % OVERLAY_COLORS.length]}
-          <label
-            class="flex cursor-pointer items-start gap-2 rounded px-1.5 py-1 text-xs hover:bg-element-hover"
-            title={run.path}
-          >
-            <input type="checkbox" {checked} onchange={() => toggleRun(run.id)} class="accent-primary mt-0.5" />
-            <span class="mt-1 size-2 shrink-0 rounded-full" style:background={swatch}></span>
-            <span class="min-w-0 flex-1">
-              <span class="block truncate font-medium text-fg">{run.name}</span>
-              <span class="block font-mono text-[11px] text-fg-muted">
-                {run.shape[1]}Z × {run.shape[2]}Y × {run.shape[3]}X · Z {fmtZSummary(run.z_positions)}
+          <div class="flex items-start gap-1 rounded px-1.5 py-1 text-xs hover:bg-element-hover" title={run.path}>
+            <label class="flex min-w-0 flex-1 cursor-pointer items-start gap-2">
+              <input type="checkbox" {checked} onchange={() => toggleRun(run.id)} class="accent-primary mt-0.5" />
+              <span class="mt-1 size-2 shrink-0 rounded-full" style:background={swatch}></span>
+              <span class="min-w-0 flex-1">
+                <span class="flex items-center gap-1.5 font-medium text-fg">
+                  <span class="truncate">{run.name}</span>
+                  {#if run.live}
+                    <span
+                      class="shrink-0 rounded bg-emerald-500/20 px-1 py-px text-[9px] font-semibold text-emerald-400"
+                    >
+                      LIVE
+                    </span>
+                  {/if}
+                </span>
+                <span class="block font-mono text-[11px] text-fg-muted">
+                  {run.shape[1]}Z × {run.shape[2]}Y × {run.shape[3]}X · Z {fmtZSummary(run.z_positions)}
+                </span>
               </span>
-            </span>
-          </label>
+            </label>
+            <button
+              type="button"
+              class="shrink-0 rounded px-1 text-fg-muted hover:bg-element-selected hover:text-fg"
+              title="Remove from list"
+              onclick={() => hideRun(run.id)}
+            >
+              ×
+            </button>
+          </div>
         {/each}
       {/if}
     </div>
@@ -974,6 +1236,7 @@
         <RoiOverlay
           strips={roiPreview?.strips ?? []}
           {bounds}
+          yFovUm={fov?.height ?? 624}
           visible={showRoi && !scoutRunning}
           {brushMode}
           brushRadiusUm={brushSizeMm * 500}

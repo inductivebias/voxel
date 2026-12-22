@@ -122,7 +122,10 @@
   function updateScan(patch: Partial<LineScan>, context: EditContext = {}): void {
     if (!task?.scan) return;
     const scan = { ...task.scan, ...patch };
-    if ('start' in patch || 'end' in patch || 'spacing' in patch) {
+    if (scan.overview && 'overview_pixel_x_um' in patch && patch.overview_pixel_x_um != null) {
+      scan.spacing = patch.overview_pixel_x_um;
+    }
+    if ('start' in patch || 'end' in patch || 'spacing' in patch || (scan.overview && 'overview_pixel_x_um' in patch)) {
       scan.end = roundScanEnd(scan.start, scan.end, scan.spacing);
     }
     patchTask({ scan }, context);
@@ -400,7 +403,16 @@
   {#if task?.scan}
     {@const scan = task.scan}
     {@const planes = Math.round((scan.end - scan.start) / scan.spacing)}
-    {@const duration = (scan.end - scan.start) / speed}
+    {@const dist = Math.abs(scan.end - scan.start)}
+    {@const ovAccel = 6000}
+    {@const dRamp = (speed * speed) / ovAccel}
+    {@const duration = scan.overview
+      ? dist >= dRamp
+        ? (dist - dRamp) / speed + (2 * speed) / ovAccel
+        : 2 * Math.sqrt(dist / ovAccel)
+      : dist / speed}
+    {@const yStepTime = scan.overview && scan.y_stack ? Math.abs(scan.y_stack.step) / 3000 + 0.3 : 0}
+    {@const totalEst = duration * sweepCount * planeCount + Math.max(0, sweepCount - 1) * yStepTime}
     <div class="text-sm text-fg-muted">
       <p class="font-medium text-fg">{profileLabel(profileId)}</p>
       <ul class="mt-1 list-disc space-y-0.5 pl-5 tabular-nums">
@@ -434,7 +446,11 @@
             Total {free ? 'planes' : 'frames per camera'}: {(planes * sweepCount * planeCount).toLocaleString()}
           </li>
           <li>
-            Total sweep time: {(duration * sweepCount * planeCount).toFixed(1)} s, plus return travel and Y/Z positioning
+            {#if scan.overview}
+              Estimated total time: {totalEst.toFixed(1)} s ({duration.toFixed(1)} s/sweep incl. ramps + Y steps)
+            {:else}
+              Total sweep time: {(duration * sweepCount * planeCount).toFixed(1)} s, plus return travel and Y/Z positioning
+            {/if}
           </li>
         {/if}
         <li>
@@ -507,7 +523,16 @@
   {@const stage = instrument.stage}
   <div class="flex page-body flex-col gap-4 pb-0!">
     {#if task.scan}
-      <Section heading={task.scan.z_stack ? 'XYZ-Scan' : task.scan.y_stack ? 'XY-Scan' : 'X-Scan'} variant="bordered">
+      <Section
+        heading={task.scan.overview
+          ? '2D overview'
+          : task.scan.z_stack
+            ? 'XYZ-Scan'
+            : task.scan.y_stack
+              ? 'XY-Scan'
+              : 'X-Scan'}
+        variant="bordered"
+      >
         <div class="flex flex-col gap-3">
           <FieldRow label="Axis">
             <Select
@@ -538,56 +563,156 @@
               {disabled}
             />
           </FieldRow>
-          <p class="text-xs text-fg-muted">End rounds up to the next full sampling step from Start.</p>
-          <FieldRow label="Sampling">
-            <NumberBox
-              value={task.scan.spacing}
-              min={0.001}
-              step={0.001}
-              bigStep={0.1}
-              suffix="µm"
-              aria-label="Sampling distance in micrometres"
-              onEditStart={() => instrument.edits.hold()}
-              onChange={(spacing, edit) => updateScan({ spacing }, edit)}
-              {disabled}
-            />
-          </FieldRow>
-          {#each cameraIds as cameraId, camIndex (cameraId)}
-            {@const sampling = cameraSampling(cameraId)}
-            <FieldRow label={`${displayName(cameraId)} YZ`}>
-              {#each ['y', 'z'] as const as axis (axis)}
-                <NumberBox
-                  value={sampling?.[axis]}
-                  min={0.001}
-                  step={0.001}
-                  bigStep={0.01}
-                  prefix={axis.toUpperCase()}
-                  suffix="µm"
-                  aria-label={`${displayName(cameraId)} ${axis.toUpperCase()} sampling in micrometres`}
-                  onEditStart={() => instrument.edits.hold()}
-                  onChange={(value, edit) => updateCameraSampling(cameraId, camIndex, { [axis]: value }, edit)}
-                  {disabled}
-                />
-              {/each}
-            </FieldRow>
-          {/each}
-          {#if freeRun}
-            <FieldRow label="Dwell time">
+          <p class="text-xs text-fg-muted">
+            {task.scan.overview
+              ? 'End rounds up to the next full output X pixel from Start.'
+              : 'End rounds up to the next full sampling step from Start.'}
+          </p>
+          {#if !task.scan.overview}
+            <FieldRow label="Sampling">
               <NumberBox
-                value={task.scan.dwell_time_ms ?? undefined}
+                value={task.scan.spacing}
                 min={0.001}
                 step={0.001}
-                bigStep={1}
-                suffix="ms"
-                aria-label="Dwell time per plane in milliseconds"
+                bigStep={0.1}
+                suffix="µm"
+                aria-label="Sampling distance in micrometres"
                 onEditStart={() => instrument.edits.hold()}
-                onChange={(dwell_time_ms, edit) => updateScan({ dwell_time_ms }, edit)}
+                onChange={(spacing, edit) => updateScan({ spacing }, edit)}
                 {disabled}
               />
             </FieldRow>
+          {/if}
+          {#if task.scan.overview}
+            {@const ovCamId = cameraIds[0]}
+            {@const ovCam = ovCamId ? instrument.cameras.get(ovCamId) : undefined}
+            {@const ovMag = ovCamId ? instrument.hal.detection[ovCamId]?.magnification : undefined}
+            {@const ovPx = ovCam?.pixelSizeUm}
+            {@const ovAxis = instrument.state.output.sheet_axis ?? 'y'}
+            {@const ovAngle = instrument.state.output.sheet_angle_deg ?? 62}
+            {@const nativeXUm =
+              ovPx && ovMag
+                ? Math.max(
+                    0.001,
+                    Math.round(
+                      ((ovAxis === 'y' ? ovPx.y : ovPx.x) / ovMag) *
+                        Math.abs(Math.cos((ovAngle * Math.PI) / 180)) *
+                        1000
+                    ) / 1000
+                  )
+                : null}
+            <FieldRow label="Output pixel">
+              <div class="flex min-w-0 items-center gap-1">
+                <NumberBox
+                  value={task.scan.overview_pixel_x_um ?? task.scan.overview_pixel_um ?? 10}
+                  min={0.001}
+                  step={0.001}
+                  bigStep={1}
+                  prefix="X"
+                  suffix="µm"
+                  aria-label="Overview 2D output X pixel size in micrometres"
+                  onEditStart={() => instrument.edits.hold()}
+                  onChange={(overview_pixel_x_um, edit) => updateScan({ overview_pixel_x_um }, edit)}
+                  {disabled}
+                />
+                {#if nativeXUm != null}
+                  <Button
+                    variant="quiet"
+                    size="xs"
+                    {disabled}
+                    title={`Set output X pixel to native projected pitch (${nativeXUm.toFixed(3)} µm)`}
+                    onclick={() => updateScan({ overview_pixel_x_um: nativeXUm })}
+                  >
+                    Native
+                  </Button>
+                {/if}
+              </div>
+              <NumberBox
+                value={task.scan.overview_pixel_y_um ?? task.scan.overview_pixel_um ?? 10}
+                min={0.001}
+                step={0.001}
+                bigStep={1}
+                prefix="Y"
+                suffix="µm"
+                aria-label="Overview 2D output Y pixel size in micrometres"
+                onEditStart={() => instrument.edits.hold()}
+                onChange={(overview_pixel_y_um, edit) => updateScan({ overview_pixel_y_um }, edit)}
+                {disabled}
+              />
+            </FieldRow>
+          {/if}
+          {#if !task.scan.overview}
+            {#each cameraIds as cameraId, camIndex (cameraId)}
+              {@const sampling = cameraSampling(cameraId)}
+              <FieldRow label={`${displayName(cameraId)} YZ`}>
+                {#each ['y', 'z'] as const as axis (axis)}
+                  <NumberBox
+                    value={sampling?.[axis]}
+                    min={0.001}
+                    step={0.001}
+                    bigStep={0.01}
+                    prefix={axis.toUpperCase()}
+                    suffix="µm"
+                    aria-label={`${displayName(cameraId)} ${axis.toUpperCase()} sampling in micrometres`}
+                    onEditStart={() => instrument.edits.hold()}
+                    onChange={(value, edit) => updateCameraSampling(cameraId, camIndex, { [axis]: value }, edit)}
+                    {disabled}
+                  />
+                {/each}
+              </FieldRow>
+            {/each}
+          {/if}
+          {#if freeRun}
+            {@const stepUm = task.scan.overview
+              ? (task.scan.overview_pixel_x_um ?? task.scan.overview_pixel_um ?? 10)
+              : task.scan.spacing}
+            {@const speedMmS = task.scan.dwell_time_ms ? stepUm / task.scan.dwell_time_ms : null}
+            {@const dwellDisabled = disabled || (!task.scan.overview && !instrument.state.output.live_resample)}
+            <FieldRow label="Dwell time">
+              <div class="grid grid-cols-2 items-center gap-2">
+                <div class={dwellDisabled ? 'opacity-50' : ''}>
+                  <NumberBox
+                    value={task.scan.dwell_time_ms ?? undefined}
+                    min={0.001}
+                    step={0.001}
+                    bigStep={1}
+                    suffix="ms"
+                    aria-label="Dwell time per plane in milliseconds"
+                    onEditStart={() => instrument.edits.hold()}
+                    onChange={(dwell_time_ms, edit) => updateScan({ dwell_time_ms }, edit)}
+                    disabled={dwellDisabled}
+                  />
+                </div>
+                <NumberBox
+                  value={speedMmS ?? undefined}
+                  min={0.001}
+                  step={0.1}
+                  bigStep={1}
+                  suffix="mm/s"
+                  aria-label="Target stage speed in millimeters per second"
+                  onEditStart={() => instrument.edits.hold()}
+                  onChange={(nextSpeedMmS, edit) => {
+                    if (nextSpeedMmS == null || !Number.isFinite(nextSpeedMmS) || nextSpeedMmS <= 0) return;
+                    const dwell_time_ms = Math.max(0.001, Math.round((stepUm / nextSpeedMmS) * 1000) / 1000);
+                    return updateScan({ dwell_time_ms }, edit);
+                  }}
+                  {disabled}
+                />
+              </div>
+            </FieldRow>
+            {#if speedMmS != null && speedMmS < 1}
+              <p class="text-xs text-warning">
+                Target stage speed is {speedMmS.toFixed(2)} mm/s ({(speedMmS * 1000).toFixed(0)} µm/s) — below 1 mm/s.
+              </p>
+            {/if}
             <p class="text-xs text-fg-muted">
               {#if task.scan.dwell_time_ms == null}
-                Required: free-run scans set the stage speed from the time to cross one sampling step.
+                Required: free-run scans set the stage speed from the time to cross one {task.scan.overview
+                  ? 'output X pixel'
+                  : 'sampling step'}.
+              {:else if task.scan.overview}
+                Time to cross one output X pixel; longer dwell gives each pixel more light. Stage speed = output pixel X
+                ÷ dwell.
               {:else}
                 Time to cross one sampling step; longer dwell gives each plane more light. Stage speed = sampling ÷
                 dwell.

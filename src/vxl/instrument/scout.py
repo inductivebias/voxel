@@ -46,6 +46,9 @@ class ScoutConfig:
     min_delta: float = 3.0
     min_run_length: int = 2
     y_fov_um: float = 624.0
+    x_step_um: float = 200.0
+    y_pixel_um: float | None = None
+    skip_snr: bool = False
 
 
 RowCallback = Callable[[int, int, float, float, list[ScoutSample]], None]
@@ -63,13 +66,16 @@ class LiveOverviewGrid:
         y_fov_um: float,
         y_step_um: float,
         x_step_um: float = 200.0,
+        y_pixel_um: float | None = None,
     ) -> None:
         self.x_lo, self.x_hi = x_range_um
         self.y_lo, self.y_hi = y_range_um
         self.y_fov_um = y_fov_um
         self.y_step_um = y_step_um
         self.x_step_um = x_step_um
-        self.ov_y_step = min(100.0, max(32.0, y_step_um / 16.0))
+        self.ov_y_step = (
+            float(y_pixel_um) if y_pixel_um is not None and y_pixel_um > 0 else min(100.0, max(32.0, y_step_um / 16.0))
+        )
         self.band_um = max(y_fov_um, y_step_um)
         self.n_y = max(1, math.ceil((self.y_hi - self.y_lo + self.band_um) / self.ov_y_step))
         self.n_x = max(1, math.ceil((self.x_hi - self.x_lo) / x_step_um))
@@ -108,6 +114,7 @@ def splat_strip_profiles(
     y_fov_um: float,
     y_step_um: float,
     x_step_um: float = 200.0,
+    y_pixel_um: float | None = None,
 ) -> tuple[np.ndarray, float]:
     """Splat 1D Stage-Y strip profiles into a 2D uint8 `(Y, X)` overview image and return `(grid_2d, y_step_out)`."""
     acc = LiveOverviewGrid(
@@ -116,6 +123,7 @@ def splat_strip_profiles(
         y_fov_um=y_fov_um,
         y_step_um=y_step_um,
         x_step_um=x_step_um,
+        y_pixel_um=y_pixel_um,
     )
     for sx, sy, prof in strip_profiles:
         acc.add_profile(sx, sy, prof)
@@ -187,7 +195,8 @@ def write_overview_omezarr(
     *,
     cfg: ScoutConfig,
     target: Path,
-    x_step_um: float = 200.0,
+    x_step_um: float | None = None,
+    y_pixel_um: float | None = None,
     strip_profiles: Sequence[tuple[float, float, np.ndarray]] | None = None,
 ) -> Path:
     """Write a 2D/3D OME-Zarr v3 overview with stage-um physical coordinates.
@@ -201,6 +210,8 @@ def write_overview_omezarr(
         target = target.with_name(f"{target.name}.ome.zarr")
     x_lo, x_hi = cfg.x_range_um
     y_lo, y_hi = cfg.y_range_um
+    eff_x_step = cfg.x_step_um if x_step_um is None else x_step_um
+    eff_y_pixel = cfg.y_pixel_um if y_pixel_um is None else y_pixel_um
 
     if strip_profiles:
         grid_2d, y_step_out = splat_strip_profiles(
@@ -209,14 +220,15 @@ def write_overview_omezarr(
             y_range_um=cfg.y_range_um,
             y_fov_um=cfg.y_fov_um,
             y_step_um=cfg.y_step_um,
-            x_step_um=x_step_um,
+            x_step_um=eff_x_step,
+            y_pixel_um=eff_y_pixel,
         )
         grid = grid_2d[None, None, :, :]
         z_step = cfg.y_fov_um
     else:
         n_z = max(1, len(cfg.z_positions_um))
         n_y = int(np.floor((y_hi - y_lo) / cfg.y_step_um + 1e-9)) + 1
-        n_x = max(1, math.ceil((x_hi - x_lo) / x_step_um))
+        n_x = max(1, math.ceil((x_hi - x_lo) / eff_x_step))
         z_step = abs(cfg.z_positions_um[1] - cfg.z_positions_um[0]) if n_z > 1 else 624.0
         y_step_out = cfg.y_step_um
 
@@ -227,7 +239,7 @@ def write_overview_omezarr(
             if not (0 <= iz < n_z):
                 continue
             iy = round((s.y_um - y_lo) / cfg.y_step_um)
-            ix = int((s.x_um - x_lo) / x_step_um)
+            ix = int((s.x_um - x_lo) / eff_x_step)
             if 0 <= iy < n_y and 0 <= ix < n_x:
                 val = max(0, min(255, round(s.p99)))
                 grid[0, iz, iy, ix] = max(int(grid[0, iz, iy, ix]), val)
@@ -263,7 +275,7 @@ def write_overview_omezarr(
         )
         if hits:
             with contextlib.suppress(ValueError):
-                env = build_envelope(hits, y_step_um=cfg.y_step_um, spacing_um=x_step_um)
+                env = build_envelope(hits, y_step_um=cfg.y_step_um, spacing_um=eff_x_step)
                 scout_attrs["envelope_y_um"] = [float(y) for y in env.y_positions_um]
                 scout_attrs["envelope_z_bounds_um"] = [[float(za), float(zb)] for za, zb in env.z_bounds_um]
                 scout_attrs["z_tilt_slope_xz"] = float(env.z_tilt_slope_xz)
@@ -298,7 +310,7 @@ def write_overview_omezarr(
                                         "input": {"path": "0"},
                                         "output": {"name": "physical"},
                                         "transformations": [
-                                            {"type": "scale", "scale": [1.0, z_step, y_step_out, x_step_um]},
+                                            {"type": "scale", "scale": [1.0, z_step, y_step_out, eff_x_step]},
                                             {
                                                 "type": "translation",
                                                 "translation": [0.0, z0, y_lo, x_lo],
@@ -328,7 +340,7 @@ async def run_continuous_scout(  # noqa: C901, PLR0915
     on_warning: Callable[[str], None] | None = None,
     cancel_event: asyncio.Event | None = None,
     strip_profiles_out: list[tuple[float, float, np.ndarray]] | None = None,
-) -> tuple[list[ScoutSample], TissueEnvelope]:
+) -> tuple[list[ScoutSample], TissueEnvelope | None]:
     """Sweep tissue gently with 3-axis motion limits, encoder polling, edge-following, and Z probing."""
     x_lo, x_hi = cfg.x_range_um
     y_lo, y_hi = cfg.y_range_um
@@ -350,7 +362,12 @@ async def run_continuous_scout(  # noqa: C901, PLR0915
     async def _on_frame(frame: Any) -> None:
         if active_mode is None:
             return
-        row_frames.append((time.monotonic(), _decode_frame(frame)))
+        arr = _decode_frame(frame)
+        if cfg.skip_snr and active_mode == "x" and arr.ndim == 2:
+            # Reduce to 1D immediately so we don't retain hundreds of 2D frames or run percentiles.
+            row_frames.append((time.monotonic(), np.max(arr, axis=0).astype(np.float32)))
+        else:
+            row_frames.append((time.monotonic(), arr))
 
     # Capture and enforce gentle motion envelope on ALL THREE axes BEFORE the first move.
     prev_x = await _capture_axis_motion(stage.x)
@@ -458,10 +475,15 @@ async def run_continuous_scout(  # noqa: C901, PLR0915
                 frac = max(0.0, min(1.0, (tf - t0) / span_t))
                 x_um = start_x + frac * (end_x - start_x)
             if x_lo <= x_um <= x_hi:
-                row_samples.append(summarize_scout_frame(arr, x_um=x_um, y_um=y_um, z_um=z_um))
-                if strip_profiles_out is not None and arr.ndim == 2:
-                    # MIP across Zarr y (Z_cam = axis 0) preserves bright tissue features on 1D Stage-Y profile.
-                    strip_profiles_out.append((x_um, y_um, np.max(arr, axis=0).astype(np.float32)))
+                if cfg.skip_snr:
+                    if strip_profiles_out is not None:
+                        prof = arr if arr.ndim == 1 else np.max(arr, axis=0).astype(np.float32)
+                        strip_profiles_out.append((x_um, y_um, prof))
+                else:
+                    row_samples.append(summarize_scout_frame(arr, x_um=x_um, y_um=y_um, z_um=z_um))
+                    if strip_profiles_out is not None and arr.ndim == 2:
+                        # MIP across Zarr y (Z_cam = axis 0) preserves bright tissue features on 1D Stage-Y profile.
+                        strip_profiles_out.append((x_um, y_um, np.max(arr, axis=0).astype(np.float32)))
         samples.extend(row_samples)
         sweep_count += 1
         if on_row is not None:
@@ -700,6 +722,9 @@ async def run_continuous_scout(  # noqa: C901, PLR0915
         await _set_axis_motion(
             stage.z, speed=prev_z.speed, acceleration=prev_z.acceleration, ramptime_ms=prev_z.ramptime_ms
         )
+
+    if cfg.skip_snr:
+        return samples, None
 
     detected = detect_tissue_samples(
         samples,

@@ -138,6 +138,7 @@ async def test_run_continuous_scout_serpentine_no_restart(tmp_path: Path) -> Non
     assert stage.x.speed == 5000.0  # restored
     assert rows_seen == [1, 2, 3]
     assert len(samples) == 30
+    assert env is not None
     assert env.y_positions_um == (20000.0, 23000.0, 26000.0)
 
     out_zarr = write_overview_omezarr(samples, cfg=cfg, target=tmp_path / "overview", x_step_um=1000.0)

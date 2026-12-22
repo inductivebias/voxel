@@ -119,6 +119,8 @@ async def _run_scout_async(
             strip_profiles_out=strip_profiles,
         )
         stdout.write(f"Collected {len(samples)} samples.\n")
+        if envelope is None:
+            raise RuntimeError("No tissue envelope detected during scout sweep.")
         stdout.write(format_envelope_ascii(envelope, x_box_um=cfg.x_range_um) + "\n")
 
         target_overview = overview_out

@@ -183,6 +183,18 @@ class LineScan(RecordModel):
     y_stack: YScanRows | None = None
     z_stack: ZScanPlanes | None = None
     strips: list[ScanStrip] | None = None
+    overview: bool = False
+    overview_pixel_um: float = Field(default=10.0, gt=0, allow_inf_nan=False)
+    overview_pixel_x_um: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    overview_pixel_y_um: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+    @property
+    def resolved_overview_pixel_xy(self) -> tuple[float, float]:
+        """Return `(pixel_x_um, pixel_y_um)` for 2D overview output."""
+        return (
+            float(self.overview_pixel_x_um if self.overview_pixel_x_um is not None else self.overview_pixel_um),
+            float(self.overview_pixel_y_um if self.overview_pixel_y_um is not None else self.overview_pixel_um),
+        )
 
     def resolve_camera_sampling_yz(self, camera_id: str) -> CameraSamplingYZ | None:
         """Return the configured (y, z) sampling in µm, or ``None`` to keep the magnification-derived size."""
