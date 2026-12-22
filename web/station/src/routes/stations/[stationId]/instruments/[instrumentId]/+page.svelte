@@ -706,7 +706,7 @@
       onclick={() => reportFailure(addOverview())}
       title="Fast 10 mm/s free-run XY overview sweep"
     >
-      <Plus class="size-3.5" /> Overview
+      <Plus class="size-3.5" /> 2D overview
     </Button>
     <Button variant="outline" disabled={!canAddArea} onclick={() => reportFailure(addArea())}>
       <Plus class="size-3.5" />
@@ -782,7 +782,7 @@
                   {/if}
                   <Badge>
                     {task.scan?.overview
-                      ? 'Overview'
+                      ? '2D overview'
                       : task.scan?.y_stack
                         ? 'XY-Scan'
                         : task.scan

@@ -8,13 +8,78 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import tensorstore as ts
 
 from vxl.devices.camera.base import TriggerMode
 from vxl.instrument.scout import _capture_axis_motion, _decode_frame, _set_axis_motion
+
+try:
+    from numba import cuda as _cuda
+
+    _HAS_CUDA = bool(_cuda.is_available() and len(_cuda.gpus) > 0)
+except Exception:
+    _cuda = None  # type: ignore[assignment]
+    _HAS_CUDA = False
+
+
+if _HAS_CUDA:
+
+    @_cuda.jit
+    def _splat_frame_2d_kernel(
+        frame: Any,
+        sum_grid: Any,
+        wgt_grid: Any,
+        c0: float,
+        r0: float,
+        base_xg: float,
+        base_yg: float,
+        dxg_dc: float,
+        dxg_dr: float,
+        dyg_dc: float,
+        dyg_dr: float,
+    ) -> None:
+        r, c = _cuda.grid(2)
+        h, w = frame.shape
+        if r >= h or c >= w:
+            return
+        dc = c - c0
+        dr = r - r0
+        xg = base_xg + dxg_dc * dc + dxg_dr * dr
+        yg = base_yg + dyg_dc * dc + dyg_dr * dr
+        ix0 = int(math.floor(xg))  # noqa: RUF046
+        iy0 = int(math.floor(yg))  # noqa: RUF046
+        fx = xg - ix0
+        fy = yg - iy0
+        val = float(frame[r, c])
+        ny, nx = sum_grid.shape
+
+        w00 = (1.0 - fy) * (1.0 - fx)
+        w01 = (1.0 - fy) * fx
+        w10 = fy * (1.0 - fx)
+        w11 = fy * fx
+
+        if 0 <= iy0 < ny and 0 <= ix0 < nx and w00 > 0.0:
+            _cuda.atomic.add(sum_grid, (iy0, ix0), val * w00)
+            _cuda.atomic.add(wgt_grid, (iy0, ix0), w00)
+        if 0 <= iy0 < ny and 0 <= ix0 + 1 < nx and w01 > 0.0:
+            _cuda.atomic.add(sum_grid, (iy0, ix0 + 1), val * w01)
+            _cuda.atomic.add(wgt_grid, (iy0, ix0 + 1), w01)
+        if 0 <= iy0 + 1 < ny and 0 <= ix0 < nx and w10 > 0.0:
+            _cuda.atomic.add(sum_grid, (iy0 + 1, ix0), val * w10)
+            _cuda.atomic.add(wgt_grid, (iy0 + 1, ix0), w10)
+        if 0 <= iy0 + 1 < ny and 0 <= ix0 + 1 < nx and w11 > 0.0:
+            _cuda.atomic.add(sum_grid, (iy0 + 1, ix0 + 1), val * w11)
+            _cuda.atomic.add(wgt_grid, (iy0 + 1, ix0 + 1), w11)
+
+
+@dataclass(frozen=True)
+class CameraOverviewGeometry:
+    """Optical sampling geometry of one camera for 2D overview projection."""
+
+    pixel_size_um: tuple[float, float]
 
 
 @dataclass(frozen=True)
@@ -30,14 +95,27 @@ class OverviewConfig:
     acceleration_um_s2: float = 6000.0
     ramptime_ms: float = 50.0
     pixel_um: float = 10.0
+    pixel_x_um: float | None = None
+    pixel_y_um: float | None = None
     y_fov_um: float = 624.0
+    sheet_angle_deg: float = 90.0
+    sheet_axis: Literal["x", "y"] = "y"
+    camera_geometry: Mapping[str, CameraOverviewGeometry] | None = None
+
+    @property
+    def resolved_pixel_xy(self) -> tuple[float, float]:
+        """Return `(pixel_x_um, pixel_y_um)` for the output 2D grid."""
+        return (
+            float(self.pixel_x_um if self.pixel_x_um is not None else self.pixel_um),
+            float(self.pixel_y_um if self.pixel_y_um is not None else self.pixel_um),
+        )
 
 
 OverviewRowCallback = Callable[[int, int, float], None]
 
 
 class _OverviewAccumulator:
-    """Physical `(Y, X)` accumulator at exact `pixel_um` resolution (leaves un-imaged gaps as 0)."""
+    """Single-pass GPU (with CPU fallback) bilinear splatting accumulator on a `(Y, X)` grid."""
 
     def __init__(
         self,
@@ -47,60 +125,131 @@ class _OverviewAccumulator:
         y_lo: float,
         y_hi: float,
         y_fov_um: float,
-        pixel_um: float,
+        pixel_x_um: float,
+        pixel_y_um: float,
+        sheet_angle_deg: float = 90.0,
+        sheet_axis: Literal["x", "y"] = "y",
+        geometry: CameraOverviewGeometry | None = None,
     ) -> None:
         self.x_lo = x_lo
         self.x_hi = x_hi
         self.y_lo = y_lo
         self.y_fov_um = y_fov_um
-        self.pixel_um = pixel_um
-        self.n_y = max(1, math.ceil((y_hi - y_lo) / pixel_um))
-        self.n_x = max(1, math.ceil((x_hi - x_lo) / pixel_um))
-        self.span_y = max(1, round(y_fov_um / pixel_um))
-        self._dst_u = np.linspace(0.0, 1.0, self.span_y)
-        self.sum_grid = np.zeros((self.n_y, self.n_x), dtype=np.float64)
-        self.cnt_grid = np.zeros((self.n_y, self.n_x), dtype=np.float64)
+        self.pixel_x_um = pixel_x_um
+        self.pixel_y_um = pixel_y_um
+        self.cos_theta = math.cos(math.radians(sheet_angle_deg))
+        self.sheet_axis = sheet_axis
+        self.geometry = geometry
+        self.n_y = max(1, math.ceil((y_hi - y_lo) / pixel_y_um))
+        self.n_x = max(1, math.ceil((x_hi - x_lo) / pixel_x_um))
+        self._use_gpu = _HAS_CUDA
+        if self._use_gpu:
+            self._d_sum = _cuda.to_device(np.zeros((self.n_y, self.n_x), dtype=np.float32))
+            self._d_wgt = _cuda.to_device(np.zeros((self.n_y, self.n_x), dtype=np.float32))
+            self._stream = _cuda.stream()
+        else:
+            self.sum_grid = np.zeros((self.n_y, self.n_x), dtype=np.float64)
+            self.cnt_grid = np.zeros((self.n_y, self.n_x), dtype=np.float64)
+
+    def _frame_affine(self, h: int, w: int) -> tuple[float, float, float, float, float, float]:
+        """Return `(c0, r0, dxg_dc, dxg_dr, dyg_dc, dyg_dr)` for a `(h, w)` camera frame."""
+        if self.geometry is not None:
+            dx_um, dy_um = self.geometry.pixel_size_um
+        elif self.sheet_axis == "y":
+            dx_um = self.y_fov_um / max(w, 1)
+            dy_um = dx_um
+        else:
+            dy_um = self.y_fov_um / max(h, 1)
+            dx_um = dy_um
+        c0 = 0.5 * (w - 1)
+        r0 = 0.5 * (h - 1)
+        if self.sheet_axis == "y":
+            # Camera rows (r) lie along the tilted light sheet -> stage X * cos(theta);
+            # camera cols (c) span stage Y.
+            return (c0, r0, 0.0, (dy_um * self.cos_theta) / self.pixel_x_um, dx_um / self.pixel_y_um, 0.0)
+        # Camera cols (c) lie along the tilted light sheet -> stage X * cos(theta);
+        # camera rows (r) span stage Y.
+        return (c0, r0, (dx_um * self.cos_theta) / self.pixel_x_um, 0.0, 0.0, dy_um / self.pixel_y_um)
 
     def add_strip(
         self,
         y_um: float,
-        start_x: float,
-        end_x: float,
         x_samples: Sequence[tuple[float, np.ndarray]],
     ) -> None:
-        """Bin and splat one sweep's `(x_um, prof_1d)` samples onto `[x_a, x_b]` × `[y_um - fov/2, y_um + fov/2]`."""
+        """Transform and bilinearly splat every `(r, c, t)` camera pixel onto the 2D `(Y, X)` grid."""
         if not x_samples:
             return
-        iy0 = round((y_um - 0.5 * self.y_fov_um - self.y_lo) / self.pixel_um)
-        src_start = max(0, -iy0)
-        dst_start = max(0, iy0)
-        dst_end = min(self.n_y, iy0 + self.span_y)
-        y_count = dst_end - dst_start
-        if y_count <= 0:
+        base_yg = (y_um - self.y_lo) / self.pixel_y_um
+        if self._use_gpu:
+            threads = (16, 16)
+            for x_um, frame in x_samples:
+                arr = np.ascontiguousarray(frame, dtype=np.float32)
+                if arr.ndim == 1:
+                    arr = arr[None, :]
+                h, w = arr.shape
+                if h == 0 or w == 0:
+                    continue
+                c0, r0, dxg_dc, dxg_dr, dyg_dc, dyg_dr = self._frame_affine(h, w)
+                base_xg = (x_um - self.x_lo) / self.pixel_x_um
+                blocks = ((h + threads[0] - 1) // threads[0], (w + threads[1] - 1) // threads[1])
+                d_frame = _cuda.to_device(arr, stream=self._stream)
+                _splat_frame_2d_kernel[blocks, threads, self._stream](
+                    d_frame,
+                    self._d_sum,
+                    self._d_wgt,
+                    c0,
+                    r0,
+                    base_xg,
+                    base_yg,
+                    dxg_dc,
+                    dxg_dr,
+                    dyg_dc,
+                    dyg_dr,
+                )
+            self._stream.synchronize()
             return
 
-        xs = [s[0] for s in x_samples]
-        n = len(xs)
-        for i, (x_um, prof) in enumerate(x_samples):
-            if prof.size == 0:
+        # CPU fallback (identical bilinear splat math)
+        for x_um, frame in x_samples:
+            arr = np.asarray(frame, dtype=np.float64)
+            if arr.ndim == 1:
+                arr = arr[None, :]
+            h, w = arr.shape
+            if h == 0 or w == 0:
                 continue
-            x_a = start_x if i == 0 else 0.5 * (xs[i - 1] + x_um)
-            x_b = end_x if i == n - 1 else 0.5 * (x_um + xs[i + 1])
-            lo_x, hi_x = min(x_a, x_b), max(x_a, x_b)
-            ix0 = max(0, int(math.floor((lo_x - self.x_lo) / self.pixel_um)))
-            ix1 = min(self.n_x, int(math.floor((hi_x - self.x_lo) / self.pixel_um)) + 1)
-            if ix1 <= ix0:
-                continue
-            binned_y = np.interp(self._dst_u, np.linspace(0.0, 1.0, prof.size), prof.astype(np.float64))
-            col = binned_y[src_start : src_start + y_count, None]
-            self.sum_grid[dst_start:dst_end, ix0:ix1] += col
-            self.cnt_grid[dst_start:dst_end, ix0:ix1] += 1.0
+            c0, r0, dxg_dc, dxg_dr, dyg_dc, dyg_dr = self._frame_affine(h, w)
+            base_xg = (x_um - self.x_lo) / self.pixel_x_um
+            rr, cc = np.meshgrid(np.arange(h, dtype=np.float64), np.arange(w, dtype=np.float64), indexing="ij")
+            dc = cc - c0
+            dr = rr - r0
+            xg = base_xg + dxg_dc * dc + dxg_dr * dr
+            yg = base_yg + dyg_dc * dc + dyg_dr * dr
+            ix0 = np.floor(xg).astype(np.int64)
+            iy0 = np.floor(yg).astype(np.int64)
+            fx = xg - ix0
+            fy = yg - iy0
+            for dy, wy in ((0, 1.0 - fy), (1, fy)):
+                iy = iy0 + dy
+                for dx, wx in ((0, 1.0 - fx), (1, fx)):
+                    ix = ix0 + dx
+                    wgt = wy * wx
+                    valid = (iy >= 0) & (iy < self.n_y) & (ix >= 0) & (ix < self.n_x) & (wgt > 0.0)
+                    if np.any(valid):
+                        np.add.at(self.sum_grid, (iy[valid], ix[valid]), arr[valid] * wgt[valid])
+                        np.add.at(self.cnt_grid, (iy[valid], ix[valid]), wgt[valid])
 
     def to_uint8(self) -> np.ndarray:
         """Return `(Y, X)` uint8 image; unobserved pixels remain 0."""
+        if self._use_gpu:
+            self._stream.synchronize()
+            sum_grid = self._d_sum.copy_to_host()
+            cnt_grid = self._d_wgt.copy_to_host()
+        else:
+            sum_grid = self.sum_grid
+            cnt_grid = self.cnt_grid
         out = np.zeros((self.n_y, self.n_x), dtype=np.float64)
-        mask = self.cnt_grid > 0
-        out[mask] = self.sum_grid[mask] / self.cnt_grid[mask]
+        mask = cnt_grid > 0
+        out[mask] = sum_grid[mask] / cnt_grid[mask]
         return np.clip(np.round(out), 0, 255).astype(np.uint8)
 
 
@@ -112,7 +261,8 @@ def _write_2d_overview_zarr(
     y_lo: float,
     z_um: float,
     z_step: float,
-    pixel_um: float,
+    pixel_x_um: float,
+    pixel_y_um: float,
 ) -> Path:
     """Write a 2D `(Y, X)` uint8 overview as a 4D `(1, 1, Y, X)` OME-Zarr v0.6 store."""
     if not target.name.endswith(".ome.zarr"):
@@ -163,7 +313,7 @@ def _write_2d_overview_zarr(
                                         "input": {"path": "0"},
                                         "output": {"name": "physical"},
                                         "transformations": [
-                                            {"type": "scale", "scale": [1.0, z_step, pixel_um, pixel_um]},
+                                            {"type": "scale", "scale": [1.0, z_step, pixel_y_um, pixel_x_um]},
                                             {"type": "translation", "translation": [0.0, z_um, y_lo, x_lo]},
                                         ],
                                     }
@@ -202,6 +352,7 @@ async def run_overview_pass(  # noqa: C901, PLR0915
     y_lo = min(cfg.y_positions_um) - 0.5 * cfg.y_fov_um
     y_hi = max(cfg.y_positions_um) + 0.5 * cfg.y_fov_um
 
+    px_x_um, px_y_um = cfg.resolved_pixel_xy
     grids: dict[str, _OverviewAccumulator] = {
         ch_id: _OverviewAccumulator(
             x_lo=x_lo,
@@ -209,13 +360,17 @@ async def run_overview_pass(  # noqa: C901, PLR0915
             y_lo=y_lo,
             y_hi=y_hi,
             y_fov_um=cfg.y_fov_um,
-            pixel_um=cfg.pixel_um,
+            pixel_x_um=px_x_um,
+            pixel_y_um=px_y_um,
+            sheet_angle_deg=cfg.sheet_angle_deg,
+            sheet_axis=cfg.sheet_axis,
+            geometry=cfg.camera_geometry.get(ch_id) if cfg.camera_geometry else None,
         )
         for ch_id in cameras
     }
 
     active = False
-    row_profiles: dict[str, list[tuple[float, np.ndarray]]] = {ch_id: [] for ch_id in cameras}
+    row_frames: dict[str, list[tuple[float, np.ndarray]]] = {ch_id: [] for ch_id in cameras}
     unsubscribes: list[Callable[[], None]] = []
 
     def _make_handler(ch_id: str) -> Callable[[Any], Any]:
@@ -223,8 +378,7 @@ async def run_overview_pass(  # noqa: C901, PLR0915
             if not active:
                 return
             arr = _decode_frame(frame)
-            prof = arr.astype(np.float32) if arr.ndim == 1 else np.max(arr, axis=0).astype(np.float32)
-            row_profiles[ch_id].append((time.monotonic(), prof))
+            row_frames[ch_id].append((time.monotonic(), arr))
 
         return _on_frame
 
@@ -280,7 +434,7 @@ async def run_overview_pass(  # noqa: C901, PLR0915
                 start_x, end_x = x_lo, x_hi
 
             await asyncio.gather(stage.y.move_abs(y_um, wait=True), stage.x.move_abs(start_x, wait=True))
-            for buf in row_profiles.values():
+            for buf in row_frames.values():
                 buf.clear()
 
             enc_t = [time.monotonic()]
@@ -300,17 +454,17 @@ async def run_overview_pass(  # noqa: C901, PLR0915
             t0, t1 = enc_t[0], enc_t[-1]
             span_t = max(t1 - t0, 1e-6)
             use_enc = len(enc_t) >= 4 and (enc_t[-2] > enc_t[0])
-            for ch_id, buf in row_profiles.items():
+            for ch_id, buf in row_frames.items():
                 x_samples: list[tuple[float, np.ndarray]] = []
-                for tf, prof in buf:
+                for tf, frame_arr in buf:
                     x_um = (
                         float(np.interp(tf, enc_t, enc_x))
                         if use_enc
                         else start_x + max(0.0, min(1.0, (tf - t0) / span_t)) * (end_x - start_x)
                     )
                     if x_lo <= x_um <= x_hi:
-                        x_samples.append((x_um, prof))
-                grids[ch_id].add_strip(y_um, start_x, end_x, x_samples)
+                        x_samples.append((x_um, frame_arr))
+                grids[ch_id].add_strip(y_um, x_samples)
 
             if on_row is not None:
                 on_row(idx, total, y_um)
@@ -346,6 +500,7 @@ async def run_overview_pass(  # noqa: C901, PLR0915
             y_lo=y_lo,
             z_um=cfg.z_um,
             z_step=cfg.y_fov_um,
-            pixel_um=cfg.pixel_um,
+            pixel_x_um=px_x_um,
+            pixel_y_um=px_y_um,
         )
     return written

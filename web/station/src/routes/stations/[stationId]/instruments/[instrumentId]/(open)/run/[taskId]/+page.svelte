@@ -122,7 +122,10 @@
   function updateScan(patch: Partial<LineScan>, context: EditContext = {}): void {
     if (!task?.scan) return;
     const scan = { ...task.scan, ...patch };
-    if ('start' in patch || 'end' in patch || 'spacing' in patch) {
+    if (scan.overview && 'overview_pixel_x_um' in patch && patch.overview_pixel_x_um != null) {
+      scan.spacing = patch.overview_pixel_x_um;
+    }
+    if ('start' in patch || 'end' in patch || 'spacing' in patch || (scan.overview && 'overview_pixel_x_um' in patch)) {
       scan.end = roundScanEnd(scan.start, scan.end, scan.spacing);
     }
     patchTask({ scan }, context);
@@ -508,7 +511,7 @@
   <div class="flex page-body flex-col gap-4 pb-0!">
     {#if task.scan}
       <Section
-        heading={task.scan.overview ? 'Overview' : task.scan.z_stack ? 'XYZ-Scan' : task.scan.y_stack ? 'XY-Scan' : 'X-Scan'}
+        heading={task.scan.overview ? '2D overview' : task.scan.z_stack ? 'XYZ-Scan' : task.scan.y_stack ? 'XY-Scan' : 'X-Scan'}
         variant="bordered"
       >
         <div class="flex flex-col gap-3">
@@ -541,54 +544,75 @@
               {disabled}
             />
           </FieldRow>
-          <p class="text-xs text-fg-muted">End rounds up to the next full sampling step from Start.</p>
-          <FieldRow label="Sampling">
-            <NumberBox
-              value={task.scan.spacing}
-              min={0.001}
-              step={0.001}
-              bigStep={0.1}
-              suffix="µm"
-              aria-label="Sampling distance in micrometres"
-              onEditStart={() => instrument.edits.hold()}
-              onChange={(spacing, edit) => updateScan({ spacing }, edit)}
-              {disabled}
-            />
-          </FieldRow>
-          {#if task.scan.overview}
-            <FieldRow label="Output pixel">
+          <p class="text-xs text-fg-muted">
+            {task.scan.overview
+              ? 'End rounds up to the next full output X pixel from Start.'
+              : 'End rounds up to the next full sampling step from Start.'}
+          </p>
+          {#if !task.scan.overview}
+            <FieldRow label="Sampling">
               <NumberBox
-                value={task.scan.overview_pixel_um ?? 10}
-                min={0.5}
-                step={1}
-                bigStep={5}
+                value={task.scan.spacing}
+                min={0.001}
+                step={0.001}
+                bigStep={0.1}
                 suffix="µm"
-                aria-label="Overview 2D output pixel size in micrometres"
+                aria-label="Sampling distance in micrometres"
                 onEditStart={() => instrument.edits.hold()}
-                onChange={(overview_pixel_um, edit) => updateScan({ overview_pixel_um }, edit)}
+                onChange={(spacing, edit) => updateScan({ spacing }, edit)}
                 {disabled}
               />
             </FieldRow>
           {/if}
-          {#each cameraIds as cameraId, camIndex (cameraId)}
-            {@const sampling = cameraSampling(cameraId)}
-            <FieldRow label={`${displayName(cameraId)} YZ`}>
-              {#each ['y', 'z'] as const as axis (axis)}
-                <NumberBox
-                  value={sampling?.[axis]}
-                  min={0.001}
-                  step={0.001}
-                  bigStep={0.01}
-                  prefix={axis.toUpperCase()}
-                  suffix="µm"
-                  aria-label={`${displayName(cameraId)} ${axis.toUpperCase()} sampling in micrometres`}
-                  onEditStart={() => instrument.edits.hold()}
-                  onChange={(value, edit) => updateCameraSampling(cameraId, camIndex, { [axis]: value }, edit)}
-                  {disabled}
-                />
-              {/each}
+          {#if task.scan.overview}
+            <FieldRow label="Output pixel">
+              <NumberBox
+                value={task.scan.overview_pixel_x_um ?? task.scan.overview_pixel_um ?? 10}
+                min={0.5}
+                step={1}
+                bigStep={5}
+                prefix="X"
+                suffix="µm"
+                aria-label="Overview 2D output X pixel size in micrometres"
+                onEditStart={() => instrument.edits.hold()}
+                onChange={(overview_pixel_x_um, edit) => updateScan({ overview_pixel_x_um }, edit)}
+                {disabled}
+              />
+              <NumberBox
+                value={task.scan.overview_pixel_y_um ?? task.scan.overview_pixel_um ?? 10}
+                min={0.5}
+                step={1}
+                bigStep={5}
+                prefix="Y"
+                suffix="µm"
+                aria-label="Overview 2D output Y pixel size in micrometres"
+                onEditStart={() => instrument.edits.hold()}
+                onChange={(overview_pixel_y_um, edit) => updateScan({ overview_pixel_y_um }, edit)}
+                {disabled}
+              />
             </FieldRow>
-          {/each}
+          {/if}
+          {#if !task.scan.overview}
+            {#each cameraIds as cameraId, camIndex (cameraId)}
+              {@const sampling = cameraSampling(cameraId)}
+              <FieldRow label={`${displayName(cameraId)} YZ`}>
+                {#each ['y', 'z'] as const as axis (axis)}
+                  <NumberBox
+                    value={sampling?.[axis]}
+                    min={0.001}
+                    step={0.001}
+                    bigStep={0.01}
+                    prefix={axis.toUpperCase()}
+                    suffix="µm"
+                    aria-label={`${displayName(cameraId)} ${axis.toUpperCase()} sampling in micrometres`}
+                    onEditStart={() => instrument.edits.hold()}
+                    onChange={(value, edit) => updateCameraSampling(cameraId, camIndex, { [axis]: value }, edit)}
+                    {disabled}
+                  />
+                {/each}
+              </FieldRow>
+            {/each}
+          {/if}
           {#if freeRun}
             <FieldRow label="Dwell time">
               <NumberBox
@@ -605,7 +629,12 @@
             </FieldRow>
             <p class="text-xs text-fg-muted">
               {#if task.scan.dwell_time_ms == null}
-                Required: free-run scans set the stage speed from the time to cross one sampling step.
+                Required: free-run scans set the stage speed from the time to cross one {task.scan.overview
+                  ? 'output X pixel'
+                  : 'sampling step'}.
+              {:else if task.scan.overview}
+                Time to cross one output X pixel; longer dwell gives each pixel more light. Stage speed = output pixel X
+                ÷ dwell.
               {:else}
                 Time to cross one sampling step; longer dwell gives each plane more light. Stage speed = sampling ÷
                 dwell.

@@ -2632,7 +2632,7 @@ class Instrument:
         end_index: int,
     ) -> AcquisitionManifest:
         """Execute an overview XY task as one laser-on continuous sweep, writing a single 2D overview OME-Zarr."""
-        from vxl.instrument.overview import OverviewConfig, run_overview_pass  # noqa: PLC0415
+        from vxl.instrument.overview import CameraOverviewGeometry, OverviewConfig, run_overview_pass  # noqa: PLC0415
 
         vols = manifest.volumes[start_index:end_index]
         first = vols[0]
@@ -2647,8 +2647,29 @@ class Instrument:
             abs(y_positions[1] - y_positions[0]) if len(y_positions) > 1 else 500.0
         )
         dwell_s = (scan.dwell_time_ms if scan.dwell_time_ms is not None else 1.0) / 1000.0
-        speed_um_s = scan.spacing / max(dwell_s, 1e-6)
-        px_um = float(scan.overview_pixel_um)
+        px_x_um, px_y_um = scan.resolved_overview_pixel_xy
+        speed_um_s = px_x_um / max(dwell_s, 1e-6)
+        sheet_angle_deg = float(self._store.value.output.sheet_angle_deg or 62.0)
+        sheet_axis = self._store.value.output.sheet_axis or "y"
+        cam_geom: dict[str, CameraOverviewGeometry] = {}
+        y_fov_um: float | None = None
+        for ch_id, ch in channels.items():
+            cam_id = self._channel_config(ch_id).detection
+            path = self._hal.topology.detection[cam_id]
+            px_sz = ch.camera.pixel_size_um.value or await ch.camera.pixel_size_um.get()
+            raw_bin = await ch.camera.props.get_value("binning")
+            binning = max(1, int(raw_bin)) if raw_bin is not None else 1
+            cam_geom[ch_id] = CameraOverviewGeometry(
+                pixel_size_um=(
+                    float(px_sz.x * binning / path.magnification),
+                    float(px_sz.y * binning / path.magnification),
+                ),
+            )
+            if y_fov_um is None:
+                frame_area = await ch.camera.frame_area_um.get()
+                # sheet_axis="y" means camera rows (y) are the tilted sheet and cols (x) span stage Y.
+                y_fov_um = float((frame_area.x if sheet_axis == "y" else frame_area.y) / path.magnification)
+        resolved_y_fov_um = y_fov_um if y_fov_um is not None else 624.0
         subpath = PurePosixPath("volumes", f"{start_index + 1:06d}", first.profile)
         out_dir = self._system.resolve_storage(manifest.storage, subpath).target
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -2699,7 +2720,13 @@ class Instrument:
             speed_um_s=float(speed_um_s),
             acceleration_um_s2=6000.0,
             ramptime_ms=50.0,
-            pixel_um=px_um,
+            pixel_um=px_x_um,
+            pixel_x_um=px_x_um,
+            pixel_y_um=px_y_um,
+            y_fov_um=resolved_y_fov_um,
+            sheet_angle_deg=sheet_angle_deg,
+            sheet_axis=sheet_axis,
+            camera_geometry=cam_geom,
         )
         try:
             await self._inhibit_laser_outputs()
@@ -2727,7 +2754,13 @@ class Instrument:
                 warnings=["overview mode: single 2D pass with lasers held on; stage speed may vary during ramps"],
             )
         await self._update_acquisition(manifest)
-        logger.info("Overview pass complete: %d strips → %s (%.1f µm/px)", len(vols), list(written.values()), px_um)
+        logger.info(
+            "Overview pass complete: %d strips → %s (%.1f×%.1f µm/px)",
+            len(vols),
+            list(written.values()),
+            px_x_um,
+            px_y_um,
+        )
         return manifest
 
     async def _execute_volume(
