@@ -2679,6 +2679,7 @@ class Instrument:
             ramptime_ms=50.0,
             x_step_um=px_um,
             y_pixel_um=px_um,
+            skip_snr=True,
         )
         try:
             await self._inhibit_laser_outputs()

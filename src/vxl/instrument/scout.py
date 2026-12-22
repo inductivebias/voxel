@@ -48,6 +48,7 @@ class ScoutConfig:
     y_fov_um: float = 624.0
     x_step_um: float = 200.0
     y_pixel_um: float | None = None
+    skip_snr: bool = False
 
 
 RowCallback = Callable[[int, int, float, float, list[ScoutSample]], None]
@@ -359,7 +360,12 @@ async def run_continuous_scout(  # noqa: C901, PLR0915
     async def _on_frame(frame: Any) -> None:
         if active_mode is None:
             return
-        row_frames.append((time.monotonic(), _decode_frame(frame)))
+        arr = _decode_frame(frame)
+        if cfg.skip_snr and active_mode == "x" and arr.ndim == 2:
+            # Reduce to 1D immediately so we don't retain hundreds of 2D frames or run percentiles.
+            row_frames.append((time.monotonic(), np.max(arr, axis=0).astype(np.float32)))
+        else:
+            row_frames.append((time.monotonic(), arr))
 
     # Capture and enforce gentle motion envelope on ALL THREE axes BEFORE the first move.
     prev_x = await _capture_axis_motion(stage.x)
@@ -467,10 +473,15 @@ async def run_continuous_scout(  # noqa: C901, PLR0915
                 frac = max(0.0, min(1.0, (tf - t0) / span_t))
                 x_um = start_x + frac * (end_x - start_x)
             if x_lo <= x_um <= x_hi:
-                row_samples.append(summarize_scout_frame(arr, x_um=x_um, y_um=y_um, z_um=z_um))
-                if strip_profiles_out is not None and arr.ndim == 2:
-                    # MIP across Zarr y (Z_cam = axis 0) preserves bright tissue features on 1D Stage-Y profile.
-                    strip_profiles_out.append((x_um, y_um, np.max(arr, axis=0).astype(np.float32)))
+                if cfg.skip_snr:
+                    if strip_profiles_out is not None:
+                        prof = arr if arr.ndim == 1 else np.max(arr, axis=0).astype(np.float32)
+                        strip_profiles_out.append((x_um, y_um, prof))
+                else:
+                    row_samples.append(summarize_scout_frame(arr, x_um=x_um, y_um=y_um, z_um=z_um))
+                    if strip_profiles_out is not None and arr.ndim == 2:
+                        # MIP across Zarr y (Z_cam = axis 0) preserves bright tissue features on 1D Stage-Y profile.
+                        strip_profiles_out.append((x_um, y_um, np.max(arr, axis=0).astype(np.float32)))
         samples.extend(row_samples)
         sweep_count += 1
         if on_row is not None:
