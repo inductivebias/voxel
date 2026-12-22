@@ -283,6 +283,7 @@ export interface LineScan {
   z_stack?: { start: number; end: number; step: number } | null;
   camera_sampling_yz?: Record<string, CameraSamplingYZ>;
   overview?: boolean;
+  overview_pixel_um?: number;
 }
 
 /** Persisted acquisition intent expanded into concrete volumes by the instrument. */

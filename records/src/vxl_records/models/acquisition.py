@@ -184,6 +184,7 @@ class LineScan(RecordModel):
     z_stack: ZScanPlanes | None = None
     strips: list[ScanStrip] | None = None
     overview: bool = False
+    overview_pixel_um: float = Field(default=10.0, gt=0, allow_inf_nan=False)
 
     def resolve_camera_sampling_yz(self, camera_id: str) -> CameraSamplingYZ | None:
         """Return the configured (y, z) sampling in µm, or ``None`` to keep the magnification-derived size."""
