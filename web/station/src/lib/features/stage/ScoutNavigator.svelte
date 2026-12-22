@@ -36,6 +36,8 @@
     zPosition = null,
     target = null,
     fov = null,
+    cameras = [],
+    activeCameraId = null,
     onMove
   }: {
     stationId: string;
@@ -47,6 +49,8 @@
     zPosition?: number | null;
     target?: Point | null;
     fov?: { width: number; height: number } | null;
+    cameras?: string[];
+    activeCameraId?: string | null;
     onMove: (point: Point) => void;
   } = $props();
 
@@ -172,9 +176,17 @@
   let scoutElapsedS = $state(0);
   let scoutEtaS = $state<number | null>(null);
   let scoutWarnings = $state<string[]>([]);
-  let scoutExpMs = $state(10);
-  let scoutLaserId = $state('laser_488');
-  let scoutPowerMw = $state(50);
+  let scoutExpMs = $state<number | null>(null);
+  let scoutCameraId = $state('');
+  let scoutLaserId = $state('');
+  let scoutPowerMw = $state<number | null>(null);
+  let contrastInitialized = false;
+
+  $effect(() => {
+    if (!scoutCameraId && (activeCameraId || cameras.length > 0)) {
+      scoutCameraId = activeCameraId ?? cameras[0] ?? '';
+    }
+  });
   let zPlanesMmInput = $state('');
   let scout3dBracket = $state(true);
   let liveTick = $state(0);
@@ -226,9 +238,10 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          exposure_ms: scoutExpMs > 0 ? scoutExpMs : null,
+          camera_id: scoutCameraId || null,
+          exposure_ms: scoutExpMs != null && scoutExpMs > 0 ? scoutExpMs : null,
           laser_id: scoutLaserId || null,
-          laser_power_mw: scoutPowerMw > 0 ? scoutPowerMw : null,
+          laser_power_mw: scoutPowerMw != null && scoutPowerMw > 0 ? scoutPowerMw : null,
           z_positions_um: zPositionsUm,
           z_probe_points: scout3dBracket ? 9 : 0,
           z_probe_span_um: scout3dBracket ? 2000 : 0,
@@ -338,6 +351,10 @@
         selectedIds = [list[0].id];
       } else {
         selectedIds = selectedIds.filter((id) => list.some((r) => r.id === id));
+      }
+      if (!contrastInitialized && selectedIds.length > 0) {
+        contrastInitialized = true;
+        void autoContrast();
       }
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -601,9 +618,25 @@
     <div class="flex flex-wrap items-center gap-2">
       <span class="text-sm font-medium text-fg">Scout Navigator</span>
       <span class="text-xs text-fg-muted">1 cm grid</span>
+      {#if cameras.length > 0}
+        <label
+          class="flex items-center gap-1 text-xs text-fg-muted"
+          title="Camera to scout with (pulls settings from a profile using this camera)"
+        >
+          Cam:
+          <select
+            bind:value={scoutCameraId}
+            class="rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
+          >
+            {#each cameras as camId (camId)}
+              <option value={camId}>{camId}</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
       <label
         class="flex items-center gap-1 text-xs text-fg-muted"
-        title="Temporary scout camera exposure (restored after scout)"
+        title="Temporary scout camera exposure (blank = use profile setting)"
       >
         Exp:
         <input
@@ -611,6 +644,7 @@
           min="0.5"
           max="200"
           step="1"
+          placeholder="prof"
           bind:value={scoutExpMs}
           class="w-12 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
         />
@@ -618,24 +652,25 @@
       </label>
       <label
         class="flex items-center gap-1 text-xs text-fg-muted"
-        title="Temporary scout laser selection and setpoint (restored after scout)"
+        title="Temporary scout laser selection and setpoint (blank/Profile = use profile setting)"
       >
         Laser:
         <select
           bind:value={scoutLaserId}
           class="rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
         >
+          <option value="">Profile</option>
           <option value="laser_488">488 nm</option>
           <option value="laser_561">561 nm</option>
           <option value="laser_594">594 nm</option>
           <option value="laser_660">660 nm</option>
-          <option value="">Profile</option>
         </select>
         <input
           type="number"
           min="1"
           max="500"
           step="10"
+          placeholder="prof"
           bind:value={scoutPowerMw}
           class="w-14 rounded border border-line bg-canvas px-1 py-0.5 font-mono text-xs text-fg"
         />

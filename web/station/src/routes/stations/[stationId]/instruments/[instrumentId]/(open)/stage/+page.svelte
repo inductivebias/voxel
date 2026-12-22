@@ -55,6 +55,16 @@
     return Math.abs(x - xyPosition.x) > 0.5 || Math.abs(y - xyPosition.y) > 0.5 ? { x, y } : null;
   });
   const fov = $derived(stage.fov ? { width: stage.fov[0], height: stage.fov[1] } : null);
+  const cameras = $derived([...instrument.cameras.keys()]);
+  const activeCameraId = $derived.by(() => {
+    const p = instrument.activeProfile;
+    if (!p) return null;
+    for (const chId of p.channels) {
+      const det = instrument.imaging.channels[chId]?.detection;
+      if (det) return det;
+    }
+    return null;
+  });
 
   function moveXY(point: Point): void {
     reportFailure(instrument.stage.moveTo({ x: point.x, y: point.y }));
@@ -139,6 +149,8 @@
         zPosition={stage.z.position?.value ?? null}
         target={xyTarget}
         {fov}
+        {cameras}
+        {activeCameraId}
         onMove={moveXY}
       />
     {/if}

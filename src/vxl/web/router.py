@@ -1156,6 +1156,7 @@ class _ScoutRequest(BaseModel):
     acceleration_um_s2: float = 2500.0
     ramptime_ms: float = 50.0
     exposure_ms: float | None = None
+    camera_id: str | None = None
     laser_id: str | None = None
     laser_power_mw: float | None = None
     task_id: str = "scout-roi"
@@ -1250,10 +1251,18 @@ async def start_scout(  # noqa: C901, PLR0915
     req = body or _ScoutRequest()
     state = instrument.state.value
     profile = instrument.active_profile
-    camera_id = next(iter(instrument._hal.cameras))  # noqa: SLF001
-    for ch_id in profile.channels:
-        camera_id = state.imaging.channels[ch_id].detection
-        break
+    if req.camera_id and req.camera_id in instrument._hal.cameras:  # noqa: SLF001
+        camera_id = req.camera_id
+        if not any(state.imaging.channels[ch_id].detection == camera_id for ch_id in profile.channels):
+            for cand in state.imaging.profiles.values():
+                if any(state.imaging.channels[ch_id].detection == camera_id for ch_id in cand.channels):
+                    profile = cand
+                    break
+    else:
+        camera_id = next(iter(instrument._hal.cameras))  # noqa: SLF001
+        for ch_id in profile.channels:
+            camera_id = state.imaging.channels[ch_id].detection
+            break
     camera = instrument._hal.cameras[camera_id]  # noqa: SLF001
     if req.laser_id and req.laser_id in instrument._hal.lasers:  # noqa: SLF001
         lasers = [Illumination(req.laser_id, instrument._hal.lasers[req.laser_id])]  # noqa: SLF001
@@ -1297,10 +1306,15 @@ async def start_scout(  # noqa: C901, PLR0915
         prev_exp: float | None = None
         prev_powers: list[tuple[Any, float]] = []
         try:
-            if req.exposure_ms is not None and hasattr(camera, "props"):
+            target_exp = req.exposure_ms
+            if target_exp is None:
+                prof_exp = profile.props.get(camera_id, {}).get("exposure_time_ms")
+                if prof_exp is not None:
+                    target_exp = float(prof_exp)
+            if target_exp is not None and hasattr(camera, "props"):
                 try:
                     prev_exp = await camera.props.get_value("exposure_time_ms")
-                    await camera.props.set(exposure_time_ms=float(req.exposure_ms))
+                    await camera.props.set(exposure_time_ms=float(target_exp))
                 except Exception:
                     prev_exp = None
             for ch in lasers:
@@ -1312,6 +1326,7 @@ async def start_scout(  # noqa: C901, PLR0915
                             prev_powers.append((ch.laser, float(old_p)))
                         await ch.laser.props.set(source_power_setpoint_mw=float(req.laser_power_mw))
             z_cur = await instrument._hal.stage.z.get_position()  # noqa: SLF001
+            _, y_fov_um = await instrument.camera_fov_um(camera_id)
             z_positions = tuple(float(z) for z in req.z_positions_um) if req.z_positions_um else (float(z_cur),)
             job["z_positions_um"] = list(z_positions)
             job["current_z_um"] = z_positions[0]
@@ -1319,6 +1334,7 @@ async def start_scout(  # noqa: C901, PLR0915
                 x_range_um=req.x_range_um,
                 y_range_um=req.y_range_um,
                 y_step_um=req.y_step_um,
+                y_fov_um=y_fov_um,
                 edge_band_um=req.edge_band_um,
                 z_positions_um=z_positions,
                 z_probe_points=req.z_probe_points if req.z_probe_points is not None else 9,

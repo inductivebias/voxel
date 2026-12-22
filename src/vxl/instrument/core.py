@@ -2173,6 +2173,27 @@ class Instrument:
         envelope = Bounds.envelope(self.profile_fovs.value.get(active_id, {}).values())
         return (0.0, 0.0) if envelope is None else (envelope.width, envelope.height)
 
+    async def camera_fov_um(self, camera_id: str) -> tuple[float, float]:
+        """Return the current (width, height) stage FOV in um for a given camera."""
+        if camera_id not in self._hal.cameras:
+            raise KeyError(f"Unknown camera: {camera_id!r}")
+        camera = self._hal.cameras[camera_id]
+        frame_area = await camera.frame_area_um.get()
+        for ch_cfg in self._store.value.imaging.channels.values():
+            if ch_cfg.detection == camera_id:
+                path = self._hal.topology.detection[ch_cfg.detection]
+                w, h = frame_area.x / path.magnification, frame_area.y / path.magnification
+                if path.rotation_deg % 180 != 0:
+                    w, h = h, w
+                return (float(w), float(h))
+        if camera_id in self._hal.topology.detection:
+            path = self._hal.topology.detection[camera_id]
+            w, h = frame_area.x / path.magnification, frame_area.y / path.magnification
+            if path.rotation_deg % 180 != 0:
+                w, h = h, w
+            return (float(w), float(h))
+        return (float(frame_area.x), float(frame_area.y))
+
     def _compute_volumes(self) -> list[PlannedVolume]:
         """Resolve persisted task definitions into ordered executable volumes."""
         state = self._store.value
@@ -2670,10 +2691,15 @@ class Instrument:
         def _on_overview_row(row_idx: int, _total: int, _y: float) -> None:
             progress_tasks.append(asyncio.create_task(_mark_row_done(row_idx)))
 
+        first_ch_id = next(iter(channels))
+        first_cam_id = self._channel_config(first_ch_id).detection
+        _, y_fov_um = await self.camera_fov_um(first_cam_id)
+
         cfg = OverviewConfig(
             x_range_um=(float(scan.start), float(scan.end)),
             y_positions_um=y_positions,
             y_step_um=float(y_step),
+            y_fov_um=y_fov_um,
             z_um=float(first.z_start),
             serpentine=bool(scan.y_stack.serpentine) if scan.y_stack is not None else True,
             speed_um_s=float(speed_um_s),
