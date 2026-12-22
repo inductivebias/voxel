@@ -37,6 +37,8 @@
   import { ArrowRight, Check, ChevronDown, CircleAlert, Plus, TriangleAlert } from '@voxel/kit/icons';
   import * as Sortable from '@voxel/kit/sortable';
 
+  import OutputProcessingControls from './OutputProcessingControls.svelte';
+
   type CheckTone = 'ok' | 'warn' | 'block';
 
   interface ReadyCheck {
@@ -818,6 +820,9 @@
               />
             </Field>
           </fieldset>
+          <div class="mt-4 border-t border-line pt-4">
+            <OutputProcessingControls {instrument} disabled={Boolean(capture)} reportError={reportFailure} />
+          </div>
         </CollapsibleSection>
 
         <CollapsibleSection heading="Format" bind:open={formatOpen}>
@@ -909,6 +914,9 @@
               />
             </Field>
           </fieldset>
+          <div class="mt-4 border-t border-line pt-4">
+            <OutputProcessingControls {instrument} disabled={Boolean(capture)} reportError={reportFailure} />
+          </div>
         </CollapsibleSection>
       </Section>
     {/if}

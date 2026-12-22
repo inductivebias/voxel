@@ -1,0 +1,107 @@
+<script lang="ts">
+  import { EnumeratedModel, type Instrument } from '$lib/core/model';
+  import { Checkbox, Field, Select, SpinBox } from '@voxel/kit';
+
+  interface Props {
+    instrument: Instrument;
+    disabled?: boolean;
+    reportError?: (pending: Promise<unknown>) => void;
+  }
+
+  let { instrument, disabled = false, reportError = (p) => void p.catch(() => {}) }: Props = $props();
+
+  const output = $derived(instrument.state.output);
+  const cameras = $derived([...instrument.cameras.values()]);
+  const SHEET_AXES = ['y', 'x'] as const;
+</script>
+
+<div class="flex flex-col gap-3">
+  <div class="flex flex-wrap items-center gap-x-6 gap-y-2">
+    <label class="flex h-ui-sm items-center gap-2 text-sm whitespace-nowrap text-fg">
+      <Checkbox
+        value={output.live_resample}
+        {disabled}
+        onChange={(live_resample) => reportError(instrument.updateOutput({ live_resample }))}
+      />
+      Frame assignment (live resample)
+    </label>
+    <label class="flex h-ui-sm items-center gap-2 text-sm whitespace-nowrap text-fg">
+      <Checkbox
+        value={output.deskew}
+        disabled={disabled || !output.live_resample}
+        onChange={(deskew) => reportError(instrument.updateOutput({ deskew }))}
+      />
+      Deskew (stage frame)
+    </label>
+    <label class="flex h-ui-sm items-center gap-2 text-sm whitespace-nowrap text-fg">
+      <Checkbox
+        value={output.keep_sensor_stream}
+        disabled={disabled || !output.live_resample}
+        onChange={(keep_sensor_stream) => reportError(instrument.updateOutput({ keep_sensor_stream }))}
+      />
+      Keep raw S1 (sensor-stream/)
+    </label>
+    <label class="flex h-ui-sm items-center gap-2 text-sm whitespace-nowrap text-fg">
+      <Checkbox
+        value={output.use_gpu}
+        {disabled}
+        onChange={(use_gpu) => reportError(instrument.updateOutput({ use_gpu }))}
+      />
+      Use GPU
+    </label>
+  </div>
+
+  <div class="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
+    <Field label="Sheet tilt axis">
+      <Select
+        value={output.sheet_axis}
+        options={SHEET_AXES}
+        disabled={disabled || !output.live_resample || !output.deskew}
+        formatLabel={(axis) => `Camera ${axis.toUpperCase()}`}
+        onChange={(sheet_axis) => reportError(instrument.updateOutput({ sheet_axis }))}
+      />
+    </Field>
+    <Field label="Sheet angle (90° = no skew)">
+      <SpinBox
+        value={output.sheet_angle_deg ?? 62}
+        disabled={disabled || !output.live_resample || !output.deskew}
+        onChange={(sheet_angle_deg) => reportError(instrument.updateOutput({ sheet_angle_deg }))}
+        onEditStart={() => instrument.edits.hold()}
+        min={1}
+        max={90}
+        step={1}
+        bigStep={5}
+        decimals={1}
+        suffix="°"
+        size="sm"
+      />
+    </Field>
+  </div>
+
+  {#if cameras.length > 0}
+    <div class="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
+      {#each cameras as camera (camera.id)}
+        {@const binY = camera.getProp('gpu_bin_y')}
+        {@const binX = camera.getProp('gpu_bin_x')}
+        {#if binY?.model instanceof EnumeratedModel}
+          <Field label="{camera.id} GPU Bin Y">
+            <Select
+              model={binY.model as EnumeratedModel<string | number>}
+              formatLabel={(v) => `${v}×`}
+              disabled={disabled || binY.access !== 'rw'}
+            />
+          </Field>
+        {/if}
+        {#if binX?.model instanceof EnumeratedModel}
+          <Field label="{camera.id} GPU Bin X">
+            <Select
+              model={binX.model as EnumeratedModel<string | number>}
+              formatLabel={(v) => `${v}×`}
+              disabled={disabled || binX.access !== 'rw'}
+            />
+          </Field>
+        {/if}
+      {/each}
+    </div>
+  {/if}
+</div>

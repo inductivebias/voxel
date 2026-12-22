@@ -40,6 +40,8 @@
   import { Crosshair, GripVertical, Link, Plus, Trash, TriangleAlert, Unlink, X } from '@voxel/kit/icons';
   import * as Sortable from '@voxel/kit/sortable';
 
+  import OutputProcessingControls from '../../../OutputProcessingControls.svelte';
+
   const selected = getPageInstrument();
   const routeParams = $derived(selected.params);
   const instrument = $derived(selected.open);
@@ -1042,6 +1044,9 @@
           {@render darkFramesField()}
           {@render save2DImageField()}
         </div>
+      </Section>
+      <Section heading="Processing & Resampling" variant="bordered">
+        <OutputProcessingControls {instrument} {disabled} reportError={reportFailure} />
       </Section>
     {/if}
 

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getVoxelStation } from '$lib/context.svelte';
   import type { Instrument, JsonSchema, JsonSchemaProperty } from '$lib/core/model';
   import { Button, Dialog, Label, NumberBox, Select, TagInput, TextArea, TextBox } from '@voxel/kit';
   import { reportFailure } from '@voxel/kit/failures';
@@ -10,6 +11,22 @@
   }
 
   const { instrument, class: className }: Props = $props();
+  const app = getVoxelStation();
+
+  const existingSubjects = $derived.by(() => {
+    const seen = new Set<string>();
+    for (const manifest of app.acquisitions) {
+      const rawMetaSubject = manifest.state_snapshot.metadata?.subject_id;
+      const candidate =
+        manifest.tracker?.subject_id && !manifest.tracker.subject_id.startsWith('unknown-')
+          ? manifest.tracker.subject_id
+          : typeof rawMetaSubject === 'string'
+            ? rawMetaSubject.trim()
+            : '';
+      if (candidate) seen.add(candidate);
+    }
+    return [...seen];
+  });
 
   const jsonSchema = $derived(instrument.metadataSchema);
   const metadata = $derived(instrument.state.metadata);
@@ -92,6 +109,25 @@
         formatLabel={displayName}
         onChange={(value) => setField(key, value)}
       />
+    {:else if prop.type === 'string' && key === 'subject_id'}
+      <div class="flex flex-col gap-1.5">
+        <TextBox
+          value={String(values[key] ?? '')}
+          placeholder="New or existing subject ID"
+          onChange={(text) => instrument.updateMetadata({ [key]: text })}
+          onEditStart={() => instrument.edits.hold()}
+        />
+        <Select
+          value={existingSubjects.includes(String(values[key] ?? '')) ? String(values[key] ?? '') : ''}
+          options={existingSubjects.length > 0 ? ['', ...existingSubjects] : ['']}
+          disabled={existingSubjects.length === 0}
+          formatLabel={(v) =>
+            v === '' ? (existingSubjects.length > 0 ? 'Load existing subject…' : 'No existing subjects') : v}
+          onChange={(value) => {
+            if (value) setField(key, value);
+          }}
+        />
+      </div>
     {:else if prop.type === 'string'}
       <TextBox
         value={String(values[key] ?? '')}

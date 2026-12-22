@@ -323,6 +323,11 @@ export interface WriterSettings {
   compression_shuffle: CompressionShuffle | null;
   skip_empty_chunks: boolean;
   use_gpu: boolean;
+  live_resample: boolean;
+  deskew: boolean;
+  keep_sensor_stream: boolean;
+  sheet_angle_deg: number | null;
+  sheet_axis: 'x' | 'y';
   downscale_type: DownscaleType;
   target_shard_gb: number;
 }
@@ -389,6 +394,11 @@ export interface WriterPatch {
   compression_shuffle?: CompressionShuffle | null;
   skip_empty_chunks?: boolean | null;
   use_gpu?: boolean | null;
+  live_resample?: boolean | null;
+  deskew?: boolean | null;
+  keep_sensor_stream?: boolean | null;
+  sheet_angle_deg?: number | null;
+  sheet_axis?: 'x' | 'y' | null;
   downscale_type?: DownscaleType | null;
   target_shard_gb?: number | null;
 }

@@ -1,9 +1,11 @@
 import asyncio
 import datetime
 import getpass
+import io
 import json
 import logging
 import math
+import shutil
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
@@ -2629,11 +2631,10 @@ class Instrument:
             phase=AcquisitionPhase.CONFIGURING,
             frames_captured=0,
         )
-        settings = self._store.value.output
         channels = {uid: self._channels[uid] for uid in self._store.value.imaging.profiles[volume.profile].channels}
         scanning_axis = self._volume_scan_axis(volume)
         num_frames = volume.frames_total
-        batch_z = settings.batch_z
+        batch_z = self._store.value.output.batch_z
         subpath = PurePosixPath(
             "volumes",
             f"{volume_index + 1:06d}",
@@ -2642,6 +2643,7 @@ class Instrument:
         frames_done = 0
         capture_warnings: list[str] = []
         capture_error: BaseException | None = None
+        planned: ContinuousPass | None = None
         progress = _PassProgress() if self._uses_continuous(volume) else None
         try:
             await self._inhibit_laser_outputs()
@@ -2705,6 +2707,7 @@ class Instrument:
                 cleanup_errors = [error]
             self._cleanup_errors.extend(cleanup_errors)
         if capture_error is None and not cleanup_errors:
+            await self._maybe_live_resample(manifest, subpath, planned, list(channels))
             manifest = await self._records.acquisitions.complete_volume(
                 manifest.id, volume_index=volume_index, warnings=capture_warnings
             )
@@ -2745,6 +2748,58 @@ class Instrument:
         raise ExceptionGroup(
             f"capture cleanup failed for task {volume.task} / profile {volume.profile}", cleanup_errors
         )
+
+    async def _maybe_live_resample(
+        self,
+        manifest: AcquisitionManifest,
+        subpath: PurePosixPath,
+        planned: ContinuousPass | None,
+        channel_ids: Sequence[str],
+    ) -> None:
+        if planned is not None and planned.free_run is not None and self._store.value.output.live_resample:
+            if self._store.value.output.use_gpu:
+                # Release camera writer rings (up to ~19 GB VRAM with 16 GPU slots) before CUDA resampling.
+                await asyncio.gather(
+                    *(cam.release_writer() for cam in self._hal.cameras.values()),
+                    return_exceptions=True,
+                )
+            await asyncio.to_thread(self._finalize_live_resample, manifest, subpath, channel_ids)
+
+    def _finalize_live_resample(
+        self,
+        manifest: AcquisitionManifest,
+        subpath: PurePosixPath,
+        channel_ids: Sequence[str],
+    ) -> None:
+        """Move S1 stacks into ``sensor-stream/``, resample to C1 at the pass root, and optionally prune S1."""
+        from vxl.cli.resample import resample_pass  # noqa: PLC0415 — break cli <-> instrument import cycle
+
+        output = self._store.value.output
+        pass_dir = self._system.resolve_storage(manifest.storage, subpath).target
+        if not isinstance(pass_dir, Path):
+            raise TypeError(f"Live resampling requires local storage, got {pass_dir!r}")
+        sensor_dir = pass_dir / "sensor-stream"
+        sensor_dir.mkdir(parents=True, exist_ok=True)
+        for ch_id in channel_ids:
+            zarr_name = f"{ch_id}.ome.zarr"
+            src = pass_dir / zarr_name
+            dst = sensor_dir / zarr_name
+            if src.exists():
+                if dst.exists():
+                    shutil.rmtree(dst)
+                shutil.move(str(src), str(dst))
+        resample_pass(
+            pass_dir,
+            source_dir=sensor_dir,
+            output=pass_dir,
+            output_frame="stage" if output.deskew else "camera",
+            sheet_angle_deg=output.sheet_angle_deg,
+            sheet_axis=output.sheet_axis,
+            use_gpu=output.use_gpu,
+            stdout=io.StringIO(),
+        )
+        if not output.keep_sensor_stream:
+            shutil.rmtree(sensor_dir, ignore_errors=True)
 
     async def _capture_batches(
         self,

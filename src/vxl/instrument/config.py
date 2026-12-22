@@ -500,6 +500,11 @@ class WriterPatch(Patch):
     compression_shuffle: Literal["noshuffle", "shuffle", "bitshuffle"] | None = None
     skip_empty_chunks: bool | None = None
     use_gpu: bool | None = None
+    live_resample: bool | None = None
+    deskew: bool | None = None
+    keep_sensor_stream: bool | None = None
+    sheet_angle_deg: float | None = None
+    sheet_axis: Literal["x", "y"] | None = None
     downscale_type: DownscaleType | None = None
     target_shard_gb: Annotated[float, Field(gt=0)] | None = None
 
