@@ -129,6 +129,10 @@ class WriterSettings(BaseModel):
         default="y",
         description="Camera sensor axis tilted along the scan motion for live resampling",
     )
+    compensate_rolling_shutter: bool = Field(
+        default=False,
+        description="Shift each camera row's stage X destination using rolling-shutter readout time and stage velocity",
+    )
 
     @property
     def chunk_shape(self) -> UIVec3D:

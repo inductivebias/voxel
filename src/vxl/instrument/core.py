@@ -2632,7 +2632,12 @@ class Instrument:
         end_index: int,
     ) -> AcquisitionManifest:
         """Execute an overview XY task as one laser-on continuous sweep, writing a single 2D overview OME-Zarr."""
-        from vxl.instrument.overview import CameraOverviewGeometry, OverviewConfig, run_overview_pass  # noqa: PLC0415
+        from vxl.instrument.overview import (  # noqa: PLC0415
+            CameraOverviewGeometry,
+            OverviewConfig,
+            run_daq_overview_pass,
+            run_overview_pass,
+        )
 
         vols = manifest.volumes[start_index:end_index]
         first = vols[0]
@@ -2651,6 +2656,7 @@ class Instrument:
         speed_um_s = px_x_um / max(dwell_s, 1e-6)
         sheet_angle_deg = float(self._store.value.output.sheet_angle_deg or 62.0)
         sheet_axis = self._store.value.output.sheet_axis or "y"
+        compensate_rolling_shutter = bool(self._store.value.output.compensate_rolling_shutter)
         cam_geom: dict[str, CameraOverviewGeometry] = {}
         y_fov_um: float | None = None
         for ch_id, ch in channels.items():
@@ -2659,9 +2665,17 @@ class Instrument:
             frame_area = await ch.camera.frame_area_um.get()
             stage_w_um = float(frame_area.x / path.magnification)
             stage_h_um = float(frame_area.y / path.magnification)
+            readout_s = 0.0
+            with suppress(Exception):
+                raw_ro = await ch.camera.props.get_value("readout_time_ms")
+                if raw_ro is not None:
+                    readout_s = max(0.0, float(raw_ro) / 1000.0)
             # Derive per-frame pixel size from frame_area_um / frame.shape so hardware binning,
             # gpu_bin_x/y, and preview downscaling are all accounted for automatically.
-            cam_geom[ch_id] = CameraOverviewGeometry(frame_area_um=(stage_w_um, stage_h_um))
+            cam_geom[ch_id] = CameraOverviewGeometry(
+                frame_area_um=(stage_w_um, stage_h_um),
+                readout_time_s=readout_s,
+            )
             if y_fov_um is None:
                 # sheet_axis="y" means camera rows (y) are the tilted sheet and cols (x) span stage Y.
                 y_fov_um = stage_w_um if sheet_axis == "y" else stage_h_um
@@ -2722,20 +2736,47 @@ class Instrument:
             y_fov_um=resolved_y_fov_um,
             sheet_angle_deg=sheet_angle_deg,
             sheet_axis=sheet_axis,
+            compensate_rolling_shutter=compensate_rolling_shutter,
             camera_geometry=cam_geom,
         )
         try:
             await self._inhibit_laser_outputs()
             await self._apply_profile(first.profile)
             await _gather_hardware(*(ch.prepare_laser(profile.lasers[ch.laser.uid]) for ch in lasers))
-            written = await run_overview_pass(
-                stage=self._hal.stage,
-                cameras={ch_id: ch.camera for ch_id, ch in channels.items()},
-                lasers=lasers,
-                cfg=cfg,
-                targets=targets,
-                on_row=_on_overview_row,
-            )
+            scan_hw = self._hal.topology.continuous_scan
+            if scan_hw is not None and scan_hw.mode == "free_run" and scan_hw.recorder in self._hal.recorders:
+                exposure_s_by_cam: dict[str, float] = {}
+                mag_by_cam: dict[str, float] = {}
+                ch_map: dict[str, tuple[str, Any]] = {}
+                for ch_id, ch in channels.items():
+                    cam_id = self._channel_config(ch_id).detection
+                    ch_map[ch_id] = (cam_id, ch.camera)
+                    mag_by_cam[cam_id] = float(self._hal.topology.detection[cam_id].magnification)
+                    exp_ms = await ch.camera.props.get_value("exposure_time_ms")
+                    exposure_s_by_cam[cam_id] = float(exp_ms) / 1000.0 if exp_ms is not None else 0.001
+                written = await run_daq_overview_pass(
+                    stage=self._hal.stage,
+                    channels=ch_map,
+                    lasers=lasers,
+                    recorder=self._hal.recorders[scan_hw.recorder],
+                    storage=manifest.storage,
+                    tmp_base_subpath=subpath,
+                    tmp_base_dir=out_dir,
+                    cfg=cfg,
+                    targets=targets,
+                    exposure_s_by_cam=exposure_s_by_cam,
+                    magnification_by_cam=mag_by_cam,
+                    on_row=_on_overview_row,
+                )
+            else:
+                written = await run_overview_pass(
+                    stage=self._hal.stage,
+                    cameras={ch_id: ch.camera for ch_id, ch in channels.items()},
+                    lasers=lasers,
+                    cfg=cfg,
+                    targets=targets,
+                    on_row=_on_overview_row,
+                )
             if progress_tasks:
                 await asyncio.gather(*progress_tasks)
         finally:

@@ -403,7 +403,16 @@
   {#if task?.scan}
     {@const scan = task.scan}
     {@const planes = Math.round((scan.end - scan.start) / scan.spacing)}
-    {@const duration = (scan.end - scan.start) / speed}
+    {@const dist = Math.abs(scan.end - scan.start)}
+    {@const ovAccel = 6000}
+    {@const dRamp = (speed * speed) / ovAccel}
+    {@const duration = scan.overview
+      ? dist >= dRamp
+        ? (dist - dRamp) / speed + (2 * speed) / ovAccel
+        : 2 * Math.sqrt(dist / ovAccel)
+      : dist / speed}
+    {@const yStepTime = scan.overview && scan.y_stack ? Math.abs(scan.y_stack.step) / 3000 + 0.3 : 0}
+    {@const totalEst = duration * sweepCount * planeCount + Math.max(0, sweepCount - 1) * yStepTime}
     <div class="text-sm text-fg-muted">
       <p class="font-medium text-fg">{profileLabel(profileId)}</p>
       <ul class="mt-1 list-disc space-y-0.5 pl-5 tabular-nums">
@@ -437,7 +446,11 @@
             Total {free ? 'planes' : 'frames per camera'}: {(planes * sweepCount * planeCount).toLocaleString()}
           </li>
           <li>
-            Total sweep time: {(duration * sweepCount * planeCount).toFixed(1)} s, plus return travel and Y/Z positioning
+            {#if scan.overview}
+              Estimated total time: {totalEst.toFixed(1)} s ({duration.toFixed(1)} s/sweep incl. ramps + Y steps)
+            {:else}
+              Total sweep time: {(duration * sweepCount * planeCount).toFixed(1)} s, plus return travel and Y/Z positioning
+            {/if}
           </li>
         {/if}
         <li>
@@ -614,18 +627,34 @@
             {/each}
           {/if}
           {#if freeRun}
+            {@const stepUm = task.scan.overview
+              ? (task.scan.overview_pixel_x_um ?? task.scan.overview_pixel_um ?? 10)
+              : task.scan.spacing}
+            {@const speedMmS = task.scan.dwell_time_ms ? stepUm / task.scan.dwell_time_ms : null}
             <FieldRow label="Dwell time">
-              <NumberBox
-                value={task.scan.dwell_time_ms ?? undefined}
-                min={0.001}
-                step={0.001}
-                bigStep={1}
-                suffix="ms"
-                aria-label="Dwell time per plane in milliseconds"
-                onEditStart={() => instrument.edits.hold()}
-                onChange={(dwell_time_ms, edit) => updateScan({ dwell_time_ms }, edit)}
-                {disabled}
-              />
+              <div class="flex items-center gap-2">
+                <NumberBox
+                  value={task.scan.dwell_time_ms ?? undefined}
+                  min={0.001}
+                  step={0.001}
+                  bigStep={1}
+                  suffix="ms"
+                  aria-label="Dwell time per plane in milliseconds"
+                  onEditStart={() => instrument.edits.hold()}
+                  onChange={(dwell_time_ms, edit) => updateScan({ dwell_time_ms }, edit)}
+                  {disabled}
+                />
+                {#if speedMmS != null}
+                  <span
+                    class="font-mono text-xs whitespace-nowrap tabular-nums {speedMmS < 1
+                      ? 'text-warning'
+                      : 'text-fg-muted'}"
+                    title={`${(speedMmS * 1000).toFixed(0)} µm/s target stage speed`}
+                  >
+                    → {speedMmS >= 0.01 ? speedMmS.toFixed(2) : speedMmS.toPrecision(2)} mm/s
+                  </span>
+                {/if}
+              </div>
             </FieldRow>
             <p class="text-xs text-fg-muted">
               {#if task.scan.dwell_time_ms == null}

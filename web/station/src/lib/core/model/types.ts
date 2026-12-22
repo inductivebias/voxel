@@ -332,6 +332,7 @@ export interface WriterSettings {
   keep_sensor_stream: boolean;
   sheet_angle_deg: number | null;
   sheet_axis: 'x' | 'y';
+  compensate_rolling_shutter: boolean;
   downscale_type: DownscaleType;
   target_shard_gb: number;
 }
@@ -403,6 +404,7 @@ export interface WriterPatch {
   keep_sensor_stream?: boolean | null;
   sheet_angle_deg?: number | null;
   sheet_axis?: 'x' | 'y' | null;
+  compensate_rolling_shutter?: boolean | null;
   downscale_type?: DownscaleType | null;
   target_shard_gb?: number | null;
 }

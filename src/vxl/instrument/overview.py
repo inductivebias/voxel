@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -14,11 +15,14 @@ import numpy as np
 import tensorstore as ts
 
 from vxl.devices.camera.base import TriggerMode
+from vxl.devices.daq.recording import FreeRunArm
+from vxl.instrument.free_run import match_frames
 from vxl.instrument.scout import _capture_axis_motion, _decode_frame, _set_axis_motion
 
 try:
     from numba import cuda as _cuda
 
+    logging.getLogger("numba.cuda.cudadrv.driver").setLevel(logging.WARNING)
     _HAS_CUDA = bool(_cuda.is_available() and len(_cuda.gpus) > 0)
 except Exception:
     _cuda = None  # type: ignore[assignment]
@@ -86,6 +90,7 @@ class CameraOverviewGeometry:
 
     pixel_size_um: tuple[float, float] | None = None
     frame_area_um: tuple[float, float] | None = None
+    readout_time_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -106,6 +111,7 @@ class OverviewConfig:
     y_fov_um: float = 624.0
     sheet_angle_deg: float = 90.0
     sheet_axis: Literal["x", "y"] = "y"
+    compensate_rolling_shutter: bool = False
     camera_geometry: Mapping[str, CameraOverviewGeometry] | None = None
 
     @property
@@ -135,6 +141,7 @@ class _OverviewAccumulator:
         pixel_y_um: float,
         sheet_angle_deg: float = 90.0,
         sheet_axis: Literal["x", "y"] = "y",
+        compensate_rolling_shutter: bool = False,
         geometry: CameraOverviewGeometry | None = None,
     ) -> None:
         self.x_lo = x_lo
@@ -145,6 +152,7 @@ class _OverviewAccumulator:
         self.pixel_y_um = pixel_y_um
         self.cos_theta = math.cos(math.radians(sheet_angle_deg))
         self.sheet_axis = sheet_axis
+        self.compensate_rolling_shutter = compensate_rolling_shutter
         self.geometry = geometry
         self.n_y = max(1, math.ceil((y_hi - y_lo) / pixel_y_um))
         self.n_x = max(1, math.ceil((x_hi - x_lo) / pixel_x_um))
@@ -159,7 +167,7 @@ class _OverviewAccumulator:
             self.sum_grid = np.zeros((self.n_y, self.n_x), dtype=np.float64)
             self.cnt_grid = np.zeros((self.n_y, self.n_x), dtype=np.float64)
 
-    def _frame_affine(self, h: int, w: int) -> tuple[float, float, float, float, float, float]:
+    def _frame_affine(self, h: int, w: int, *, v_um_s: float = 0.0) -> tuple[float, float, float, float, float, float]:
         """Return `(c0, r0, dxg_dc, dxg_dr, dyg_dc, dyg_dr)` for a `(h, w)` camera frame."""
         if self.geometry is not None and self.geometry.frame_area_um is not None:
             dx_um = self.geometry.frame_area_um[0] / max(w, 1)
@@ -174,27 +182,46 @@ class _OverviewAccumulator:
             dx_um = dy_um
         c0 = 0.5 * (w - 1)
         r0 = 0.5 * (h - 1)
+        readout_s = self.geometry.readout_time_s if (self.geometry is not None and self.compensate_rolling_shutter) else 0.0
+        # Shift each row r by its rolling-shutter time offset (r - r0) * (readout_s / h) * v_um_s along stage X.
+        roll_dxg_dr = ((readout_s / max(h, 1)) * v_um_s) / self.pixel_x_um if readout_s > 0.0 else 0.0
         if self.sheet_axis == "y":
             # Camera rows (r) lie along the tilted light sheet -> stage X * cos(theta);
             # camera cols (c) span stage Y.
-            return (c0, r0, 0.0, (dy_um * self.cos_theta) / self.pixel_x_um, dx_um / self.pixel_y_um, 0.0)
+            return (c0, r0, 0.0, (dy_um * self.cos_theta) / self.pixel_x_um + roll_dxg_dr, dx_um / self.pixel_y_um, 0.0)
         # Camera cols (c) lie along the tilted light sheet -> stage X * cos(theta);
         # camera rows (r) span stage Y.
-        return (c0, r0, (dx_um * self.cos_theta) / self.pixel_x_um, 0.0, 0.0, dy_um / self.pixel_y_um)
+        return (c0, r0, (dx_um * self.cos_theta) / self.pixel_x_um, roll_dxg_dr, 0.0, dy_um / self.pixel_y_um)
 
-    def add_strip(
+    def warmup(self) -> None:
+        """Pre-compile the CUDA kernel before enabling lasers (out-of-bounds so grids stay untouched)."""
+        if not self._use_gpu:
+            return
+        dummy = _cuda.to_device(np.zeros((1, 1), dtype=np.uint16), stream=self._stream)
+        _splat_frame_2d_kernel[(1, 1), (1, 1), self._stream](
+            dummy, self._d_sum, self._d_wgt, 0.0, 0.0, -1000.0, -1000.0, 0.0, 0.0, 0.0, 0.0
+        )
+        self._stream.synchronize()
+
+    def splat_batch(
         self,
         y_um: float,
-        x_samples: Sequence[tuple[float, np.ndarray]],
+        x_samples: Sequence[tuple[float, np.ndarray] | tuple[float, np.ndarray, float]],
+        *,
+        sync: bool = False,
     ) -> None:
-        """Transform and bilinearly splat every `(r, c, t)` camera pixel onto the 2D `(Y, X)` grid."""
+        """Transform and bilinearly splat `(x_um, frame[, v_um_s])` items; async on GPU unless `sync=True`."""
         if not x_samples:
+            if sync and self._use_gpu:
+                self._stream.synchronize()
             return
         base_yg = (y_um - self.y_lo) / self.pixel_y_um
         if self._use_gpu:
             threads = (16, 16)
-            for x_um, frame in x_samples:
-                arr = np.ascontiguousarray(frame)
+            for item in x_samples:
+                x_um, frame = item[0], item[1]
+                v_um_s = float(item[2]) if len(item) >= 3 else 0.0
+                arr = frame if (isinstance(frame, np.ndarray) and frame.flags.c_contiguous) else np.ascontiguousarray(frame)
                 if arr.ndim == 1:
                     arr = arr[None, :]
                 h, w = arr.shape
@@ -205,7 +232,7 @@ class _OverviewAccumulator:
                     self._d_frame = _cuda.device_array((h, w), dtype=arr.dtype)
                     self._d_frame_sig = sig
                 self._d_frame.copy_to_device(arr, stream=self._stream)
-                c0, r0, dxg_dc, dxg_dr, dyg_dc, dyg_dr = self._frame_affine(h, w)
+                c0, r0, dxg_dc, dxg_dr, dyg_dc, dyg_dr = self._frame_affine(h, w, v_um_s=v_um_s)
                 base_xg = (x_um - self.x_lo) / self.pixel_x_um
                 blocks = ((h + threads[0] - 1) // threads[0], (w + threads[1] - 1) // threads[1])
                 _splat_frame_2d_kernel[blocks, threads, self._stream](
@@ -221,18 +248,21 @@ class _OverviewAccumulator:
                     dyg_dc,
                     dyg_dr,
                 )
-            self._stream.synchronize()
+            if sync:
+                self._stream.synchronize()
             return
 
         # CPU fallback (identical bilinear splat math)
-        for x_um, frame in x_samples:
+        for item in x_samples:
+            x_um, frame = item[0], item[1]
+            v_um_s = float(item[2]) if len(item) >= 3 else 0.0
             arr = np.asarray(frame, dtype=np.float64)
             if arr.ndim == 1:
                 arr = arr[None, :]
             h, w = arr.shape
             if h == 0 or w == 0:
                 continue
-            c0, r0, dxg_dc, dxg_dr, dyg_dc, dyg_dr = self._frame_affine(h, w)
+            c0, r0, dxg_dc, dxg_dr, dyg_dc, dyg_dr = self._frame_affine(h, w, v_um_s=v_um_s)
             base_xg = (x_um - self.x_lo) / self.pixel_x_um
             rr, cc = np.meshgrid(np.arange(h, dtype=np.float64), np.arange(w, dtype=np.float64), indexing="ij")
             dc = cc - c0
@@ -253,8 +283,21 @@ class _OverviewAccumulator:
                         np.add.at(self.sum_grid, (iy[valid], ix[valid]), arr[valid] * wgt[valid])
                         np.add.at(self.cnt_grid, (iy[valid], ix[valid]), wgt[valid])
 
-    def to_uint8_and_counts(self) -> tuple[np.ndarray, np.ndarray]:
-        """Return `(image_uint8, weights_float32)` of shape `(Y, X)`; unobserved pixels remain 0."""
+    def sync(self) -> None:
+        """Wait for any queued GPU splats on this accumulator's stream."""
+        if self._use_gpu:
+            self._stream.synchronize()
+
+    def add_strip(
+        self,
+        y_um: float,
+        x_samples: Sequence[tuple[float, np.ndarray]],
+    ) -> None:
+        """Transform and bilinearly splat every `(r, c, t)` camera pixel onto the 2D `(Y, X)` grid."""
+        self.splat_batch(y_um, x_samples, sync=True)
+
+    def to_array_and_counts(self, *, dtype: Literal["uint8", "uint16"] = "uint8") -> tuple[np.ndarray, np.ndarray]:
+        """Return `(image, weights_float32)` of shape `(Y, X)`; unobserved pixels remain 0."""
         if self._use_gpu:
             self._stream.synchronize()
             sum_grid = self._d_sum.copy_to_host()
@@ -265,11 +308,17 @@ class _OverviewAccumulator:
         out = np.zeros((self.n_y, self.n_x), dtype=np.float64)
         mask = cnt_grid > 0
         out[mask] = sum_grid[mask] / cnt_grid[mask]
-        return np.clip(np.round(out), 0, 255).astype(np.uint8), cnt_grid.astype(np.float32)
+        hi = 65535 if dtype == "uint16" else 255
+        np_dtype = np.uint16 if dtype == "uint16" else np.uint8
+        return np.clip(np.round(out), 0, hi).astype(np_dtype), cnt_grid.astype(np.float32)
+
+    def to_uint8_and_counts(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return `(image_uint8, weights_float32)` of shape `(Y, X)`; unobserved pixels remain 0."""
+        return self.to_array_and_counts(dtype="uint8")
 
     def to_uint8(self) -> np.ndarray:
         """Return `(Y, X)` uint8 image; unobserved pixels remain 0."""
-        img, _ = self.to_uint8_and_counts()
+        img, _ = self.to_array_and_counts(dtype="uint8")
         return img
 
 
@@ -288,7 +337,12 @@ def _write_2d_overview_zarr(
     if not target.name.endswith(".ome.zarr"):
         target = target.with_name(f"{target.name}.ome.zarr")
     grid = grid_2d[None, None, :, :]
-    dtype_str = "float32" if np.issubdtype(grid.dtype, np.floating) else "uint8"
+    if np.issubdtype(grid.dtype, np.floating):
+        dtype_str = "float32"
+    elif grid.dtype == np.uint16:
+        dtype_str = "uint16"
+    else:
+        dtype_str = "uint8"
     target.mkdir(parents=True, exist_ok=True)
     store = ts.open(
         {
@@ -385,6 +439,7 @@ async def run_overview_pass(  # noqa: C901, PLR0915
             pixel_y_um=px_y_um,
             sheet_angle_deg=cfg.sheet_angle_deg,
             sheet_axis=cfg.sheet_axis,
+            compensate_rolling_shutter=cfg.compensate_rolling_shutter,
             geometry=cfg.camera_geometry.get(ch_id) if cfg.camera_geometry else None,
         )
         for ch_id in cameras
@@ -392,6 +447,7 @@ async def run_overview_pass(  # noqa: C901, PLR0915
 
     active = False
     row_frames: dict[str, list[tuple[float, np.ndarray]]] = {ch_id: [] for ch_id in cameras}
+    timing_rows: dict[str, list[dict[str, Any]]] = {ch_id: [] for ch_id in cameras}
     unsubscribes: list[Callable[[], None]] = []
 
     def _make_handler(ch_id: str) -> Callable[[Any], Any]:
@@ -406,18 +462,11 @@ async def run_overview_pass(  # noqa: C901, PLR0915
     prev_x = await _capture_axis_motion(stage.x)
     prev_y = await _capture_axis_motion(stage.y)
     prev_z = await _capture_axis_motion(stage.z)
-    await _set_axis_motion(
-        stage.x, speed=cfg.speed_um_s, acceleration=cfg.acceleration_um_s2, ramptime_ms=cfg.ramptime_ms
-    )
-    await _set_axis_motion(
-        stage.y, speed=cfg.speed_um_s, acceleration=cfg.acceleration_um_s2, ramptime_ms=cfg.ramptime_ms
-    )
-    await _set_axis_motion(
-        stage.z,
-        speed=min(cfg.speed_um_s, 3000.0),
-        acceleration=cfg.acceleration_um_s2,
-        ramptime_ms=cfg.ramptime_ms,
-    )
+    # Keep Y and Z at normal fast positioning speeds; only throttle X during the sweep itself.
+
+    # Pre-warm CUDA kernel while lasers are still off so row 1 doesn't pay JIT compile time.
+    for grid in grids.values():
+        grid.warmup()
 
     for ch_id, cam in cameras.items():
         await cam.start_preview(TriggerMode.OFF)
@@ -454,14 +503,68 @@ async def run_overview_pass(  # noqa: C901, PLR0915
             else:
                 start_x, end_x = x_lo, x_hi
 
+            # Position to (y_um, start_x) at normal fast stage speed, then switch X to sweep speed.
+            await _set_axis_motion(
+                stage.x, speed=prev_x.speed, acceleration=prev_x.acceleration, ramptime_ms=prev_x.ramptime_ms
+            )
             await asyncio.gather(stage.y.move_abs(y_um, wait=True), stage.x.move_abs(start_x, wait=True))
+            await _set_axis_motion(
+                stage.x, speed=cfg.speed_um_s, acceleration=cfg.acceleration_um_s2, ramptime_ms=cfg.ramptime_ms
+            )
             for buf in row_frames.values():
                 buf.clear()
 
             enc_t = [time.monotonic()]
             enc_x = [start_x]
+            row_frame_t: dict[str, list[float]] = {ch_id: [] for ch_id in cameras}
+            row_frame_x: dict[str, list[float]] = {ch_id: [] for ch_id in cameras}
+
+            def _flush_ready(cutoff_t: float, *, final: bool = False) -> None:
+                if len(enc_t) < 2 and not final:
+                    return
+                t0_f, t1_f = enc_t[0], enc_t[-1]
+                span_f = max(t1_f - t0_f, 1e-6)
+                use_enc_now = len(enc_t) >= 2 and (enc_t[-1] > enc_t[0])
+                for ch_id, buf in row_frames.items():
+                    if not buf:
+                        if final:
+                            grids[ch_id].sync()
+                        continue
+                    ready: list[tuple[float, np.ndarray, float]] = []
+                    keep: list[tuple[float, np.ndarray]] = []
+                    for tf, frame_arr in buf:
+                        if final or tf <= cutoff_t:
+                            if use_enc_now:
+                                x_um = float(np.interp(tf, enc_t, enc_x))
+                                k = int(np.searchsorted(enc_t, tf, side="right")) - 1
+                                k = max(0, min(k, len(enc_t) - 2))
+                                v_inst = (enc_x[k + 1] - enc_x[k]) / max(enc_t[k + 1] - enc_t[k], 1e-6)
+                            else:
+                                x_um = start_x + max(0.0, min(1.0, (tf - t0_f) / span_f)) * (end_x - start_x)
+                                v_inst = (end_x - start_x) / span_f
+                            row_frame_t[ch_id].append(float(tf))
+                            row_frame_x[ch_id].append(x_um)
+                            if x_lo <= x_um <= x_hi:
+                                ready.append((x_um, frame_arr, v_inst))
+                        else:
+                            keep.append((tf, frame_arr))
+                    buf[:] = keep
+                    if ready or final:
+                        grids[ch_id].splat_batch(y_um, ready, sync=final)
+
+            async def _poll_and_flush(stop_flag: asyncio.Event) -> None:
+                while not stop_flag.is_set():
+                    if hasattr(stage.x, "get_position"):
+                        with contextlib.suppress(Exception):
+                            pos = float(await stage.x.get_position())
+                            now_t = time.monotonic()
+                            enc_t.append(now_t)
+                            enc_x.append(pos)
+                            _flush_ready(now_t, final=False)
+                    await asyncio.sleep(0.015)
+
             stop_poll = asyncio.Event()
-            poll_task = asyncio.create_task(_poll_x(stop_poll, enc_t, enc_x))
+            poll_task = asyncio.create_task(_poll_and_flush(stop_poll))
             active = True
             try:
                 await stage.x.move_abs(end_x, wait=True)
@@ -472,20 +575,22 @@ async def run_overview_pass(  # noqa: C901, PLR0915
             enc_t.append(time.monotonic())
             enc_x.append(end_x)
 
-            t0, t1 = enc_t[0], enc_t[-1]
-            span_t = max(t1 - t0, 1e-6)
             use_enc = len(enc_t) >= 4 and (enc_t[-2] > enc_t[0])
-            for ch_id, buf in row_frames.items():
-                x_samples: list[tuple[float, np.ndarray]] = []
-                for tf, frame_arr in buf:
-                    x_um = (
-                        float(np.interp(tf, enc_t, enc_x))
-                        if use_enc
-                        else start_x + max(0.0, min(1.0, (tf - t0) / span_t)) * (end_x - start_x)
-                    )
-                    if x_lo <= x_um <= x_hi:
-                        x_samples.append((x_um, frame_arr))
-                grids[ch_id].add_strip(y_um, x_samples)
+            _flush_ready(enc_t[-1], final=True)
+            for ch_id in cameras:
+                timing_rows[ch_id].append(
+                    {
+                        "row_idx": idx,
+                        "y_um": float(y_um),
+                        "start_x": float(start_x),
+                        "end_x": float(end_x),
+                        "use_enc": bool(use_enc),
+                        "enc_t": [float(v) for v in enc_t],
+                        "enc_x": [float(v) for v in enc_x],
+                        "frame_t": row_frame_t[ch_id],
+                        "frame_x": row_frame_x[ch_id],
+                    }
+                )
 
             if on_row is not None:
                 on_row(idx, total, y_um)
@@ -537,4 +642,370 @@ async def run_overview_pass(  # noqa: C901, PLR0915
             pixel_x_um=px_x_um,
             pixel_y_um=px_y_um,
         )
+        timing_path = targets[ch_id].with_name(targets[ch_id].name.removesuffix(".ome.zarr") + ".timing.json")
+        timing_payload = {
+            "channel": ch_id,
+            "x_lo": float(x_lo),
+            "x_hi": float(x_hi),
+            "y_lo": float(y_lo),
+            "y_hi": float(y_hi),
+            "pixel_x_um": float(px_x_um),
+            "pixel_y_um": float(px_y_um),
+            "speed_um_s": float(cfg.speed_um_s),
+            "acceleration_um_s2": float(cfg.acceleration_um_s2),
+            "rows": timing_rows[ch_id],
+        }
+        await asyncio.to_thread(timing_path.write_text, json.dumps(timing_payload))
+    return written
+
+
+async def run_daq_overview_pass(
+    *,
+    stage: Any,
+    channels: Mapping[str, tuple[str, Any]],
+    lasers: Sequence[Any],
+    recorder: Any,
+    storage: Any,
+    tmp_base_subpath: Any,
+    tmp_base_dir: Path,
+    cfg: OverviewConfig,
+    targets: Mapping[str, Path],
+    exposure_s_by_cam: Mapping[str, float],
+    magnification_by_cam: Mapping[str, float],
+    on_row: OverviewRowCallback | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> dict[str, Path]:
+    """Run a laser-on 2D overview using the free-run DAQ hardware encoder + ``open_stack`` (zero polling).
+
+    Each row captures raw frames via ``open_stack`` / ``begin_batch(TriggerMode.OFF)`` while the
+    NI DAQ records every ``0.025 µm`` X4 encoder transition and ``Expose Out`` rising edge.
+    Frames are matched 1-to-1 by hardware frame number, interpolated against the hardware encoder
+    trace, and splatted onto a persistent GPU ``(sum, weight)`` grid at ``(pixel_x_um, pixel_y_um)``.
+    Outputs are ``uint16`` (no 255 clipping), plus ``*.counts.ome.zarr`` and ``*.timing.json``.
+    """
+    import shutil  # noqa: PLC0415
+
+    from ome_zarr_writer import WriterSettings  # noqa: PLC0415
+
+    from vxl.devices.camera.base import CaptureState  # noqa: PLC0415
+
+    if not cfg.y_positions_um:
+        raise ValueError("run_daq_overview_pass requires at least one Y row")
+
+    info = await stage.x.get_continuous_scan_info()
+    if info is None:
+        raise RuntimeError("stage x axis has no continuous scan encoder info")
+    edge_spacing = float(info.edge_spacing)
+    x4_step = edge_spacing / 4.0
+
+    lower_x = await stage.x.get_lower_limit() if hasattr(stage.x, "get_lower_limit") else -1e9
+    upper_x = await stage.x.get_upper_limit() if hasattr(stage.x, "get_upper_limit") else 1e9
+    x_lo = max(lower_x, min(cfg.x_range_um))
+    x_hi = min(upper_x, max(cfg.x_range_um))
+    y_lo = min(cfg.y_positions_um) - 0.5 * cfg.y_fov_um
+    y_hi = max(cfg.y_positions_um) + 0.5 * cfg.y_fov_um
+    px_x_um, px_y_um = cfg.resolved_pixel_xy
+    plane_spacing_q = max(x4_step, round(px_x_um / x4_step) * x4_step)
+
+    grids: dict[str, _OverviewAccumulator] = {
+        ch_id: _OverviewAccumulator(
+            x_lo=x_lo,
+            x_hi=x_hi,
+            y_lo=y_lo,
+            y_hi=y_hi,
+            y_fov_um=cfg.y_fov_um,
+            pixel_x_um=px_x_um,
+            pixel_y_um=px_y_um,
+            sheet_angle_deg=cfg.sheet_angle_deg,
+            sheet_axis=cfg.sheet_axis,
+            compensate_rolling_shutter=cfg.compensate_rolling_shutter,
+            geometry=cfg.camera_geometry.get(ch_id) if cfg.camera_geometry else None,
+        )
+        for ch_id in channels
+    }
+    for grid in grids.values():
+        grid.warmup()
+
+    tmp_settings = WriterSettings(
+        max_level=0,
+        shard_z_chunks=1,
+        batch_z_shards=1,
+        compression="none",
+        skip_empty_chunks=False,
+        use_gpu=False,
+        live_resample=False,
+    )
+    timing_rows: dict[str, list[dict[str, Any]]] = {ch_id: [] for ch_id in channels}
+
+    prev_x = await _capture_axis_motion(stage.x)
+    prev_y = await _capture_axis_motion(stage.y)
+    prev_z = await _capture_axis_motion(stage.z)
+
+    for laser in lasers:
+        if hasattr(laser, "enable_laser_output"):
+            await laser.enable_laser_output()
+        else:
+            await laser.enable_output()
+
+    try:
+        await stage.z.move_abs(cfg.z_um, wait=True)
+        total = len(cfg.y_positions_um)
+        for idx, y_um in enumerate(cfg.y_positions_um, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            cur_x = await stage.x.get_position() if hasattr(stage.x, "get_position") else x_lo
+            if cfg.serpentine:
+                start_x, end_x = (x_lo, x_hi) if abs(cur_x - x_lo) <= abs(cur_x - x_hi) else (x_hi, x_lo)
+            else:
+                start_x, end_x = x_lo, x_hi
+
+            await _set_axis_motion(
+                stage.x, speed=prev_x.speed, acceleration=prev_x.acceleration, ramptime_ms=prev_x.ramptime_ms
+            )
+            await asyncio.gather(stage.y.move_abs(y_um, wait=True), stage.x.move_abs(start_x, wait=True))
+
+            dist = abs(end_x - start_x)
+            direction: Literal[1, -1] = 1 if end_x >= start_x else -1
+            n_planes = max(1, round(dist / plane_spacing_q))
+            d_ramp = (cfg.speed_um_s * cfg.speed_um_s) / max(cfg.acceleration_um_s2, 1.0)
+            est_sweep_s = (
+                (dist - d_ramp) / cfg.speed_um_s + 2.0 * cfg.speed_um_s / cfg.acceleration_um_s2
+                if dist >= d_ramp
+                else 2.0 * math.sqrt(dist / max(cfg.acceleration_um_s2, 1.0))
+            )
+            max_frames_map = {
+                cam_id: max(
+                    64,
+                    math.ceil((est_sweep_s + 2.0) / max(exposure_s_by_cam.get(cam_id, 0.001), 0.0005) * 1.35) + 128,
+                )
+                for cam_id, _ in channels.values()
+            }
+            expose_out_map = {cam_id: float(exposure_s_by_cam.get(cam_id, 0.001)) for cam_id, _ in channels.values()}
+            origin = await stage.x.get_position()
+            use_hw_scan = hasattr(stage.x, "prepare_continuous_scan") and hasattr(stage.x, "start_continuous_scan")
+            prepared_hw = False
+            window_armed = False
+            row_subpath = tmp_base_subpath / f".ov_tmp_{idx:04d}"
+            row_dir = tmp_base_dir / f".ov_tmp_{idx:04d}"
+            opened = False
+            try:
+                if use_hw_scan:
+                    prepared = await stage.x.prepare_continuous_scan(float(start_x), float(cfg.speed_um_s))
+                    origin = float(prepared["origin"])
+                    prepared_hw = True
+                    if getattr(info, "window_available", False) and hasattr(stage.x, "arm_scan_window"):
+                        enc_pos = float(prepared.get("encoder_position", start_x))
+                        span = (end_x - enc_pos) * direction
+                        if span <= 0.0:
+                            raise RuntimeError(
+                                f"overview scan window is empty: pos={enc_pos}, end={end_x}, dir={direction}"
+                            )
+                        pad = min(max(1.0, min(10.0, dist * 0.05)), span * 0.25)
+                        win_start = enc_pos + direction * pad
+                        win_end = end_x - direction * pad
+                        await stage.x.arm_scan_window(float(win_start), float(win_end))
+                        window_armed = True
+                else:
+                    await _set_axis_motion(
+                        stage.x, speed=cfg.speed_um_s, acceleration=cfg.acceleration_um_s2, ramptime_ms=cfg.ramptime_ms
+                    )
+                await recorder.arm_free_run(
+                    FreeRunArm(
+                        filter_s=0.0,
+                        origin=float(origin),
+                        edge_spacing=edge_spacing,
+                        speed=float(cfg.speed_um_s),
+                        plane_spacing=float(plane_spacing_q),
+                        first_boundary=float(start_x),
+                        n_planes=n_planes,
+                        direction=direction,
+                        ttl_line=None,
+                        max_frames=max_frames_map,
+                        expose_out_s=expose_out_map,
+                        max_trace_entries=2 * math.ceil(dist / x4_step) + 100_000,
+                    )
+                )
+                await asyncio.gather(
+                    *(
+                        cam.open_stack(
+                            storage=storage,
+                            subpath=row_subpath / f"{ch_id}.ome.zarr",
+                            num_frames=max_frames_map[cam_id],
+                            z_step=float(plane_spacing_q),
+                            magnification=float(magnification_by_cam[cam_id]),
+                            settings=tmp_settings,
+                            voxel_size_yx=None,
+                            channel_label=ch_id,
+                            channel_color="FFFFFF",
+                        )
+                        for ch_id, (cam_id, cam) in channels.items()
+                    )
+                )
+                opened = True
+                await asyncio.gather(
+                    *(cam.begin_batch(max_frames_map[cam_id], TriggerMode.OFF) for cam_id, cam in channels.values())
+                )
+                await recorder.mark_motion()
+                if use_hw_scan:
+                    await stage.x.start_continuous_scan(float(end_x))
+                    deadline_move = asyncio.get_running_loop().time() + est_sweep_s + 30.0
+                    while await stage.x.continuous_scan_moving():
+                        if asyncio.get_running_loop().time() > deadline_move:
+                            raise TimeoutError("overview continuous scan exceeded expected duration")
+                        await asyncio.sleep(0.05)
+                else:
+                    await stage.x.move_abs(end_x, wait=True)
+            finally:
+                with contextlib.suppress(Exception):
+                    await asyncio.gather(*(cam.stop_batch() for _, cam in channels.values()), return_exceptions=True)
+                deadline = asyncio.get_running_loop().time() + 10.0
+                while asyncio.get_running_loop().time() < deadline:
+                    states = await asyncio.gather(
+                        *(cam.capture_state() for _, cam in channels.values()), return_exceptions=True
+                    )
+                    if all(s is CaptureState.DONE or isinstance(s, BaseException) for s in states):
+                        break
+                    await asyncio.sleep(0.02)
+                if window_armed and hasattr(stage.x, "disarm_scan_window"):
+                    with contextlib.suppress(Exception):
+                        await stage.x.disarm_scan_window()
+                if prepared_hw:
+                    with contextlib.suppress(Exception):
+                        await stage.x.reset_continuous_scan()
+
+            recording = await recorder.finish_free_run(10.0)
+            numbers_by_ch = {ch_id: await cam.frame_numbers() for ch_id, (_, cam) in channels.items()}
+            if opened:
+                await asyncio.gather(*(cam.close_stack() for _, cam in channels.values()), return_exceptions=True)
+
+            enc_t = np.asarray(recording.encoder_t_s, dtype=np.float64)
+            enc_x = np.asarray(recording.encoder_position, dtype=np.float64)
+            has_enc = enc_t.size >= 2 and (enc_t[-1] > enc_t[0])
+            enc_step = max(1, enc_t.size // 1000)
+
+            for ch_id, (cam_id, _cam) in channels.items():
+                nums = numbers_by_ch[ch_id]
+                times = match_frames(
+                    recording.exposure_s.get(cam_id, []), nums.numbers, expose_out_s=expose_out_map[cam_id]
+                )
+                f_starts = times.frame_start_s
+                zarr_path = row_dir / f"{ch_id}.ome.zarr" / "0"
+                frame_t_list: list[float] = []
+                frame_x_list: list[float] = []
+                if zarr_path.exists() and len(f_starts) > 0 and has_enc:
+                    store = ts.open({"driver": "zarr3", "kvstore": {"driver": "file", "path": str(zarr_path)}}).result()
+                    ndim = len(store.shape)
+                    z_axis = 0 if ndim == 3 else (1 if ndim == 4 else 2)
+                    n_stored = min(int(store.shape[z_axis]), len(f_starts))
+                    chunk_sz = 128
+                    for k0 in range(0, n_stored, chunk_sz):
+                        k1 = min(n_stored, k0 + chunk_sz)
+                        if ndim == 3:
+                            block = np.asarray(store[k0:k1, :, :].read().result())
+                        elif ndim == 4:
+                            block = np.asarray(store[0, k0:k1, :, :].read().result())
+                        else:
+                            block = np.asarray(store[0, 0, k0:k1, :, :].read().result())
+                        batch: list[tuple[float, np.ndarray, float]] = []
+                        for offset in range(k1 - k0):
+                            t_exp = float(f_starts[k0 + offset])
+                            if not math.isfinite(t_exp):
+                                continue
+                            x_um = float(np.interp(t_exp, enc_t, enc_x))
+                            t_lo_v = max(float(enc_t[0]), t_exp - 0.005)
+                            t_hi_v = min(float(enc_t[-1]), t_exp + 0.005)
+                            dt_v = t_hi_v - t_lo_v
+                            v_inst = (
+                                float((np.interp(t_hi_v, enc_t, enc_x) - np.interp(t_lo_v, enc_t, enc_x)) / dt_v)
+                                if dt_v > 0.0
+                                else 0.0
+                            )
+                            frame_t_list.append(t_exp)
+                            frame_x_list.append(x_um)
+                            if x_lo <= x_um <= x_hi:
+                                batch.append((x_um, block[offset], v_inst))
+                        if batch:
+                            grids[ch_id].splat_batch(y_um, batch, sync=False)
+                    grids[ch_id].sync()
+
+                timing_rows[ch_id].append(
+                    {
+                        "row_idx": idx,
+                        "source": "daq_free_run",
+                        "y_um": float(y_um),
+                        "start_x": float(start_x),
+                        "end_x": float(end_x),
+                        "use_enc": bool(has_enc),
+                        "enc_t_total": int(enc_t.size),
+                        "enc_t": [float(v) for v in enc_t[::enc_step]],
+                        "enc_x": [float(v) for v in enc_x[::enc_step]],
+                        "frame_t": frame_t_list,
+                        "frame_x": frame_x_list,
+                    }
+                )
+
+            await asyncio.to_thread(shutil.rmtree, row_dir, True)
+            if on_row is not None:
+                on_row(idx, total, y_um)
+    finally:
+        with contextlib.suppress(Exception):
+            await recorder.abort()
+        await asyncio.gather(
+            *(
+                laser.disable_laser_output() if hasattr(laser, "disable_laser_output") else laser.disable_output()
+                for laser in lasers
+            ),
+            return_exceptions=True,
+        )
+        await _set_axis_motion(
+            stage.x, speed=prev_x.speed, acceleration=prev_x.acceleration, ramptime_ms=prev_x.ramptime_ms
+        )
+        await _set_axis_motion(
+            stage.y, speed=prev_y.speed, acceleration=prev_y.acceleration, ramptime_ms=prev_y.ramptime_ms
+        )
+        await _set_axis_motion(
+            stage.z, speed=prev_z.speed, acceleration=prev_z.acceleration, ramptime_ms=prev_z.ramptime_ms
+        )
+
+    written: dict[str, Path] = {}
+    for ch_id, grid in grids.items():
+        img, counts = grid.to_array_and_counts(dtype="uint16")
+        written[ch_id] = await asyncio.to_thread(
+            _write_2d_overview_zarr,
+            img,
+            target=targets[ch_id],
+            x_lo=x_lo,
+            y_lo=y_lo,
+            z_um=cfg.z_um,
+            z_step=cfg.y_fov_um,
+            pixel_x_um=px_x_um,
+            pixel_y_um=px_y_um,
+        )
+        counts_name = targets[ch_id].name.removesuffix(".ome.zarr") + ".counts.ome.zarr"
+        await asyncio.to_thread(
+            _write_2d_overview_zarr,
+            counts,
+            target=targets[ch_id].with_name(counts_name),
+            x_lo=x_lo,
+            y_lo=y_lo,
+            z_um=cfg.z_um,
+            z_step=cfg.y_fov_um,
+            pixel_x_um=px_x_um,
+            pixel_y_um=px_y_um,
+        )
+        timing_path = targets[ch_id].with_name(targets[ch_id].name.removesuffix(".ome.zarr") + ".timing.json")
+        timing_payload = {
+            "channel": ch_id,
+            "source": "daq_free_run",
+            "x_lo": float(x_lo),
+            "x_hi": float(x_hi),
+            "y_lo": float(y_lo),
+            "y_hi": float(y_hi),
+            "pixel_x_um": float(px_x_um),
+            "pixel_y_um": float(px_y_um),
+            "speed_um_s": float(cfg.speed_um_s),
+            "acceleration_um_s2": float(cfg.acceleration_um_s2),
+            "rows": timing_rows[ch_id],
+        }
+        await asyncio.to_thread(timing_path.write_text, json.dumps(timing_payload))
     return written

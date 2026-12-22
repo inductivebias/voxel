@@ -49,6 +49,17 @@
       />
       Use GPU
     </label>
+    <label
+      class="flex h-ui-sm items-center gap-2 text-sm whitespace-nowrap text-fg"
+      title="Shift each camera row's stage X destination using rolling-shutter readout time and stage velocity"
+    >
+      <Checkbox
+        value={output.compensate_rolling_shutter}
+        {disabled}
+        onChange={(compensate_rolling_shutter) => reportError(instrument.updateOutput({ compensate_rolling_shutter }))}
+      />
+      Rolling-shutter compensation
+    </label>
   </div>
 
   <div class="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">

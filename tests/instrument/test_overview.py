@@ -241,3 +241,282 @@ def test_overview_frame_area_scales_binned_frames() -> None:
     assert int(nz_y[-1] - nz_y[0] + 1) >= 94
     assert np.all(img[counts > 0] == 120)
     assert float(counts.max()) > 0.0
+
+
+def test_overview_rolling_shutter_compensation_shifts_with_velocity_sign() -> None:
+    """Verify rolling-shutter compensation shifts row destinations along X in the direction of stage velocity."""
+    from vxl.instrument.overview import CameraOverviewGeometry, _OverviewAccumulator  # noqa: PLC0415
+
+    # Frame with sheet_angle_deg=90 (cos=0) so any X spread comes purely from rolling-shutter skew.
+    # 100 rows x 10 cols, readout_time_s=0.01s, v=10000 um/s -> 100 um X skew (10 px at 10 um/px).
+    frame = np.full((100, 10), 200, dtype=np.uint16)
+    geom = CameraOverviewGeometry(pixel_size_um=(10.0, 10.0), readout_time_s=0.01)
+
+    acc_off = _OverviewAccumulator(
+        x_lo=0.0, x_hi=1000.0, y_lo=0.0, y_hi=200.0,
+        y_fov_um=100.0, pixel_x_um=10.0, pixel_y_um=10.0,
+        sheet_angle_deg=90.0, sheet_axis="y", compensate_rolling_shutter=False, geometry=geom,
+    )
+    acc_off.splat_batch(100.0, [(500.0, frame, 10_000.0)], sync=True)
+    nz_off = np.where(np.any(acc_off.to_uint8() > 0, axis=0))[0]
+    assert int(nz_off[-1] - nz_off[0] + 1) <= 2
+
+    acc_on = _OverviewAccumulator(
+        x_lo=0.0, x_hi=1000.0, y_lo=0.0, y_hi=200.0,
+        y_fov_um=100.0, pixel_x_um=10.0, pixel_y_um=10.0,
+        sheet_angle_deg=90.0, sheet_axis="y", compensate_rolling_shutter=True, geometry=geom,
+    )
+    # Mark only bottom row (r=99) bright on +X vs -X to confirm velocity sign flips X offset.
+    bot_frame = np.zeros((100, 10), dtype=np.uint16)
+    bot_frame[99, :] = 200
+    acc_on.splat_batch(100.0, [(500.0, bot_frame, 10_000.0)], sync=True)
+    x_pos = float(np.mean(np.where(acc_on.to_uint8() > 0)[1]))
+
+    acc_rev = _OverviewAccumulator(
+        x_lo=0.0, x_hi=1000.0, y_lo=0.0, y_hi=200.0,
+        y_fov_um=100.0, pixel_x_um=10.0, pixel_y_um=10.0,
+        sheet_angle_deg=90.0, sheet_axis="y", compensate_rolling_shutter=True, geometry=geom,
+    )
+    acc_rev.splat_batch(100.0, [(500.0, bot_frame, -10_000.0)], sync=True)
+    x_neg = float(np.mean(np.where(acc_rev.to_uint8() > 0)[1]))
+
+    # +X moves row 99 to ~550 um (col 55), -X moves row 99 to ~450 um (col 45).
+    assert x_pos > 53.0 and x_neg < 47.0
+
+
+async def test_run_daq_overview_pass_uses_hardware_encoder_and_uint16(tmp_path: Path) -> None:
+    """Verify run_daq_overview_pass matches frames via Expose Out + DAQ encoder and preserves uint16 > 255."""
+    from vxl.devices.camera.base import CaptureState, FrameNumbers  # noqa: PLC0415
+    from vxl.devices.daq.recording import FreeRunRecording  # noqa: PLC0415
+    from vxl.instrument.overview import CameraOverviewGeometry, run_daq_overview_pass  # noqa: PLC0415
+
+    x_axis = _FakeAxis(1000.0)
+    x_axis.get_continuous_scan_info = lambda: _coro(SimpleNamespace(edge_spacing=0.1))  # type: ignore[attr-defined]
+    y_axis = _FakeAxis(500.0)
+    z_axis = _FakeAxis(16000.0)
+    laser = _FakeLaser()
+
+    async def _coro(val):
+        return val
+
+    class _FakeDaqCam:
+        def __init__(self) -> None:
+            self._zarr_0: Path | None = None
+
+        async def open_stack(self, *, storage, subpath, **_kw) -> None:
+            self._zarr_0 = Path(storage) / subpath / "0"
+            self._zarr_0.mkdir(parents=True, exist_ok=True)
+
+        async def begin_batch(self, _n: int, _mode: object) -> None:
+            assert self._zarr_0 is not None
+            arr = np.full((1, 4, 20, 60), 1200, dtype=np.uint16)
+            store = ts.open(
+                {
+                    "driver": "zarr3",
+                    "kvstore": {"driver": "file", "path": str(self._zarr_0)},
+                    "metadata": {
+                        "shape": list(arr.shape),
+                        "data_type": "uint16",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": list(arr.shape)}},
+                    },
+                    "create": True,
+                    "delete_existing": True,
+                }
+            ).result()
+            store[...].write(arr).result()
+
+        async def stop_batch(self) -> None:
+            pass
+
+        async def capture_state(self):
+            return CaptureState.DONE
+
+        async def frame_numbers(self) -> FrameNumbers:
+            return FrameNumbers(numbers=np.array([1, 2, 3, 4], dtype=np.int64), source="camera")
+
+        async def close_stack(self) -> None:
+            pass
+
+    class _FakeRecorder:
+        def __init__(self) -> None:
+            self.armed = 0
+            self.finished = 0
+
+        async def arm_free_run(self, _req) -> None:
+            self.armed += 1
+
+        async def mark_motion(self) -> None:
+            pass
+
+        async def finish_free_run(self, _timeout: float) -> FreeRunRecording:
+            self.finished += 1
+            return FreeRunRecording(
+                rate_hz=100_000.0,
+                samples=100_000,
+                motion_sample=0,
+                exposure_s={"cam0": [0.2, 0.4, 0.6, 0.8]},
+                edge_counts={"cam0": 4},
+                ttl_s=None,
+                virtual_ttl_s=[],
+                encoder_t_s=[0.0, 0.5, 1.0],
+                encoder_position=[1000.0, 1500.0, 2000.0],
+                readback={},
+            )
+
+        async def abort(self) -> None:
+            pass
+
+    rec = _FakeRecorder()
+    cam = _FakeDaqCam()
+    from pathlib import PurePosixPath  # noqa: PLC0415
+
+    cfg = OverviewConfig(
+        x_range_um=(1000.0, 2000.0),
+        y_positions_um=(500.0,),
+        y_step_um=500.0,
+        z_um=16000.0,
+        pixel_x_um=10.0,
+        pixel_y_um=10.0,
+        y_fov_um=600.0,
+        sheet_angle_deg=62.0,
+        sheet_axis="y",
+        camera_geometry={"ch0": CameraOverviewGeometry(frame_area_um=(600.0, 200.0), readout_time_s=0.002)},
+    )
+    out = await run_daq_overview_pass(
+        stage=SimpleNamespace(x=x_axis, y=y_axis, z=z_axis),
+        channels={"ch0": ("cam0", cam)},
+        lasers=[laser],
+        recorder=rec,
+        storage=tmp_path,
+        tmp_base_subpath=PurePosixPath("tmp"),
+        tmp_base_dir=tmp_path / "tmp",
+        cfg=cfg,
+        targets={"ch0": tmp_path / "daq.overview.ome.zarr"},
+        exposure_s_by_cam={"cam0": 0.001},
+        magnification_by_cam={"cam0": 21.6667},
+    )
+    assert rec.armed == 1 and rec.finished == 1
+    assert laser.enables == 1 and laser.disables == 1
+    assert not (tmp_path / "tmp" / ".ov_tmp_0001").exists()
+    arr = np.asarray(ts.open({"driver": "zarr3", "kvstore": {"driver": "file", "path": str(out["ch0"] / "0")}}).result().read().result())[0, 0]
+    assert arr.dtype == np.uint16
+    assert int(arr.max()) == 1200
+    tdata = json.loads((tmp_path / "daq.overview.timing.json").read_text())
+    assert tdata["source"] == "daq_free_run"
+    assert tdata["rows"][0]["frame_x"] == [1200.0, 1400.0, 1600.0, 1800.0]
+
+
+async def test_run_daq_overview_pass_arms_and_disarms_scan_window(tmp_path: Path) -> None:
+    """Verify Zaber scan window lifecycle: prepare -> arm -> start -> disarm -> reset (forward and reverse)."""
+    from pathlib import PurePosixPath  # noqa: PLC0415
+
+    from vxl.devices.camera.base import CaptureState, FrameNumbers  # noqa: PLC0415
+    from vxl.devices.daq.recording import FreeRunRecording  # noqa: PLC0415
+    from vxl.instrument.overview import CameraOverviewGeometry, run_daq_overview_pass  # noqa: PLC0415
+
+    events: list[tuple] = []
+
+    class _HwScanAxis(_FakeAxis):
+        async def get_continuous_scan_info(self):
+            return SimpleNamespace(edge_spacing=0.1, window_available=True)
+
+        async def prepare_continuous_scan(self, start: float, speed: float):
+            events.append(("prepare", start, speed))
+            return {"origin": self.pos, "encoder_position": self.pos}
+
+        async def arm_scan_window(self, start: float, end: float) -> None:
+            events.append(("arm", start, end))
+            if start < end:
+                assert self.pos < start
+            else:
+                assert self.pos > start
+
+        async def start_continuous_scan(self, target: float) -> None:
+            events.append(("start", target))
+            self.pos = target
+
+        async def continuous_scan_moving(self) -> bool:
+            return False
+
+        async def disarm_scan_window(self) -> None:
+            events.append(("disarm",))
+
+        async def reset_continuous_scan(self) -> None:
+            events.append(("reset",))
+
+    class _EmptyCam:
+        async def open_stack(self, **_kw) -> None:
+            pass
+
+        async def begin_batch(self, _n: int, _mode: object) -> None:
+            pass
+
+        async def stop_batch(self) -> None:
+            pass
+
+        async def capture_state(self):
+            return CaptureState.DONE
+
+        async def frame_numbers(self) -> FrameNumbers:
+            return FrameNumbers(numbers=np.array([], dtype=np.int64), source="camera")
+
+        async def close_stack(self) -> None:
+            pass
+
+    class _EmptyRecorder:
+        async def arm_free_run(self, _req) -> None:
+            pass
+
+        async def mark_motion(self) -> None:
+            pass
+
+        async def finish_free_run(self, _timeout: float) -> FreeRunRecording:
+            return FreeRunRecording(
+                rate_hz=100_000.0,
+                samples=1000,
+                motion_sample=0,
+                exposure_s={"cam0": []},
+                edge_counts={"cam0": 0},
+                ttl_s=None,
+                virtual_ttl_s=[],
+                encoder_t_s=[0.0, 1.0],
+                encoder_position=[1000.0, 2000.0],
+                readback={},
+            )
+
+        async def abort(self) -> None:
+            pass
+
+    x_axis = _HwScanAxis(1000.0)
+    cfg = OverviewConfig(
+        x_range_um=(1000.0, 2000.0),
+        y_positions_um=(500.0, 1000.0),
+        y_step_um=500.0,
+        z_um=16000.0,
+        serpentine=True,
+        pixel_x_um=10.0,
+        pixel_y_um=10.0,
+        y_fov_um=600.0,
+        sheet_angle_deg=62.0,
+        sheet_axis="y",
+        camera_geometry={"ch0": CameraOverviewGeometry(frame_area_um=(600.0, 200.0), readout_time_s=0.002)},
+    )
+    await run_daq_overview_pass(
+        stage=SimpleNamespace(x=x_axis, y=_FakeAxis(500.0), z=_FakeAxis(16000.0)),
+        channels={"ch0": ("cam0", _EmptyCam())},
+        lasers=[_FakeLaser()],
+        recorder=_EmptyRecorder(),
+        storage=tmp_path,
+        tmp_base_subpath=PurePosixPath("tmp"),
+        tmp_base_dir=tmp_path / "tmp",
+        cfg=cfg,
+        targets={"ch0": tmp_path / "win.overview.ome.zarr"},
+        exposure_s_by_cam={"cam0": 0.001},
+        magnification_by_cam={"cam0": 21.6667},
+    )
+    kinds = [e[0] for e in events]
+    assert kinds == ["prepare", "arm", "start", "disarm", "reset", "prepare", "arm", "start", "disarm", "reset"]
+    # Forward row (1000 -> 2000): pad = min(10, 50) = 10 -> (1010, 1990)
+    assert events[1] == ("arm", 1010.0, 1990.0)
+    # Reverse serpentine row (2000 -> 1000): pad = 10 -> (1990, 1010)
+    assert events[6] == ("arm", 1990.0, 1010.0)

@@ -356,7 +356,7 @@
       );
       if (!res.ok) return;
       const stats: { min: number; max: number; p1: number; p99: number } = await res.json();
-      vmin = Math.round(stats.p1 * 4) / 4;
+      vmin = Math.round(stats.min * 4) / 4;
       vmax = Math.max(vmin + 0.5, Math.round(stats.p99 * 4) / 4);
     } catch {
       // ignore transient errors
@@ -1005,58 +1005,91 @@
         </div>
       </div>
       {#if browseOpen}
-        <div class="flex flex-col gap-1.5 rounded border border-line bg-canvas p-1.5 text-[11px]">
-          <div class="flex items-center gap-1">
-            <input
-              type="text"
-              bind:value={customZarrPath}
-              placeholder="/data/.../*.ome.zarr"
-              class="min-w-0 flex-1 rounded border border-line bg-panel px-1.5 py-0.5 font-mono text-[11px] text-fg"
-            />
-            <Button
-              variant="quiet"
-              size="xs"
-              onclick={() => {
-                if (customZarrPath.endsWith('.ome.zarr')) void openZarrPath(customZarrPath);
-                else void loadBrowse(customZarrPath);
-              }}
-            >
-              Go
-            </Button>
-          </div>
-          {#if browseError}
-            <div class="text-danger">{browseError}</div>
-          {/if}
-          <div class="max-h-36 overflow-y-auto font-mono">
-            {#if browseParent}
-              <button
-                type="button"
-                class="block w-full truncate rounded px-1 py-0.5 text-left text-fg-muted hover:bg-element-hover"
-                onclick={() => void loadBrowse(browseParent!)}
+        <div
+          class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Open overview OME-Zarr"
+          tabindex="-1"
+          onclick={(e) => {
+            if (e.target === e.currentTarget) browseOpen = false;
+          }}
+          onkeydown={(e) => {
+            if (e.key === 'Escape') browseOpen = false;
+          }}
+        >
+          <div
+            class="flex max-h-[80vh] w-full max-w-3xl flex-col gap-3 rounded-lg border border-line bg-panel p-4 shadow-2xl"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <h3 class="text-sm font-medium text-fg">Open OME-Zarr</h3>
+              <Button variant="quiet" size="xs" onclick={() => (browseOpen = false)}>Close</Button>
+            </div>
+            <div class="flex items-center gap-2">
+              {#if browseParent}
+                <Button variant="outline" size="xs" onclick={() => void loadBrowse(browseParent!)}>Up</Button>
+              {/if}
+              <input
+                type="text"
+                bind:value={customZarrPath}
+                placeholder="/data/.../*.ome.zarr"
+                onkeydown={(e) => {
+                  if (e.key === 'Enter') {
+                    if (customZarrPath.endsWith('.ome.zarr')) void openZarrPath(customZarrPath);
+                    else void loadBrowse(customZarrPath);
+                  }
+                }}
+                class="min-w-0 flex-1 rounded border border-line bg-canvas px-2 py-1 font-mono text-xs text-fg"
+              />
+              <Button
+                variant="outline"
+                size="xs"
+                onclick={() => {
+                  if (customZarrPath.endsWith('.ome.zarr')) void openZarrPath(customZarrPath);
+                  else void loadBrowse(customZarrPath);
+                }}
               >
-                ..
-              </button>
+                Go
+              </Button>
+            </div>
+            <div class="font-mono text-[11px] break-all text-fg-muted">{browseDir}</div>
+            {#if browseError}
+              <div class="text-xs text-danger">{browseError}</div>
             {/if}
-            {#each browseZarrs as zp (zp)}
-              <button
-                type="button"
-                class="block w-full truncate rounded px-1 py-0.5 text-left text-emerald-400 hover:bg-element-hover"
-                title={zp}
-                onclick={() => void openZarrPath(zp)}
-              >
-                {zp.split('/').pop()}
-              </button>
-            {/each}
-            {#each browseFolders as fp (fp)}
-              <button
-                type="button"
-                class="block w-full truncate rounded px-1 py-0.5 text-left text-fg hover:bg-element-hover"
-                title={fp}
-                onclick={() => void loadBrowse(fp)}
-              >
-                {fp.split('/').pop()}/
-              </button>
-            {/each}
+            <div class="min-h-48 flex-1 overflow-y-auto rounded border border-line-faint bg-canvas p-1 font-mono text-xs">
+              {#if browseParent}
+                <button
+                  type="button"
+                  class="block w-full rounded px-2 py-1 text-left text-fg-muted hover:bg-element-hover"
+                  onclick={() => void loadBrowse(browseParent!)}
+                >
+                  ..
+                </button>
+              {/if}
+              {#each browseZarrs as zp (zp)}
+                <button
+                  type="button"
+                  class="block w-full rounded px-2 py-1 text-left break-all text-emerald-400 hover:bg-element-hover"
+                  title={zp}
+                  onclick={() => void openZarrPath(zp)}
+                >
+                  {zp.split('/').pop()}
+                </button>
+              {/each}
+              {#each browseFolders as fp (fp)}
+                <button
+                  type="button"
+                  class="block w-full rounded px-2 py-1 text-left break-all text-fg hover:bg-element-hover"
+                  title={fp}
+                  onclick={() => void loadBrowse(fp)}
+                >
+                  {fp.split('/').pop()}/
+                </button>
+              {/each}
+              {#if !browseParent && browseZarrs.length === 0 && browseFolders.length === 0}
+                <div class="px-2 py-4 text-center text-fg-muted">Empty directory</div>
+              {/if}
+            </div>
           </div>
         </div>
       {/if}
