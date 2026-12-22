@@ -338,7 +338,7 @@ async def run_continuous_scout(  # noqa: C901, PLR0915
     on_warning: Callable[[str], None] | None = None,
     cancel_event: asyncio.Event | None = None,
     strip_profiles_out: list[tuple[float, float, np.ndarray]] | None = None,
-) -> tuple[list[ScoutSample], TissueEnvelope]:
+) -> tuple[list[ScoutSample], TissueEnvelope | None]:
     """Sweep tissue gently with 3-axis motion limits, encoder polling, edge-following, and Z probing."""
     x_lo, x_hi = cfg.x_range_um
     y_lo, y_hi = cfg.y_range_um
@@ -720,6 +720,9 @@ async def run_continuous_scout(  # noqa: C901, PLR0915
         await _set_axis_motion(
             stage.z, speed=prev_z.speed, acceleration=prev_z.acceleration, ramptime_ms=prev_z.ramptime_ms
         )
+
+    if cfg.skip_snr:
+        return samples, None
 
     detected = detect_tissue_samples(
         samples,
