@@ -73,7 +73,9 @@ class LiveOverviewGrid:
         self.y_fov_um = y_fov_um
         self.y_step_um = y_step_um
         self.x_step_um = x_step_um
-        self.ov_y_step = float(y_pixel_um) if y_pixel_um is not None and y_pixel_um > 0 else min(100.0, max(32.0, y_step_um / 16.0))
+        self.ov_y_step = (
+            float(y_pixel_um) if y_pixel_um is not None and y_pixel_um > 0 else min(100.0, max(32.0, y_step_um / 16.0))
+        )
         self.band_um = max(y_fov_um, y_step_um)
         self.n_y = max(1, math.ceil((self.y_hi - self.y_lo + self.band_um) / self.ov_y_step))
         self.n_x = max(1, math.ceil((self.x_hi - self.x_lo) / x_step_um))

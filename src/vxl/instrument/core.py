@@ -2434,7 +2434,7 @@ class Instrument:
             context=telemetry_context,
         )
 
-    async def _execute_acquisition(self, manifest: AcquisitionManifest) -> None:
+    async def _execute_acquisition(self, manifest: AcquisitionManifest) -> None:  # noqa: C901
         """Execute every volume in a running manifest and finalize the acquisition."""
         diagnostics: list[dict[str, Any]] = []
         last_vol = {(vol.task, vol.profile): idx for idx, vol in enumerate(manifest.volumes) if vol.acquire_dark_frames}
@@ -2449,7 +2449,12 @@ class Instrument:
                     end_index = volume_index + 1
                     while end_index < len(manifest.volumes):
                         nxt = manifest.volumes[end_index]
-                        if nxt.task != vol.task or nxt.profile != vol.profile or nxt.scan is None or not nxt.scan.overview:
+                        if (
+                            nxt.task != vol.task
+                            or nxt.profile != vol.profile
+                            or nxt.scan is None
+                            or not nxt.scan.overview
+                        ):
                             break
                         end_index += 1
                     manifest = await self._execute_overview_group(manifest, volume_index, end_index)
@@ -2640,7 +2645,7 @@ class Instrument:
         await self._update_acquisition(manifest)
         return manifest
 
-    async def _execute_overview_group(
+    async def _execute_overview_group(  # noqa: C901, PLR0915
         self,
         manifest: AcquisitionManifest,
         start_index: int,
@@ -2656,15 +2661,18 @@ class Instrument:
 
         vols = manifest.volumes[start_index:end_index]
         first = vols[0]
-        assert first.scan is not None
+        if first.scan is None:
+            raise RuntimeError("Overview volume has no scan plan")
         scan = first.scan
         profile = self._store.value.imaging.profiles[first.profile]
         channels = {uid: self._channels[uid] for uid in profile.channels}
         lasers = self._profile_lasers(profile)
 
         y_positions = tuple(v.y for v in vols)
-        y_step = scan.y_stack.step if scan.y_stack is not None else (
-            abs(y_positions[1] - y_positions[0]) if len(y_positions) > 1 else 500.0
+        y_step = (
+            scan.y_stack.step
+            if scan.y_stack is not None
+            else (abs(y_positions[1] - y_positions[0]) if len(y_positions) > 1 else 500.0)
         )
         dwell_s = (scan.dwell_time_ms if scan.dwell_time_ms is not None else 1.0) / 1000.0
         px_x_um, px_y_um = scan.resolved_overview_pixel_xy
@@ -2697,6 +2705,8 @@ class Instrument:
         resolved_y_fov_um = y_fov_um if y_fov_um is not None else 624.0
         subpath = PurePosixPath("volumes", f"{start_index + 1:06d}", first.profile)
         out_dir = self._system.resolve_storage(manifest.storage, subpath).target
+        if not isinstance(out_dir, Path):
+            raise RuntimeError(f"2D overview requires local filesystem storage, got {type(out_dir).__name__}")
         out_dir.mkdir(parents=True, exist_ok=True)
         targets = {ch_id: out_dir / f"{ch_id}.overview.ome.zarr" for ch_id in channels}
 
@@ -2720,7 +2730,9 @@ class Instrument:
                     manifest = await self._records.acquisitions.complete_volume(
                         manifest.id,
                         volume_index=vol_idx,
-                        warnings=["overview mode: single 2D pass with lasers held on; stage speed may vary during ramps"],
+                        warnings=[
+                            "overview mode: single 2D pass with lasers held on; stage speed may vary during ramps"
+                        ],
                     )
                     completed_rows = row_num
                     next_idx = vol_idx + 1
@@ -2769,6 +2781,7 @@ class Instrument:
                     mag_by_cam[cam_id] = float(self._hal.topology.detection[cam_id].magnification)
                     exp_ms = await ch.camera.props.get_value("exposure_time_ms")
                     exposure_s_by_cam[cam_id] = float(exp_ms) / 1000.0 if exp_ms is not None else 0.001
+
                 def _on_overview_preview(ch_id: str, frame: np.ndarray) -> None:
                     self._schedule_output_preview(ch_id, frame, stream_id="overview-live")
 
@@ -2811,7 +2824,7 @@ class Instrument:
             )
         await self._update_acquisition(manifest)
         logger.info(
-            "Overview pass complete: %d strips → %s (%.1f×%.1f µm/px)",
+            "Overview pass complete: %d strips → %s (%.1fx%.1f µm/px)",
             len(vols),
             list(written.values()),
             px_x_um,
@@ -2985,7 +2998,11 @@ class Instrument:
         if frame.ndim != 2 or not frame.size:
             return
         arr = frame if frame.dtype == np.uint16 else np.clip(np.round(frame), 0, 65535).astype(np.uint16)
-        cam_id = self._channel_config(channel_id).detection if channel_id in self._store.value.imaging.channels else channel_id
+        cam_id = (
+            self._channel_config(channel_id).detection
+            if channel_id in self._store.value.imaging.channels
+            else channel_id
+        )
         frame_idx = int(time.monotonic() * 1000)
         packed = PreviewFrame.from_source(
             arr,
@@ -3001,7 +3018,7 @@ class Instrument:
         if loop is not None:
             asyncio.run_coroutine_threadsafe(self._preview.emit(emission), loop)
         else:
-            asyncio.create_task(self._preview.emit(emission))
+            asyncio.create_task(self._preview.emit(emission))  # noqa: RUF006
 
     def _finalize_live_resample(
         self,
@@ -3368,8 +3385,8 @@ class Instrument:
                 refreshed = await axis.get_continuous_scan_info()
                 if refreshed is not None:
                     info = refreshed
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to raise overview scan acceleration: %s", exc)
         return info, pacing, (await axis.get_lower_limit(), await axis.get_upper_limit())
 
     async def _plan_free_run_pass(

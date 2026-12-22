@@ -264,12 +264,16 @@ async def register_scout(station_id: UUID, body: _RegisterScoutRequest) -> Scout
 
 
 @station_router.get("/{station_id}/scouts/browse")
-async def browse_scouts(station_id: UUID, station: ScopedStationDep, dir: str | None = None) -> dict[str, Any]:
+async def browse_scouts(
+    station_id: UUID,
+    station: ScopedStationDep,
+    target_dir: Annotated[str | None, Query(alias="dir")] = None,
+) -> dict[str, Any]:
     """List subdirectories and `.ome.zarr` stores under `dir` (default: station store root)."""
     del station_id
     roots = _scout_roots(station)
     default_dir = roots[0] if roots else Path.home()
-    target = Path(dir).expanduser().resolve() if dir else default_dir.resolve()
+    target = Path(target_dir).expanduser().resolve() if target_dir else default_dir.resolve()
     if not target.is_dir():
         raise HTTPException(status_code=404, detail=f"Directory not found: {target}")
     folders: list[str] = []
@@ -284,7 +288,12 @@ async def browse_scouts(station_id: UUID, station: ScopedStationDep, dir: str | 
                 folders.append(str(entry))
     except OSError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"dir": str(target), "parent": str(target.parent) if target.parent != target else None, "folders": folders, "zarrs": zarrs}
+    return {
+        "dir": str(target),
+        "parent": str(target.parent) if target.parent != target else None,
+        "folders": folders,
+        "zarrs": zarrs,
+    }
 
 
 @station_router.get("/{station_id}/scouts/{run_id}/stats")
@@ -1390,7 +1399,7 @@ async def start_scout(  # noqa: C901, PLR0915
             write_overview_omezarr(samples, cfg=cfg, target=overview_path, strip_profiles=strip_profiles)
             job["latest_overview_id"] = overview_path.name.removesuffix(".ome.zarr")
 
-            if not cancel_event.is_set():
+            if not cancel_event.is_set() and envelope is not None:
                 t_spacing, t_dwell, t_y_pitch, t_profile = _task_scan_params(
                     instrument,
                     req.task_id,

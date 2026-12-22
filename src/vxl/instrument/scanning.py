@@ -366,9 +366,8 @@ def plan_free_run_pass(
     initial_delay = max(scan.lead_in_edges, math.ceil(ramp / edge) + 2)
     pass_start_0 = -(initial_delay - 1) * edge
     window_end_0 = window_length
-    last_ttl_end_0 = (
-        ((2 if window else 1) + planes * divider + _TRAILING_EDGES) * edge
-        + speed * (longest_frame_s + _LEAD_OUT_S)
+    last_ttl_end_0 = ((2 if window else 1) + planes * divider + _TRAILING_EDGES) * edge + speed * (
+        longest_frame_s + _LEAD_OUT_S
     )
     pass_end_0 = max(last_ttl_end_0, window_end_0 + speed * _LEAD_OUT_S) + ramp
     runway_warnings: list[str] = []

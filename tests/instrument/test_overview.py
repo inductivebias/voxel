@@ -28,6 +28,7 @@ class _FakeAxis:
         return 200_000.0
 
     async def move_abs(self, target: float, *, wait: bool = True) -> None:
+        del wait
         self.moves.append(target)
         self.pos = target
 
@@ -113,16 +114,21 @@ async def test_run_overview_pass_keeps_lasers_on_and_writes_10um_zarr(tmp_path: 
     zarr_dir = out["ch0"]
     meta = json.loads((zarr_dir / "zarr.json").read_text())
     assert "voxel_scout" not in meta["attributes"]
-    scale = meta["attributes"]["ome"]["multiscales"][0]["datasets"][0]["coordinateTransformations"][0]["transformations"][0]["scale"]
+    scale = meta["attributes"]["ome"]["multiscales"][0]["datasets"][0]["coordinateTransformations"][0][
+        "transformations"
+    ][0]["scale"]
     assert scale[2:] == [10.0, 10.0]
     ds = ts.open({"driver": "zarr3", "kvstore": {"driver": "file", "path": str(zarr_dir / "0")}}).result()
     arr = np.asarray(ds.read().result())[0, 0]
     # y_positions=(500, 1000, 1500) with y_fov_um=624 -> y_lo=188..y_hi=1812 -> 163 rows;
     # gaps don't exist here because 500 < 624, so test a sparse strip with y_step=2000 > 624:
-    assert ds.shape[0] == 1 and ds.shape[1] == 1 and ds.shape[3] == 100
+    assert ds.shape[0] == 1
+    assert ds.shape[1] == 1
+    assert ds.shape[3] == 100
     nz = arr[arr > 0]
     assert nz.size > 0
-    assert int(nz.min()) >= 180 and int(nz.max()) <= 200
+    assert int(nz.min()) >= 180
+    assert int(nz.max()) <= 200
 
 
 async def test_overview_leaves_zero_gaps_when_y_step_exceeds_fov(tmp_path: Path) -> None:
@@ -158,7 +164,12 @@ async def test_overview_leaves_zero_gaps_when_y_step_exceeds_fov(tmp_path: Path)
         cfg=cfg,
         targets={"ch0": tmp_path / "sparse.overview.ome.zarr"},
     )
-    arr = np.asarray(ts.open({"driver": "zarr3", "kvstore": {"driver": "file", "path": str(out["ch0"] / "0")}}).result().read().result())[0, 0]
+    arr = np.asarray(
+        ts.open({"driver": "zarr3", "kvstore": {"driver": "file", "path": str(out["ch0"] / "0")}})
+        .result()
+        .read()
+        .result()
+    )[0, 0]
     # y_lo=700, y_hi=3300 -> 260 rows; x_lo=1000, x_hi=2000 at 20um -> 50 cols; middle rows 65..195 must be 0
     assert arr.shape == (260, 50)
     assert np.all(arr[65:195, :] == 0)
@@ -253,18 +264,34 @@ def test_overview_rolling_shutter_compensation_shifts_with_velocity_sign() -> No
     geom = CameraOverviewGeometry(pixel_size_um=(10.0, 10.0), readout_time_s=0.01)
 
     acc_off = _OverviewAccumulator(
-        x_lo=0.0, x_hi=1000.0, y_lo=0.0, y_hi=200.0,
-        y_fov_um=100.0, pixel_x_um=10.0, pixel_y_um=10.0,
-        sheet_angle_deg=90.0, sheet_axis="y", compensate_rolling_shutter=False, geometry=geom,
+        x_lo=0.0,
+        x_hi=1000.0,
+        y_lo=0.0,
+        y_hi=200.0,
+        y_fov_um=100.0,
+        pixel_x_um=10.0,
+        pixel_y_um=10.0,
+        sheet_angle_deg=90.0,
+        sheet_axis="y",
+        compensate_rolling_shutter=False,
+        geometry=geom,
     )
     acc_off.splat_batch(100.0, [(500.0, frame, 10_000.0)], sync=True)
     nz_off = np.where(np.any(acc_off.to_uint8() > 0, axis=0))[0]
     assert int(nz_off[-1] - nz_off[0] + 1) <= 2
 
     acc_on = _OverviewAccumulator(
-        x_lo=0.0, x_hi=1000.0, y_lo=0.0, y_hi=200.0,
-        y_fov_um=100.0, pixel_x_um=10.0, pixel_y_um=10.0,
-        sheet_angle_deg=90.0, sheet_axis="y", compensate_rolling_shutter=True, geometry=geom,
+        x_lo=0.0,
+        x_hi=1000.0,
+        y_lo=0.0,
+        y_hi=200.0,
+        y_fov_um=100.0,
+        pixel_x_um=10.0,
+        pixel_y_um=10.0,
+        sheet_angle_deg=90.0,
+        sheet_axis="y",
+        compensate_rolling_shutter=True,
+        geometry=geom,
     )
     # Mark only bottom row (r=99) bright on +X vs -X to confirm velocity sign flips X offset.
     bot_frame = np.zeros((100, 10), dtype=np.uint16)
@@ -273,15 +300,24 @@ def test_overview_rolling_shutter_compensation_shifts_with_velocity_sign() -> No
     x_pos = float(np.mean(np.where(acc_on.to_uint8() > 0)[1]))
 
     acc_rev = _OverviewAccumulator(
-        x_lo=0.0, x_hi=1000.0, y_lo=0.0, y_hi=200.0,
-        y_fov_um=100.0, pixel_x_um=10.0, pixel_y_um=10.0,
-        sheet_angle_deg=90.0, sheet_axis="y", compensate_rolling_shutter=True, geometry=geom,
+        x_lo=0.0,
+        x_hi=1000.0,
+        y_lo=0.0,
+        y_hi=200.0,
+        y_fov_um=100.0,
+        pixel_x_um=10.0,
+        pixel_y_um=10.0,
+        sheet_angle_deg=90.0,
+        sheet_axis="y",
+        compensate_rolling_shutter=True,
+        geometry=geom,
     )
     acc_rev.splat_batch(100.0, [(500.0, bot_frame, -10_000.0)], sync=True)
     x_neg = float(np.mean(np.where(acc_rev.to_uint8() > 0)[1]))
 
     # +X moves row 99 to ~550 um (col 55), -X moves row 99 to ~450 um (col 45).
-    assert x_pos > 53.0 and x_neg < 47.0
+    assert x_pos > 53.0
+    assert x_neg < 47.0
 
 
 async def test_run_daq_overview_pass_uses_hardware_encoder_and_uint16(tmp_path: Path) -> None:
@@ -304,8 +340,9 @@ async def test_run_daq_overview_pass_uses_hardware_encoder_and_uint16(tmp_path: 
             self._zarr_0: Path | None = None
 
         async def open_stack(self, *, storage, subpath, **_kw) -> None:
-            self._zarr_0 = Path(storage) / subpath / "0"
-            self._zarr_0.mkdir(parents=True, exist_ok=True)
+            zarr_0 = Path(storage) / subpath / "0"
+            zarr_0.mkdir(parents=True, exist_ok=True)
+            self._zarr_0 = zarr_0
 
         async def begin_batch(self, _n: int, _mode: object) -> None:
             assert self._zarr_0 is not None
@@ -332,7 +369,7 @@ async def test_run_daq_overview_pass_uses_hardware_encoder_and_uint16(tmp_path: 
             return CaptureState.DONE
 
         async def frame_numbers(self) -> FrameNumbers:
-            return FrameNumbers(numbers=np.array([1, 2, 3, 4], dtype=np.int64), source="camera")
+            return FrameNumbers(numbers=[1, 2, 3, 4], source="camera")
 
         async def close_stack(self) -> None:
             pass
@@ -395,10 +432,17 @@ async def test_run_daq_overview_pass_uses_hardware_encoder_and_uint16(tmp_path: 
         exposure_s_by_cam={"cam0": 0.001},
         magnification_by_cam={"cam0": 21.6667},
     )
-    assert rec.armed == 1 and rec.finished == 1
-    assert laser.enables == 1 and laser.disables == 1
+    assert rec.armed == 1
+    assert rec.finished == 1
+    assert laser.enables == 1
+    assert laser.disables == 1
     assert not (tmp_path / "tmp" / ".ov_tmp_0001").exists()
-    arr = np.asarray(ts.open({"driver": "zarr3", "kvstore": {"driver": "file", "path": str(out["ch0"] / "0")}}).result().read().result())[0, 0]
+    arr = np.asarray(
+        ts.open({"driver": "zarr3", "kvstore": {"driver": "file", "path": str(out["ch0"] / "0")}})
+        .result()
+        .read()
+        .result()
+    )[0, 0]
     assert arr.dtype == np.uint16
     assert int(arr.max()) == 1200
     tdata = json.loads((tmp_path / "daq.overview.timing.json").read_text())
@@ -458,7 +502,7 @@ async def test_run_daq_overview_pass_arms_and_disarms_scan_window(tmp_path: Path
             return CaptureState.DONE
 
         async def frame_numbers(self) -> FrameNumbers:
-            return FrameNumbers(numbers=np.array([], dtype=np.int64), source="camera")
+            return FrameNumbers(numbers=[], source="camera")
 
         async def close_stack(self) -> None:
             pass
@@ -550,7 +594,8 @@ def test_live_overview_snapshot_discovered_and_removed(tmp_path: Path) -> None:
     assert abs(runs[0].bounds.width - 4096.0) < 1e-6
     assert abs(runs[0].bounds.height - 64.0) < 1e-6
     npy = find_scout_live_npy([tmp_path], runs[0].id)
-    assert npy is not None and int(np.load(npy).max()) == 800
+    assert npy is not None
+    assert int(np.load(npy).max()) == 800
 
     _remove_live_overview_snapshot(target)
     assert discover_scouts([tmp_path]) == []

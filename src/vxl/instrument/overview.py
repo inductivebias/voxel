@@ -19,13 +19,14 @@ from vxl.devices.daq.recording import FreeRunArm
 from vxl.instrument.free_run import match_frames
 from vxl.instrument.scout import _capture_axis_motion, _decode_frame, _set_axis_motion
 
+_cuda: Any
 try:
     from numba import cuda as _cuda
 
     logging.getLogger("numba.cuda.cudadrv.driver").setLevel(logging.WARNING)
     _HAS_CUDA = bool(_cuda.is_available() and len(_cuda.gpus) > 0)
 except Exception:
-    _cuda = None  # type: ignore[assignment]
+    _cuda = None
     _HAS_CUDA = False
 
 
@@ -182,7 +183,9 @@ class _OverviewAccumulator:
             dx_um = dy_um
         c0 = 0.5 * (w - 1)
         r0 = 0.5 * (h - 1)
-        readout_s = self.geometry.readout_time_s if (self.geometry is not None and self.compensate_rolling_shutter) else 0.0
+        readout_s = (
+            self.geometry.readout_time_s if (self.geometry is not None and self.compensate_rolling_shutter) else 0.0
+        )
         # Shift each row r by its rolling-shutter time offset (r - r0) * (readout_s / h) * v_um_s along stage X.
         roll_dxg_dr = ((readout_s / max(h, 1)) * v_um_s) / self.pixel_x_um if readout_s > 0.0 else 0.0
         if self.sheet_axis == "y":
@@ -198,12 +201,13 @@ class _OverviewAccumulator:
         if not self._use_gpu:
             return
         dummy = _cuda.to_device(np.zeros((1, 1), dtype=np.uint16), stream=self._stream)
-        _splat_frame_2d_kernel[(1, 1), (1, 1), self._stream](
+        _splat_kernel: Any = _splat_frame_2d_kernel
+        _splat_kernel[(1, 1), (1, 1), self._stream](
             dummy, self._d_sum, self._d_wgt, 0.0, 0.0, -1000.0, -1000.0, 0.0, 0.0, 0.0, 0.0
         )
         self._stream.synchronize()
 
-    def splat_batch(
+    def splat_batch(  # noqa: C901
         self,
         y_um: float,
         x_samples: Sequence[tuple[float, np.ndarray] | tuple[float, np.ndarray, float]],
@@ -221,7 +225,11 @@ class _OverviewAccumulator:
             for item in x_samples:
                 x_um, frame = item[0], item[1]
                 v_um_s = float(item[2]) if len(item) >= 3 else 0.0
-                arr = frame if (isinstance(frame, np.ndarray) and frame.flags.c_contiguous) else np.ascontiguousarray(frame)
+                arr = (
+                    frame
+                    if (isinstance(frame, np.ndarray) and frame.flags.c_contiguous)
+                    else np.ascontiguousarray(frame)
+                )
                 if arr.ndim == 1:
                     arr = arr[None, :]
                 h, w = arr.shape
@@ -229,13 +237,14 @@ class _OverviewAccumulator:
                     continue
                 sig = ((h, w), arr.dtype)
                 if self._d_frame is None or self._d_frame_sig != sig:
-                    self._d_frame = _cuda.device_array((h, w), dtype=arr.dtype)
+                    self._d_frame = _cuda.device_array((h, w), dtype=arr.dtype)  # type: ignore[arg-type]
                     self._d_frame_sig = sig
                 self._d_frame.copy_to_device(arr, stream=self._stream)
                 c0, r0, dxg_dc, dxg_dr, dyg_dc, dyg_dr = self._frame_affine(h, w, v_um_s=v_um_s)
                 base_xg = (x_um - self.x_lo) / self.pixel_x_um
                 blocks = ((h + threads[0] - 1) // threads[0], (w + threads[1] - 1) // threads[1])
-                _splat_frame_2d_kernel[blocks, threads, self._stream](
+                _splat_kernel: Any = _splat_frame_2d_kernel
+                _splat_kernel[blocks, threads, self._stream](
                     self._d_frame,
                     self._d_sum,
                     self._d_wgt,
@@ -345,8 +354,6 @@ def _write_live_overview_snapshot(
     max_dim: int = 2048,
 ) -> None:
     """Atomically write a downsampled `.live.npy` + `.live.json` preview preserving exact stage bounds."""
-    import os  # noqa: PLC0415
-
     import cv2  # noqa: PLC0415
 
     h, w = grid_2d.shape
@@ -368,7 +375,7 @@ def _write_live_overview_snapshot(
     tmp_npy = live_npy.with_name(f".{live_npy.name}.tmp")
     with tmp_npy.open("wb") as f:
         np.save(f, small)
-    os.replace(tmp_npy, live_npy)
+    tmp_npy.replace(live_npy)
 
     meta = {
         "name": target.name.removesuffix(".ome.zarr"),
@@ -383,7 +390,7 @@ def _write_live_overview_snapshot(
     }
     tmp_json = live_json.with_name(f".{live_json.name}.tmp")
     tmp_json.write_text(json.dumps(meta), encoding="utf-8")
-    os.replace(tmp_json, live_json)
+    tmp_json.replace(live_json)
 
 
 def _remove_live_overview_snapshot(target: Path) -> None:
@@ -492,6 +499,7 @@ async def run_overview_pass(  # noqa: C901, PLR0915
     cancel_event: asyncio.Event | None = None,
 ) -> dict[str, Path]:
     """Sweep `cfg.y_positions_um` with lasers held on and write one 2D overview OME-Zarr per channel."""
+    del on_preview
     if not cameras:
         raise ValueError("run_overview_pass requires at least one camera")
     if not cfg.y_positions_um:
@@ -597,12 +605,23 @@ async def run_overview_pass(  # noqa: C901, PLR0915
             row_frame_t: dict[str, list[float]] = {ch_id: [] for ch_id in cameras}
             row_frame_x: dict[str, list[float]] = {ch_id: [] for ch_id in cameras}
 
-            def _flush_ready(cutoff_t: float, *, final: bool = False) -> None:
-                if len(enc_t) < 2 and not final:
+            def _flush_ready(
+                cutoff_t: float,
+                *,
+                final: bool = False,
+                _enc_t: list[float] = enc_t,
+                _enc_x: list[float] = enc_x,
+                _start_x: float = start_x,
+                _end_x: float = end_x,
+                _y_um: float = y_um,
+                _row_frame_t: dict[str, list[float]] = row_frame_t,
+                _row_frame_x: dict[str, list[float]] = row_frame_x,
+            ) -> None:
+                if len(_enc_t) < 2 and not final:
                     return
-                t0_f, t1_f = enc_t[0], enc_t[-1]
+                t0_f, t1_f = _enc_t[0], _enc_t[-1]
                 span_f = max(t1_f - t0_f, 1e-6)
-                use_enc_now = len(enc_t) >= 2 and (enc_t[-1] > enc_t[0])
+                use_enc_now = len(_enc_t) >= 2 and (_enc_t[-1] > _enc_t[0])
                 for ch_id, buf in row_frames.items():
                     if not buf:
                         if final:
@@ -613,31 +632,35 @@ async def run_overview_pass(  # noqa: C901, PLR0915
                     for tf, frame_arr in buf:
                         if final or tf <= cutoff_t:
                             if use_enc_now:
-                                x_um = float(np.interp(tf, enc_t, enc_x))
-                                k = int(np.searchsorted(enc_t, tf, side="right")) - 1
-                                k = max(0, min(k, len(enc_t) - 2))
-                                v_inst = (enc_x[k + 1] - enc_x[k]) / max(enc_t[k + 1] - enc_t[k], 1e-6)
+                                x_um = float(np.interp(tf, _enc_t, _enc_x))
+                                k = int(np.searchsorted(_enc_t, tf, side="right")) - 1
+                                k = max(0, min(k, len(_enc_t) - 2))
+                                v_inst = (_enc_x[k + 1] - _enc_x[k]) / max(_enc_t[k + 1] - _enc_t[k], 1e-6)
                             else:
-                                x_um = start_x + max(0.0, min(1.0, (tf - t0_f) / span_f)) * (end_x - start_x)
-                                v_inst = (end_x - start_x) / span_f
-                            row_frame_t[ch_id].append(float(tf))
-                            row_frame_x[ch_id].append(x_um)
+                                x_um = _start_x + max(0.0, min(1.0, (tf - t0_f) / span_f)) * (_end_x - _start_x)
+                                v_inst = (_end_x - _start_x) / span_f
+                            _row_frame_t[ch_id].append(float(tf))
+                            _row_frame_x[ch_id].append(x_um)
                             if x_lo <= x_um <= x_hi:
                                 ready.append((x_um, frame_arr, v_inst))
                         else:
                             keep.append((tf, frame_arr))
                     buf[:] = keep
                     if ready or final:
-                        grids[ch_id].splat_batch(y_um, ready, sync=final)
+                        grids[ch_id].splat_batch(_y_um, ready, sync=final)
 
-            async def _poll_and_flush(stop_flag: asyncio.Event) -> None:
+            async def _poll_and_flush(
+                stop_flag: asyncio.Event,
+                _enc_t: list[float] = enc_t,
+                _enc_x: list[float] = enc_x,
+            ) -> None:
                 while not stop_flag.is_set():
                     if hasattr(stage.x, "get_position"):
                         with contextlib.suppress(Exception):
                             pos = float(await stage.x.get_position())
                             now_t = time.monotonic()
-                            enc_t.append(now_t)
-                            enc_x.append(pos)
+                            _enc_t.append(now_t)
+                            _enc_x.append(pos)
                             _flush_ready(now_t, final=False)
                     await asyncio.sleep(0.015)
 
@@ -756,7 +779,7 @@ async def run_overview_pass(  # noqa: C901, PLR0915
     return written
 
 
-async def run_daq_overview_pass(
+async def run_daq_overview_pass(  # noqa: C901, PLR0915
     *,
     stage: Any,
     channels: Mapping[str, tuple[str, Any]],
@@ -783,7 +806,7 @@ async def run_daq_overview_pass(
     """
     import shutil  # noqa: PLC0415
 
-    from ome_zarr_writer import WriterSettings  # noqa: PLC0415
+    from ome_zarr_writer import Compression, ScaleLevel, WriterSettings  # noqa: PLC0415
 
     from vxl.devices.camera.base import CaptureState  # noqa: PLC0415
 
@@ -825,10 +848,10 @@ async def run_daq_overview_pass(
         grid.warmup()
 
     tmp_settings = WriterSettings(
-        max_level=0,
+        max_level=ScaleLevel.L0,
         shard_z_chunks=1,
         batch_z_shards=1,
-        compression="none",
+        compression=Compression.NONE,
         skip_empty_chunks=False,
         use_gpu=False,
         live_resample=False,
