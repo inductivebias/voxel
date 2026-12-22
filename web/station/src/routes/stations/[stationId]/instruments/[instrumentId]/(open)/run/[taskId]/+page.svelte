@@ -555,6 +555,21 @@
               {disabled}
             />
           </FieldRow>
+          {#if task.scan.overview}
+            <FieldRow label="Output pixel">
+              <NumberBox
+                value={task.scan.overview_pixel_um ?? 10}
+                min={0.5}
+                step={1}
+                bigStep={5}
+                suffix="µm"
+                aria-label="Overview 2D output pixel size in micrometres"
+                onEditStart={() => instrument.edits.hold()}
+                onChange={(overview_pixel_um, edit) => updateScan({ overview_pixel_um }, edit)}
+                {disabled}
+              />
+            </FieldRow>
+          {/if}
           {#each cameraIds as cameraId, camIndex (cameraId)}
             {@const sampling = cameraSampling(cameraId)}
             <FieldRow label={`${displayName(cameraId)} YZ`}>
