@@ -182,11 +182,9 @@ async def _sync_camera_scan_direction(cameras: Mapping[str, CameraHandle], direc
     target = "Down" if direction == 1 else "Up"
     for camera in cameras.values():
         with suppress(Exception):
-            prop = await camera.props.get("scan_direction")
-            if prop is not None and prop.value != target:
-                opts = getattr(prop.info, "options", None) or ()
-                if target in opts:
-                    await camera.props.set(scan_direction=target)
+            prop = (await camera.props.get("scan_direction")).ok.get("scan_direction")
+            if prop is not None and prop.value != target and prop.options is not None and target in prop.options:
+                await camera.props.set(scan_direction=target)
 
 
 async def _nominal_calibration(camera: CameraHandle) -> dict[str, Any]:
