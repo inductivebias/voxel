@@ -24,8 +24,11 @@ from vxl_records import (
     LocationStatus,
     PlannedVolume,
     StorageSpec,
+    TrackerIds,
     VolumeStatus,
     VoxelRecords,
+    new_image_id,
+    resolve_subject,
 )
 from vxlib.asyncio import settle
 from vxlib.history import Change, HistoryState, UndoHistory
@@ -36,7 +39,7 @@ from vxlib.schema import FrozenModel
 from rigup import DeviceHandle, DeviceInterface, DeviceProps, PropResults, Result
 from vxl.devices.axes import ContinuousAxisHandle, StepMode, TTLStepperConfig
 from vxl.devices.axes.continuous import ContinuousScanInfo
-from vxl.devices.camera import CameraHandle, CaptureState, FrameNumbers, SensorROI
+from vxl.devices.camera import CameraHandle, CaptureState, FrameNumbers, SensorROI, StackIdentity
 from vxl.devices.camera.base import SnapshotFrameInfo, TriggerMode
 from vxl.devices.daq.clocked import EdgePacing, GenerationCountDiscrepancy, Signals
 from vxl.devices.daq.recording import FreeRunArm, FreeRunRecording, PositionRecorderHandle, RecordedPass, RecorderArm
@@ -175,7 +178,12 @@ def _complete_trigger_loopbacks(recorded: RecordedPass, cameras: set[str], frame
 
 
 async def _nominal_calibration(camera: CameraHandle) -> dict[str, Any]:
-    """Uncalibrated row timing: no Expose Out delay, and the line time from the readout time over the rows."""
+    """Uncalibrated row timing: no Expose Out delay, and the line time from the readout time over the rows.
+
+    ``sources`` says where each timing value of the pass comes from: ``"nominal"``, ``"reported"`` or
+    ``"measured"``. It covers the frame end times too, which are the frame starts plus the exposure time set,
+    and the readout order, which is taken to be top-down whatever the camera does.
+    """
     line_time_s = 0.0
     with suppress(Exception):
         readout_ms = await camera.props.get_value("readout_time_ms")
@@ -185,8 +193,23 @@ async def _nominal_calibration(camera: CameraHandle) -> dict[str, Any]:
             size = await camera.props.get_value("frame_size_px")
         rows = size["y"] if isinstance(size, Mapping) else size.y
         if readout_ms is not None and rows:
+            # The time per stored row, after camera and software binning: the resampler delays each row of
+            # the dataset by its index times this. The dataset's acquisition record
+            # (tform/voxel/acquisition.json) gives the time per sensor row instead, which is smaller by both
+            # binning factors.
             line_time_s = float(readout_ms) / 1000 / int(rows)
-    return {"delta_s": 0.0, "line_time_s": line_time_s, "readout_order": "top_down", "source": "nominal"}
+    return {
+        "delta_s": 0.0,
+        "line_time_s": line_time_s,
+        "readout_order": "top_down",
+        "source": "nominal",
+        "sources": {
+            "delta_s": "nominal",
+            "line_time_s": "nominal",
+            "readout_order": "nominal",
+            "frame_end_s": "nominal",
+        },
+    }
 
 
 async def _gather_hardware[T](*calls: Awaitable[T]) -> list[T]:
@@ -1241,14 +1264,21 @@ class Instrument:
             cameras = [self._hal.cameras[d] for d in detections if d in self._hal.cameras]
             await asyncio.gather(*(cam.check_writable(storage) for cam in cameras))
 
+            created_at = datetime.datetime.now(tz=datetime.UTC)
+            subject_id, entered_subject_id = resolve_subject(state.metadata.get("subject_id"), created_at=created_at)
             manifest = AcquisitionManifest(
                 id=uuid.uuid4(),
+                tracker=TrackerIds(
+                    subject_id=subject_id,
+                    entered_subject_id=entered_subject_id,
+                    section=str(state.metadata.get("section") or "").strip() or None,
+                ),
                 instrument=self.path.stem,
                 origin=AcquisitionOrigin(
                     host=self._system.hostname(),
                     operator=request.operator or getpass.getuser(),
                 ),
-                created_at=datetime.datetime.now(tz=datetime.UTC),
+                created_at=created_at,
                 storage=storage,
                 continue_on_error=continue_on_error,
                 state_snapshot=state.model_dump(mode="json"),
@@ -2758,16 +2788,34 @@ class Instrument:
 
         ``frames`` sizes each channel's dataset instead of the volume's frame count, as the bound
         on a free-running camera's frames.
+
+        Each camera is handed what its node needs to write the dataset's acquisition record when the
+        stack closes: the image ID minted here, the run's ``acq-`` ID, the volume and the stage axes.
         """
         volume = manifest.volumes[volume_index]
         settings = self._store.value.output
+        if manifest.tracker is None or (acquisition_id := manifest.tracker.acquisition_id) is None:
+            raise RuntimeError("the running acquisition has no acq- ID to record its datasets under")
+        opened_at = datetime.datetime.now(tz=datetime.UTC)
+        image_ids = {ch_id: new_image_id(opened_at) for ch_id in channels}
 
-        def geometry_kwargs(ch_id: str) -> dict[str, Any]:
+        def stack_kwargs(ch_id: str) -> dict[str, Any]:
             channel = self._channel_config(ch_id)
             geometry = self._hal.topology.detection[channel.detection].acquisition_geometry
             kwargs: dict[str, Any] = {
                 "channel_label": channel.label or ch_id,
                 "channel_color": "FFFFFF" if channel.colormap == "white" else channel.colormap.lstrip("#").upper(),
+                "identity": StackIdentity(
+                    image_id=image_ids[ch_id],
+                    acquisition_id=acquisition_id,
+                    volume=f"{volume_index + 1:06d}",
+                    # Without a calibrated geometry the dataset's origin is its own, not a stage position.
+                    image_axes_to_stage=(
+                        None if geometry is None else dict(zip("zyx", geometry.stage_axes, strict=True))
+                    ),
+                    # Only a free-run pass lists the camera frames that never arrived.
+                    dropped_frames_file=EVENTS_FILE if frames is not None else None,
+                ),
             }
             if (vyx := self._voxel_size_yx(volume, channel.detection)) is not None:
                 kwargs["voxel_size_yx"] = vyx
@@ -2789,7 +2837,7 @@ class Instrument:
             return kwargs
 
         # Validate every channel before any writer starts opening a dataset.
-        geometry = {ch_id: geometry_kwargs(ch_id) for ch_id in channels}
+        kwargs_by_channel = {ch_id: stack_kwargs(ch_id) for ch_id in channels}
         opened = await _gather_hardware(
             *(
                 ch.camera.open_stack(
@@ -2799,7 +2847,7 @@ class Instrument:
                     z_step=volume.z_step,
                     magnification=self._hal.topology.detection[self._channel_config(ch_id).detection].magnification,
                     settings=settings,
-                    **geometry[ch_id],
+                    **kwargs_by_channel[ch_id],
                 )
                 for ch_id, ch in channels.items()
             )
@@ -2811,6 +2859,7 @@ class Instrument:
             manifest.id,
             volume_index=volume_index,
             locations=locations,
+            image_ids=image_ids,
         )
         await self._update_acquisition(manifest)
         return manifest
@@ -3354,9 +3403,7 @@ class Instrument:
         }
         direction: Literal[1, -1] = 1 if planned.end >= planned.start else -1
         start = (
-            (volume.scan.end if direction == -1 else volume.scan.start)
-            if volume.scan is not None
-            else volume.z_start
+            (volume.scan.end if direction == -1 else volume.scan.start) if volume.scan is not None else volume.z_start
         )
 
         progress.prepared = True

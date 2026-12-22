@@ -28,6 +28,7 @@ from vxl.devices.camera.base import (
     IntRange,
     PixelFormat,
     ROIGrid,
+    SensorReadout,
     SensorROI,
     StreamInfo,
     TriggerMode,
@@ -809,6 +810,10 @@ class Kinetix(Camera):
         return self._identity.serial
 
     @property
+    def model(self) -> str | None:
+        return self._identity.product or None
+
+    @property
     @describe(label="Identity")
     def identity(self) -> str:
         identity = self._identity
@@ -947,6 +952,10 @@ class Kinetix(Camera):
                 return None
             self._refresh_timing()
             return self._readout_ms
+
+    @property
+    def sensor_readout(self) -> SensorReadout:
+        return SensorReadout(sensor_mode=self._mode_label, readout_time_ms=self.readout_time_ms)
 
     @numeric(minimum=0.0, step=0.01)
     @describe(label="Frame Rate", units="Hz", stream=True)

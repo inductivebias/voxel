@@ -37,9 +37,13 @@ from .models import (
     PresetRecord,
     RemoteTarget,
     StorageSpec,
+    TrackerIds,
     VolumeStatus,
     ZScanPlanes,
+    acq_id_for,
     default_camera_sampling_yz,
+    new_image_id,
+    resolve_subject,
 )
 from .presets import PresetCatalog
 from .records import SQLiteRecords, VoxelRecords
@@ -83,8 +87,12 @@ __all__ = [
     "SQLiteRecords",
     "StorageRootResolver",
     "StorageSpec",
+    "TrackerIds",
     "VolumeStatus",
     "VoxelRecords",
     "ZScanPlanes",
+    "acq_id_for",
     "default_camera_sampling_yz",
+    "new_image_id",
+    "resolve_subject",
 ]

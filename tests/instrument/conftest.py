@@ -32,6 +32,9 @@ def instrument_config(instrument_template: Path, request: pytest.FixtureRequest)
 @pytest.fixture
 def system(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> System:
     monkeypatch.setattr(System, "config_path", classmethod(lambda _cls: tmp_path / "system.yaml"))
+    # Device controllers build their own System, so a camera that keeps its real writer stores here too.
+    monkeypatch.setenv("VOXEL_STORE", str(tmp_path / "data"))
+    monkeypatch.setenv("VOXEL_SCRATCH", str(tmp_path / "scratch"))
     return System(store=tmp_path / "data", scratch=tmp_path / "scratch", remotes={}, max_ram_fraction=0.1)
 
 

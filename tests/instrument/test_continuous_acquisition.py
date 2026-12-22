@@ -1,6 +1,7 @@
 import asyncio
 import json
 import math
+import re
 import time
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
@@ -44,7 +45,7 @@ from vxl.instrument import (
     ZRange,
 )
 from vxl.instrument.config import TaskPatch
-from vxl.instrument.core import _warn_frame_shortfalls
+from vxl.instrument.core import _nominal_calibration, _warn_frame_shortfalls
 from vxl.instrument.scanning import FreeRunPlan
 
 if TYPE_CHECKING:
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     from vxl_records import AcquisitionManifest, PlannedVolume
 
     from vxl.devices.axes import ContinuousAxisHandle
+    from vxl.devices.camera import CameraHandle
     from vxl.instrument.core import Channel
     from vxl.instrument.scanning import ContinuousPass
 
@@ -94,9 +96,15 @@ def instrument_config(instrument_config: InstrumentConfig, scan_options: dict[st
         devices["scan_recorder"]["init"].update(
             clock_lines=["port0/line0"], frame_period_s={"camera_1": FRAME_PERIOD_S}, ttl_delay_s=TTL_DELAY_S
         )
+    if (camera := options.get("camera")) is not None:
+        # For tests that keep the simulated camera and its writer: no start or stop delay, and a sensor to crop.
+        devices["camera_1"]["init"].update(start_delay_s=0, stop_delay_s=0)
+        devices["camera_1"]["init"]["frame_source"]["sensor_size_px"] = camera["sensor_size_px"]
     for profile in config["default"]["imaging"]["profiles"].values():
         profile["z_step"] = options.get("z_step", 80.0)
         profile["sync"]["daq"].update(duration="65 ms", rest_time="15 ms")
+        if camera is not None:
+            profile["rois"] = {"camera_1": camera["roi"]}
         if axis != "z":
             profile["sync"]["daq"]["waveforms"].pop("z_axis", None)
         if options.get("camera_only"):
@@ -1427,6 +1435,22 @@ async def test_cancel_during_z_positioning_halts_z(opened_instrument, records, w
     assert not writer.batches
 
 
+async def test_nominal_calibration_software_binned_camera_gets_its_line_time_per_stored_row() -> None:
+    # 2000 sensor rows read out in 20 ms and binned by 4 in software.
+    reported = {"readout_time_ms": 20.0, "output_frame_size_px": {"y": 500, "x": 3200}}
+
+    async def get_value(name: str) -> object:
+        return reported[name]
+
+    camera = cast("CameraHandle", SimpleNamespace(props=SimpleNamespace(get_value=get_value)))
+
+    calibration = await _nominal_calibration(camera)
+
+    assert calibration["line_time_s"] == pytest.approx(4e-5), "the resampler delays stored rows, not sensor rows"
+    assert calibration["sources"]["line_time_s"] == "nominal", "spread evenly over the rows, not measured"
+    assert calibration["sources"]["readout_order"] == "nominal", "top-down is assumed; the camera was not asked"
+
+
 class _FreeRunningCamera:
     """Stands in for a free-running camera's writer: frames keep arriving until ``stop_batch``.
 
@@ -1580,7 +1604,18 @@ async def test_free_run_pass_writes_every_frame_time_ttl_and_drop_per_the_contra
     assert camera["channel"] == "gfp"
     assert (camera["frames_delivered"], camera["frames_dropped"], camera["frames_untimed"]) == (23, 2, 0)
     assert camera["exposure_time_ms"] == 10
-    assert camera["calibration"]["source"] == "nominal"
+    assert camera["calibration"] == {
+        "delta_s": 0.0,
+        "line_time_s": 0.0,
+        "readout_order": "top_down",
+        "source": "nominal",
+        "sources": {
+            "delta_s": "nominal",
+            "line_time_s": "nominal",
+            "readout_order": "nominal",
+            "frame_end_s": "nominal",
+        },
+    }, "every timing value is marked nominal, beside the keys the resampler already reads"
     assert scan["recorded"]["cameras"]["camera_1"]["undelivered_after_last"] > 0, "frames in flight at stop"
 
     with np.load(volume / "scan_events.npz") as events:
@@ -1620,6 +1655,83 @@ async def test_free_run_pass_writes_every_frame_time_ttl_and_drop_per_the_contra
     recorder = instrument._hal.recorders["scan_recorder"]
     assert await recorder.get_state() == "idle"
     assert await instrument._hal.stage.scanning_axis.props.get_value("scan_mode") == "IDLE"
+
+
+@pytest.mark.parametrize(
+    "scan_options",
+    [{"free_run": {}, "camera": {"sensor_size_px": "128,256", "roi": {"x": 16, "y": 40, "w": 100, "h": 70}}}],
+    indirect=True,
+)
+async def test_free_run_acquisition_writes_an_acquisition_record_in_every_store_before_the_run_is_final(
+    opened_instrument: Instrument, records: SQLiteRecords, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instrument = opened_instrument
+    plan_free_run(instrument, monkeypatch)
+    await instrument.add_task(
+        AcquisitionTask(
+            id="task",
+            xy=XYDefinition(mode=XYMode.EXPLICIT_POINTS, points=[Point2D(x=0, y=0), Point2D(x=200, y=0)]),
+            profiles=["single_gfp"],
+            z=ZRange(start=1000.0, end=1080.0),
+        )
+    )
+    await instrument.update_metadata(subject_id="mu0042", section="slab 3")
+
+    started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=60)
+
+    manifest = await records.acquisitions.get(started.id)
+    assert manifest.status is AcquisitionStatus.COMPLETED, manifest.failure
+    assert manifest.started_at is not None
+    assert manifest.ended_at is not None
+    run = tmp_path / "data/run"
+    written = json.loads((run / "manifest.json").read_text())
+    acquisition_id = f"acq-{manifest.started_at:%Y%m%d-%H%M%S}-{manifest.id.hex[:12]}"
+    assert written["tracker"] == {"acquisition_id": acquisition_id, "subject_id": "mu0042", "section": "slab 3"}
+    requested = written["state_snapshot"]["imaging"]["profiles"]["single_gfp"]["rois"]["camera_1"]
+    assert requested == {"x": 16, "y": 40, "w": 100, "h": 70}, "the manifest only has the region that was asked for"
+
+    stores = sorted(run.rglob("*.ome.zarr"))
+    assert [store.relative_to(run).as_posix() for store in stores] == [
+        "volumes/000001/single_gfp/gfp.ome.zarr",
+        "volumes/000002/single_gfp/gfp.ome.zarr",
+    ]
+    image_ids = [volume["datasets"]["gfp"]["image_id"] for volume in written["volumes"]]
+    assert len(set(image_ids)) == 2
+    for number, (store, image_id) in enumerate(zip(stores, image_ids, strict=True), 1):
+        record_path = store / "tform/voxel/acquisition.json"
+        record = json.loads(record_path.read_text())
+        steps = {step["kind"]: step for step in record["steps"]}
+        assert re.fullmatch(r"img-\d{8}-\d{6}-[0-9a-f]{12}", image_id)
+        assert (record["image_id"], record["acquisition_id"], record["volume"]) == (
+            image_id,
+            acquisition_id,
+            f"{number:06d}",
+        ), "the record names its store as the manifest does"
+        assert record["camera"] == {"id": "camera_1", "serial": None, "model": None, "sensor_shape_yx": [128, 256]}
+        assert record["image_axes_to_stage"] is None, "this instrument's camera is not calibrated to the stage"
+        assert list(steps) == ["sensor_region", "camera_binning", "camera_mode", "frames_to_planes", "software_binning"]
+        assert steps["sensor_region"] == {"kind": "sensor_region", "offset_yx": [48, 16], "shape_yx": [64, 96]}, (
+            "the region the camera applied after moving the request onto its grid"
+        )
+        events_path = store.parent / "scan_events.npz"
+        with np.load(events_path) as events:
+            numbers = events["camera_1/frame_number"]
+        frames = steps["frames_to_planes"]
+        assert (frames["frame_number_source"], frames["first_frame_number"]) == ("camera", 1)
+        assert frames["frame_count"] == len(numbers) > 0, "one stored frame for each frame the pass time-tagged"
+        assert (record_path.parent / frames["dropped_frames_in"]).resolve() == events_path.resolve()
+        assert record["dtype"] == "uint16"
+        assert record["software"]["name"] == "voxel"
+        assert record_path.stat().st_mtime <= manifest.ended_at.timestamp(), "written before the run was final"
+
+    def files() -> dict[str, tuple[int, int]]:
+        found = (path for path in run.rglob("*") if path.is_file())
+        return {path.relative_to(run).as_posix(): (path.stat().st_mtime_ns, path.stat().st_size) for path in found}
+
+    after_the_run = files()
+    await instrument.close()
+    assert files() == after_the_run, "nothing is rewritten once the run is final, not even when the cameras close"
 
 
 @pytest.mark.parametrize("scan_options", [{"free_run": {"stop_on_frame_drop": True}}], indirect=True)

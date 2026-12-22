@@ -4,9 +4,11 @@ import io
 import os
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
+from cloudpathlib import S3Path
 from pydantic import BaseModel
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
@@ -72,6 +74,28 @@ def atomic_write(path: Path, text: str) -> None:
             pass  # non-POSIX (e.g. Windows): directory fsync unsupported
     finally:
         tmp_path.unlink(missing_ok=True)  # no-op after a successful replace; cleanup on failure
+
+
+def write_whole(path: Path | S3Path, text: str) -> None:
+    """Write ``text`` at ``path`` so that a reader finds all of it or no file.
+
+    Unlike `atomic_write`, the file gets the permissions any new file in its directory would, so a record
+    kept inside a dataset is as readable as the dataset. An object store replaces an object whole.
+    """
+    if isinstance(path, S3Path):
+        path.write_text(text, encoding="utf-8")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        # Opened here, not by mkstemp, which would make the file readable by its owner only.
+        with temporary.open("x", encoding="utf-8", newline="") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _replace_with_retry(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)  # no-op after a successful replace; cleanup on failure
 
 
 class _FlowMapEmitter(RoundTripEmitter):

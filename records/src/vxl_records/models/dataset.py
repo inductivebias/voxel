@@ -42,9 +42,14 @@ _TRANSITIONS = {
 
 
 class Dataset(RecordModel):
-    """One channel dataset nested within an acquisition volume."""
+    """One channel dataset nested within an acquisition volume.
+
+    ``image_id`` (``img-...``) names the stored image for tools that follow it through later processing; it
+    is ``None`` only for datasets registered before image IDs were recorded.
+    """
 
     status: DatasetStatus = DatasetStatus.PENDING
+    image_id: str | None = None
     format: DatasetFormat = DatasetFormat.OME_ZARR
     locations: list[DatasetLocation] = Field(default_factory=list)
 

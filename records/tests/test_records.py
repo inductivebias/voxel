@@ -1,4 +1,5 @@
 import datetime
+import json
 import logging
 from pathlib import Path, PurePosixPath
 from uuid import UUID
@@ -10,10 +11,14 @@ from vxl_records import (
     AcquisitionStatus,
     AcquisitionVolume,
     LegacyImportError,
+    LocalLocation,
+    LocationRole,
+    LocationStatus,
     ManifestNotFoundError,
     SQLiteRecords,
     StorageSpec,
 )
+from vxl_records.models.acquisition import TrackerIds
 
 CREATED_AT = datetime.datetime(2025, 8, 12, 12, tzinfo=datetime.UTC)
 ACQUISITION_ID = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
@@ -67,6 +72,61 @@ async def test_acquisition_lifecycle_persists_revisions_and_portable_projection(
     assert persisted == completed
     assert persisted.status is AcquisitionStatus.COMPLETED
     assert AcquisitionManifest.model_validate_json(projection.read_text(encoding="utf-8")) == persisted
+
+
+async def test_start_acquisition_tracked_manifest_records_its_acq_id_and_omits_unset_tracker_fields(
+    tmp_path: Path,
+) -> None:
+    records = _records(tmp_path)
+    tracked = _manifest().model_copy(update={"tracker": TrackerIds(subject_id="mu0042")})
+
+    created = await records.acquisitions.create(tracked)
+    running = await records.acquisitions.start_acquisition(created.id)
+
+    assert created.tracker == TrackerIds(subject_id="mu0042"), "there is no start time to date the ID until it starts"
+    assert running.started_at is not None
+    acquisition_id = f"acq-{running.started_at:%Y%m%d-%H%M%S}-aaaaaaaaaaaa"
+    assert (await records.acquisitions.get(created.id)).tracker == TrackerIds(
+        acquisition_id=acquisition_id, subject_id="mu0042"
+    )
+    projection = tmp_path / "data" / created.storage.path.as_posix() / "manifest.json"
+    assert json.loads(projection.read_text(encoding="utf-8"))["tracker"] == {
+        "acquisition_id": acquisition_id,
+        "subject_id": "mu0042",
+    }, "a subject recorded as entered, and no section, leave no keys behind"
+
+
+async def test_register_datasets_records_each_channels_image_id(tmp_path: Path) -> None:
+    records = _records(tmp_path)
+    created = await records.acquisitions.create(_manifest())
+    locations = {
+        channel: LocalLocation(
+            role=LocationRole.DESTINATION,
+            status=LocationStatus.WRITING,
+            host="camera-1",
+            path=f"/data/{channel}.ome.zarr",
+        )
+        for channel in ("488", "561")
+    }
+    image_ids = {"488": "img-20250812-120000-0123456789ab", "561": "img-20250812-120000-ba9876543210"}
+
+    registered = await records.acquisitions.register_datasets(
+        created.id, volume_index=0, locations=locations, image_ids=image_ids
+    )
+
+    assert {channel: dataset.image_id for channel, dataset in registered.volumes[0].datasets.items()} == image_ids
+    assert (await records.acquisitions.get(created.id)).volumes[0].datasets == registered.volumes[0].datasets
+
+
+def test_manifest_written_before_tracker_and_image_ids_still_loads() -> None:
+    volume = _manifest().volumes[0].model_dump(mode="json")
+    volume["datasets"] = {"488": {"status": "completed", "format": "ome-zarr", "locations": []}}
+    legacy = {**_manifest().model_dump(mode="json", exclude={"tracker"}), "volumes": [volume]}
+
+    loaded = AcquisitionManifest.model_validate(legacy)
+
+    assert loaded.tracker is None
+    assert loaded.volumes[0].datasets["488"].image_id is None
 
 
 async def test_legacy_import_is_idempotent_and_rolls_back_on_conflict(tmp_path: Path) -> None:

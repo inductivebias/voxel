@@ -143,7 +143,8 @@ def free_run_outputs(
         info: Planned and configured pass facts.
         channels: Per camera id, the channel whose S1 dataset holds its frames.
         exposure_s: Per camera id, the nominal Expose Out time added to each frame start.
-        calibration: Per camera id, the row-timing calibration the resampler should apply.
+        calibration: Per camera id, the row-timing calibration the resampler should apply, with the source
+            of each timing value.
     """
     warnings = list(recording.warnings)
     errors = list(recording.errors)

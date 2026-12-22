@@ -16,6 +16,7 @@ from vxl.devices.camera.base import (
     IntRange,
     PixelFormat,
     ROIGrid,
+    SensorReadout,
     SensorROI,
     StreamInfo,
     TriggerMode,
@@ -108,6 +109,11 @@ class SimulatedCamera(Camera):
         line_interval_us = self._base_line_interval_us * fmt_factor
         effective_rows = self._roi_height_px / self._binning
         return line_interval_us * effective_rows / 1000
+
+    @property
+    def sensor_readout(self) -> SensorReadout:
+        # Modelled as a rolling readout: one line interval for each row read.
+        return SensorReadout(mode="rolling", sensor_mode=self._sensor_mode, readout_time_ms=self.readout_time_ms)
 
     @property
     def sensor_size_px(self) -> IVec2D:

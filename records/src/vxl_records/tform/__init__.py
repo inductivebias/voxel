@@ -1,0 +1,21 @@
+"""Where Voxel keeps the plain-JSON facts that follow an image through later processing.
+
+Every dataset Voxel writes holds them inside itself, under ``tform/voxel/``, so they travel with the pixels
+wherever the dataset is copied:
+
+- ``acquisition.json`` in an acquired dataset: the camera and every step from its sensor to the stored array.
+- ``resample.json`` in a resampled dataset: the one geometric step from the acquired dataset.
+- ``tform_track.json`` in a 2D picture made from a dataset: what it was made from, how, and where its pixels sit.
+
+Each file is written once and never changed afterwards. This package builds the records from plain values;
+the code that knows the values writes the files.
+"""
+
+from pathlib import PurePosixPath
+
+SCHEMA_VERSION = "0.1"
+
+TFORM_DIR = PurePosixPath("tform/voxel")
+ACQUISITION_RECORD = TFORM_DIR / "acquisition.json"
+RESAMPLE_RECORD = TFORM_DIR / "resample.json"
+TFORM_TRACK_RECORD = TFORM_DIR / "tform_track.json"
