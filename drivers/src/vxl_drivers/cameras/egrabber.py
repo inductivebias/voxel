@@ -146,6 +146,7 @@ class VieworksCamera(Camera):
         super().__init__(uid=uid)
         self._pixel_size_um = pixel_size_um if isinstance(pixel_size_um, Vec2D) else Vec2D.parse(pixel_size_um)
         self._dev = get_dev_by_serial(serial)
+        self._serial = serial
 
         # cache static properties
         self._sensor_size_px: IVec2D = self._query_sensor_size_px()
@@ -158,6 +159,10 @@ class VieworksCamera(Camera):
         self._frame_rate_hz = MinMaxProp(min=0.0, max=12.0, val=3.0)
         self._refresh_binning_info()
         self._refresh_exposure_ms()
+
+    @property
+    def serial(self) -> str | None:
+        return self._serial
 
     @property
     def sensor_size_px(self) -> IVec2D:

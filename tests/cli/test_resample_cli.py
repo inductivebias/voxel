@@ -1,5 +1,7 @@
 import io
 import json
+import re
+from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
@@ -7,19 +9,22 @@ import pytest
 from ome_zarr_writer import (
     DownscaleType,
     Dtype,
-    Local,
     OmeZarrDataset,
-    OMEZarrWriter,
     ScaleLevel,
     UIVec3D,
     UVec3D,
     Vec3D,
     WriterConfig,
 )
-from ome_zarr_writer.array.ts import TSArrayReader
+from ome_zarr_writer.array.ts import TSArrayReader, TSArrayWriter
+from ome_zarr_writer.resample import SourceGeometry
+from vxl_records.tform import ACQUISITION_RECORD, RESAMPLE_RECORD, TFORM_TRACK_RECORD
 
 from vxl.cli.main import run
-from vxl.cli.resample import load_free_run_pass
+from vxl.cli.resample import AcquiredImage, load_free_run_pass, read_acquired_image
+
+_S1_IMAGE_ID = "img-20260305-010506-0123456789ab"
+_ACQUISITION_ID = "acq-20260305-010203-0f1e2d3c4b5a"
 
 
 def _write_pass(
@@ -31,31 +36,40 @@ def _write_pass(
     *,
     shear_xz: float = 0.0,
     dropped: tuple[int, ...] = (),
+    encoder: bool = True,
+    channels: Mapping[str, str] | None = None,
+    scan_direction: int = 1,
+    scan_axis: str = "z",
+    pictures: bool = True,
 ) -> None:
-    """Write an S1 dataset, scan.json and scan_events.npz for one camera, as a free-run pass does."""
+    """Write scan.json, scan_events.npz and an S1 dataset per camera, as a free-run pass does.
+
+    `channels` names each camera's channel (default: camera ``cam_a`` on ``green``); every camera gets `frames`.
+    `pictures` says whether the pass asks for the 2D pictures of each resampled dataset.
+    """
+    channels = {"cam_a": "green"} if channels is None else channels
     directory.mkdir(parents=True, exist_ok=True)
     depth, height, width = frames.shape
-    writer = OMEZarrWriter(slots=3)
-    try:
-        writer.begin_stack(
-            WriterConfig(
-                volume_shape=UIVec3D(z=depth, y=height, x=width),
-                voxel_size=UVec3D(z=1.0, y=0.4, x=0.4),
-                dtype=Dtype.UINT16,
-                max_level=ScaleLevel.L0,
-                downscale_type=DownscaleType.MEAN,
-                origin=Vec3D(z=1000.0, y=10.0, x=20.0),
-                shear_xz=shear_xz,
-                channel_label="green",
-            ),
-            Local(target=directory / "green"),
+    for channel in channels.values():
+        config = WriterConfig(
+            volume_shape=UIVec3D(z=depth, y=height, x=width),
+            voxel_size=UVec3D(z=1.0, y=0.4, x=0.4),
+            dtype=Dtype.UINT16,
+            max_level=ScaleLevel.L0,
+            downscale_type=DownscaleType.MEAN,
+            origin=Vec3D(z=1000.0, y=10.0, x=20.0),
+            shear_xz=shear_xz,
+            channel_label=channel,
         )
-        for frame in frames:
-            with writer.new_frame() as lease:
-                np.copyto(lease, frame)
-        writer.end_stack()
-    finally:
-        writer.close()
+        # Written directly: the frame writer's worker processes take longer to start than these tests run.
+        store = directory / f"{channel}.ome.zarr"
+        config.dataset.write_metadata(store)
+        array = TSArrayWriter()
+        array.open(store / "0")
+        try:
+            array.write_slice(0, 0, frames)
+        finally:
+            array.close()
     scan = {
         "mode": "free_run",
         "free_run": {
@@ -64,14 +78,15 @@ def _write_pass(
             "plane_spacing_um": 2.0,
             "dwell_time_ms": 3.0,
             "stage_speed_um_s": 666.7,
-            "scan_axis": "z",
-            "scan_direction": 1,
+            "scan_axis": scan_axis,
+            "scan_direction": scan_direction,
             "ttl_source": "virtual",
             "sync": "independent",
             "output_frame": "camera",
+            "save_2d_image": pictures,
             "cameras": {
-                "cam_a": {
-                    "channel": "green",
+                camera_id: {
+                    "channel": channel,
                     "frames_delivered": depth,
                     "frames_dropped": len(dropped),
                     "frames_untimed": int(np.count_nonzero(np.isnan(frame_start_s))),
@@ -83,23 +98,49 @@ def _write_pass(
                         "source": "nominal",
                     },
                 }
+                for camera_id, channel in channels.items()
             },
         },
     }
     (directory / "scan.json").write_text(json.dumps(scan), encoding="utf-8")
+    travelled = scan_direction * 2.0 * np.arange(ttl_s.size)
+    trace = {"encoder_t_s": ttl_s, "encoder_um": travelled} if encoder else {}
+    per_camera = {
+        "frame_start_s": frame_start_s,
+        "frame_end_s": frame_end_s,
+        "frame_number": np.arange(depth),
+        "dropped_frame_number": np.asarray(dropped, dtype=np.int64),
+    }
     np.savez(
         directory / "scan_events.npz",
         ttl_s=ttl_s,
         virtual_ttl_s=ttl_s,
-        encoder_t_s=ttl_s,
-        encoder_um=2.0 * np.arange(ttl_s.size),
-        **{
-            "cam_a/frame_start_s": frame_start_s,
-            "cam_a/frame_end_s": frame_end_s,
-            "cam_a/frame_number": np.arange(depth),
-            "cam_a/dropped_frame_number": np.asarray(dropped, dtype=np.int64),
-        },
+        **trace,
+        **{f"{camera_id}/{name}": values for camera_id in channels for name, values in per_camera.items()},
     )
+
+
+def _write_acquisition_record(pass_dir: Path, content: str, *, channel: str = "green") -> None:
+    """Write `content` as the record inside one S1 dataset of the pass, where the acquisition leaves it."""
+    record = pass_dir / f"{channel}.ome.zarr" / ACQUISITION_RECORD
+    record.parent.mkdir(parents=True)
+    record.write_text(content, encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def resampled_pass(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A pass whose S1 names its image, its acquisition and its stage axes, resampled once into ``resampled``."""
+    ttl = np.arange(4) * 3.0e-3
+    pass_dir = tmp_path_factory.mktemp("resampled_pass") / "pass"
+    _write_pass(pass_dir, np.full((3, 4, 6), 1000, dtype=np.uint16), ttl, ttl[:-1], ttl[1:], shear_xz=0.5)
+    acquired = {
+        "image_id": _S1_IMAGE_ID,
+        "acquisition_id": _ACQUISITION_ID,
+        "image_axes_to_stage": {"z": "x", "y": "y", "x": "z"},
+    }
+    _write_acquisition_record(pass_dir, json.dumps(acquired))
+    assert run(["resample", str(pass_dir)], stdout=io.StringIO(), stderr=io.StringIO()) == 0
+    return pass_dir
 
 
 def test_load_free_run_pass_rejects_a_triggered_pass(tmp_path: Path) -> None:
@@ -174,3 +215,481 @@ def test_resample_command_angle_override_keeps_the_source_shear_direction(tmp_pa
     assert c1.shear_xz == pytest.approx(-np.cos(np.radians(45.0))), "the angle sets the size, the source the sign"
     record = json.loads((tmp_path / "pass" / "resampled" / "green.resample.json").read_text())
     assert record["time_model"] == "encoder_trace"
+
+
+def test_read_acquired_image_store_without_a_record_returns_none(tmp_path: Path) -> None:
+    assert read_acquired_image(tmp_path / "green.ome.zarr") is None
+
+
+def test_read_acquired_image_record_naming_only_an_image_returns_its_id(tmp_path: Path) -> None:
+    _write_acquisition_record(tmp_path, json.dumps({"image_id": _S1_IMAGE_ID}))
+
+    assert read_acquired_image(tmp_path / "green.ome.zarr") == AcquiredImage(_S1_IMAGE_ID, None, None)
+
+
+@pytest.mark.parametrize(
+    ("written", "expected"),
+    [
+        ({"z": "x", "y": "y", "x": "z"}, {"z": "x", "y": "y", "x": "z"}),
+        (None, None),
+        ({"z": "x"}, None),
+    ],
+)
+def test_read_acquired_image_names_stage_axes_only_when_all_three_are_recorded(
+    tmp_path: Path, written: dict[str, str] | None, expected: dict[str, str] | None
+) -> None:
+    content = {"image_id": _S1_IMAGE_ID, "acquisition_id": _ACQUISITION_ID, "image_axes_to_stage": written}
+    _write_acquisition_record(tmp_path, json.dumps(content))
+
+    assert read_acquired_image(tmp_path / "green.ome.zarr") == AcquiredImage(_S1_IMAGE_ID, _ACQUISITION_ID, expected)
+
+
+@pytest.mark.parametrize("content", ['{"image_id": "img-2026', "[]", '{"schema_version": "0.1"}', '{"image_id": null}'])
+def test_read_acquired_image_record_without_a_readable_image_id_raises(tmp_path: Path, content: str) -> None:
+    _write_acquisition_record(tmp_path, content)
+
+    with pytest.raises(ValueError, match=r"acquisition\.json"):
+        read_acquired_image(tmp_path / "green.ome.zarr")
+
+
+def test_resample_command_pass_with_an_acquisition_record_writes_c1_record_naming_its_input_and_time_model(
+    resampled_pass: Path,
+) -> None:
+    pass_dir = resampled_pass
+    out_dir = pass_dir / "resampled"
+    record_path = out_dir / "green.ome.zarr" / RESAMPLE_RECORD
+    record = json.loads(record_path.read_text())
+    assert (record["schema_version"], record["kind"]) == ("0.1", "free_run_resample")
+    assert record["input_image_id"] == _S1_IMAGE_ID
+    assert re.fullmatch(r"img-\d{8}-\d{6}-[0-9a-f]{12}", record["image_id"])
+    assert record["image_id"] != _S1_IMAGE_ID, "C1 is a new image"
+    assert record["time_model"] == {
+        "ttl_source": "virtual",
+        "between_ttls": "encoder_trace",
+        "events_file": "../../../../scan_events.npz",
+    }
+    assert record["scan_direction"] == 1
+    # Paths are relative to the record, so C1 can move together with its pass.
+    assert (record_path.parent / record["time_model"]["events_file"]).resolve() == (
+        pass_dir / "scan_events.npz"
+    ).resolve()
+    assert (record_path.parent / record["source"]).resolve() == (pass_dir / "green.ome.zarr").resolve()
+    assert (record_path.parent / record["scan_json"]).resolve() == (pass_dir / "scan.json").resolve()
+    assert (record_path.parent / record["overview"]).resolve() == (out_dir / "green.overview.ome.zarr").resolve()
+    assert record["row_timing"] == {
+        "delta_s": 0.0,
+        "line_time_s": 0.0,
+        "readout_order": "top_down",
+        "source": "nominal",
+    }
+    assert record["output_frame"] == "camera"
+    assert record["camera_frame_mapping"] == record["matrix"], "C1 was written through the camera-frame mapping"
+    stage = np.asarray(record["stage_frame_mapping"])
+    assert stage.shape == (4, 4)
+    assert stage[0, 1] == pytest.approx(0.4 * 0.5 / 2.0), "a 0.4 um column at shear 0.5 is 0.1 of a 2 um plane on"
+    assert record["resampling"] == {
+        "weights": "time_overlap",
+        "lateral": "2-tap",
+        "reduction": "weighted_mean",
+        "fill": 0.0,
+    }
+    c1 = OmeZarrDataset.read_metadata(out_dir / "green.ome.zarr")
+    written = SourceGeometry.read(c1)
+    grid = record["output_grid"]
+    assert grid["shape"] == [c1.volume_shape.z, c1.volume_shape.y, c1.volume_shape.x]
+    assert grid["voxel_um"] == pytest.approx([written.voxel_size.z, written.voxel_size.y, written.voxel_size.x])
+    assert grid["origin_um"] == pytest.approx([written.origin.z, written.origin.y, written.origin.x])
+    assert (grid["shear_xz"], grid["shear_yz"]) == pytest.approx((0.5, 0.0)), "a camera-frame C1 keeps S1's shear"
+    assert grid["dtype"] == "uint16"
+    assert record["software"]["name"] == "voxel"
+    beside = json.loads((out_dir / "green.resample.json").read_text())
+    assert beside["time_model"] == "encoder_trace", "the file beside C1 keeps its own layout"
+    assert "image_id" not in beside
+    relocated = {"time_model", "source", "image_2d", "overview", "scan_json"}
+    assert {key: record[key] for key in beside if key not in relocated} == {
+        key: value for key, value in beside.items() if key not in relocated
+    }, "the record inside C1 holds everything else the file beside it does, unchanged"
+
+
+def test_resample_command_pass_with_an_acquisition_record_writes_picture_records_naming_c1_and_the_acquisition(
+    resampled_pass: Path,
+) -> None:
+    out_dir = resampled_pass / "resampled"
+    c1_record = out_dir / "green.ome.zarr" / RESAMPLE_RECORD
+    tracks = {}
+    for picture in ("green.2d", "green.overview"):
+        track_path = out_dir / f"{picture}.ome.zarr" / TFORM_TRACK_RECORD
+        track = tracks[picture] = json.loads(track_path.read_text())
+        assert (track["schema_version"], track["kind"]) == ("0.1", "mean_projection")
+        assert "image_id" not in track, "a picture has no image ID of its own"
+        assert track["derived_from"] == {
+            "acquisition_id": _ACQUISITION_ID,
+            "image_id": json.loads(c1_record.read_text())["image_id"],
+            "record": "../../../green.ome.zarr/tform/voxel/resample.json",
+        }
+        assert (track_path.parent / track["derived_from"]["record"]).resolve() == c1_record.resolve()
+        assert track["position"]["axes"] == ["z", "y", "x"]
+        assert track["position"]["stage_axes"] == ["x", "y", "z"]
+        assert track["position"]["frame"] == "camera", "the rows are C1's own sheared coordinates"
+        assert track["position"]["scan_direction"] == 1
+        assert track["position"]["averaged_um"] == pytest.approx([6.0, 0.0, 3.0]), "3 planes of 2 um, sheared 0.5"
+    assert tracks["green.2d"]["how"] == {"mean_along": "z", "resampled_to_pixel_um": None}
+    assert tracks["green.overview"]["how"] == {"mean_along": "z", "resampled_to_pixel_um": 1.0}
+    # C1's first voxel is at z 1001, y 10 and, sheared, x 20 + 0.5 * 1001. The middle of its 3 planes is one
+    # plane on: 2 um in z and so 1 um in x.
+    np.testing.assert_allclose(
+        tracks["green.2d"]["position"]["pixel_to_um"], [[0.0, 0.0, 1003.0], [0.4, 0.0, 10.0], [0.0, 0.4, 521.5]]
+    )
+    # 1 um pixels cut from the same edge as the 0.4 um ones: the first centre is 0.5 - 0.2 um further in.
+    np.testing.assert_allclose(
+        tracks["green.overview"]["position"]["pixel_to_um"],
+        [[0.0, 0.0, 1003.0], [1.0, 0.0, 10.3], [0.0, 1.0, 521.8]],
+    )
+
+
+def test_resample_command_pass_without_an_acquisition_record_writes_records_naming_no_source_and_says_so(
+    tmp_path: Path,
+) -> None:
+    ttl = np.arange(4) * 3.0e-3
+    pass_dir = tmp_path / "pass"
+    frames = np.full((3, 4, 6), 1000, dtype=np.uint16)
+    _write_pass(pass_dir, frames, ttl, ttl[:-1], ttl[1:], encoder=False, scan_axis="x", scan_direction=-1)
+    stdout = io.StringIO()
+
+    status = run(["resample", str(pass_dir)], stdout=stdout, stderr=io.StringIO())
+
+    assert status == 0
+    record = json.loads((pass_dir / "resampled" / "green.ome.zarr" / RESAMPLE_RECORD).read_text())
+    assert record["input_image_id"] is None
+    assert "no tform/voxel/acquisition.json in green.ome.zarr" in stdout.getvalue(), "the missing link is reported"
+    assert record["time_model"]["between_ttls"] == "ttl_piecewise_linear", "no encoder trace: linear between TTLs"
+    track = json.loads((pass_dir / "resampled" / "green.2d.ome.zarr" / TFORM_TRACK_RECORD).read_text())
+    assert track["derived_from"]["acquisition_id"] is None
+    assert track["position"]["stage_axes"] is None, "nothing says this pass's positions are stage positions"
+    assert track["position"]["scan_direction"] == -1
+    np.testing.assert_allclose(
+        track["position"]["pixel_to_um"],
+        [[0.0, 2.0, 1001.0], [0.0, 0.0, 10.6], [0.4, 0.0, 20.0]],
+        err_msg="positions that are not known to be the stage's stay C1's own, in the order the planes were acquired",
+    )
+
+
+def test_resample_command_unreadable_acquisition_record_stops_before_anything_is_written(tmp_path: Path) -> None:
+    ttl = np.arange(4) * 3.0e-3
+    pass_dir = tmp_path / "pass"
+    _write_pass(pass_dir, np.full((3, 4, 6), 1000, dtype=np.uint16), ttl, ttl[:-1], ttl[1:])
+    _write_acquisition_record(pass_dir, '{"image_id": "img-2026')
+    stderr = io.StringIO()
+
+    status = run(["resample", str(pass_dir)], stdout=io.StringIO(), stderr=stderr)
+
+    assert status == 1
+    assert "acquisition.json is not a readable acquisition record" in stderr.getvalue()
+    assert not (pass_dir / "resampled").exists(), "C1 must not be written without knowing which S1 it came from"
+
+
+def _files(folder: Path) -> dict[Path, bytes]:
+    """Every file under `folder` and what it holds."""
+    return {path.relative_to(folder): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+
+
+def _leave_earlier_outputs(out_dir: Path, channel: str = "green") -> None:
+    """Put in `out_dir` what an earlier run of `channel`, and other tools since, would have left there."""
+    names = (
+        f"{channel}.ome.zarr/zarr.json",
+        f"{channel}.ome.zarr/5/zarr.json",
+        f"{channel}.ome.zarr/tform/voxel/resample.json",
+        f"{channel}.ome.zarr/tform/other/notes.json",
+        f"{channel}.ome.zarr/notes.json",
+        f"{channel}.2d.ome.zarr/zarr.json",
+        f"{channel}.2d.ome.zarr/tform/voxel/tform_track.json",
+        f"{channel}.overview.ome.zarr/zarr.json",
+        f"{channel}.overview.ome.zarr/notes.json",
+        f"{channel}.coverage.npz",
+        f"{channel}.resample.json",
+    )
+    for name in names:
+        (out_dir / name).parent.mkdir(parents=True, exist_ok=True)
+        (out_dir / name).write_text(f"EARLIER {name}", encoding="utf-8")
+
+
+@pytest.mark.parametrize("earlier", ["red.ome.zarr", "red.2d.ome.zarr", "red.overview.ome.zarr"])
+def test_resample_command_earlier_dataset_of_any_selected_camera_refuses_before_writing_the_first(
+    tmp_path: Path, earlier: str
+) -> None:
+    ttl = np.arange(4) * 3.0e-3
+    pass_dir = tmp_path / "pass"
+    frames = np.full((3, 4, 6), 1000, dtype=np.uint16)
+    _write_pass(pass_dir, frames, ttl, ttl[:-1], ttl[1:], channels={"cam_a": "green", "cam_b": "red"})
+    out_dir = pass_dir / "resampled"
+    (out_dir / earlier).mkdir(parents=True)
+    (out_dir / earlier / "zarr.json").write_text("EARLIER", encoding="utf-8")
+    stderr = io.StringIO()
+
+    status = run(["resample", str(pass_dir)], stdout=io.StringIO(), stderr=stderr)
+
+    assert status == 1
+    assert f"{earlier} already exists" in stderr.getvalue()
+    assert "--overwrite" in stderr.getvalue(), "the refusal says how to go ahead"
+    assert [path.name for path in out_dir.iterdir()] == [earlier], "the first camera was not resampled either"
+    assert _files(out_dir) == {Path(earlier) / "zarr.json": b"EARLIER"}, "the earlier dataset is as it was"
+
+
+def test_resample_command_overwrite_replaces_a_cameras_earlier_outputs_entirely_with_a_new_image(
+    tmp_path: Path,
+) -> None:
+    ttl = np.arange(4) * 3.0e-3
+    pass_dir = tmp_path / "pass"
+    _write_pass(pass_dir, np.full((3, 4, 6), 1000, dtype=np.uint16), ttl, ttl[:-1], ttl[1:])
+    out_dir = pass_dir / "resampled"
+    _leave_earlier_outputs(out_dir)
+
+    status = run(["resample", str(pass_dir), "--overwrite"], stdout=io.StringIO(), stderr=io.StringIO())
+
+    assert status == 0
+    assert sorted(path.name for path in out_dir.iterdir()) == [
+        "green.2d.ome.zarr",
+        "green.coverage.npz",
+        "green.ome.zarr",
+        "green.overview.ome.zarr",
+        "green.resample.json",
+    ], "the new outputs are in place and the staging folder is gone"
+    left = [path for path, content in _files(out_dir).items() if content.startswith(b"EARLIER")]
+    assert left == [], "nothing of the earlier image stays, in tform or anywhere else inside its datasets"
+    assert not (out_dir / "green.ome.zarr" / "5").exists()
+    assert not (out_dir / "green.ome.zarr" / "tform" / "other").exists()
+    image_id = json.loads((out_dir / "green.ome.zarr" / RESAMPLE_RECORD).read_text())["image_id"]
+    assert re.fullmatch(r"img-\d{8}-\d{6}-[0-9a-f]{12}", image_id), "a dataset written again is a new image"
+    track = json.loads((out_dir / "green.2d.ome.zarr" / TFORM_TRACK_RECORD).read_text())
+    assert track["derived_from"]["image_id"] == image_id, "its pictures are new too and name the new image"
+    assert OmeZarrDataset.read_metadata(out_dir / "green.ome.zarr").volume_shape.z == 3
+    assert np.load(out_dir / "green.coverage.npz")["coverage"].shape == (3, 4)
+    for name in ("green.ome.zarr", "green.2d.ome.zarr", "green.overview.ome.zarr"):
+        noted = json.loads((out_dir / name / "metrics.json").read_text())["target"]
+        assert noted == str(out_dir / name), "the writer's note names the dataset's place, not the staging folder"
+
+
+def test_resample_command_overwrite_that_fails_part_way_leaves_every_earlier_output_as_it_was(
+    tmp_path: Path,
+) -> None:
+    ttl = np.arange(4) * 3.0e-3
+    pass_dir = tmp_path / "pass"
+    _write_pass(pass_dir, np.full((3, 4, 6), 1000, dtype=np.uint16), ttl, ttl[:-1], ttl[1:])
+    # Damaged pixel data is found only when frames are read, after the new dataset has been started.
+    (pass_dir / "green.ome.zarr" / "0" / "c" / "0" / "0" / "0" / "0").write_bytes(b"not a shard")
+    out_dir = pass_dir / "resampled"
+    _leave_earlier_outputs(out_dir)
+    before = _files(out_dir)
+
+    status = run(["resample", str(pass_dir), "--overwrite"], stdout=io.StringIO(), stderr=io.StringIO())
+
+    assert status == 1
+    assert _files(out_dir) == before, "an earlier dataset stays whole, with everything inside it"
+    assert not [path for path in out_dir.iterdir() if path.name.startswith(".")], "the staging folder is cleaned up"
+
+
+def test_resample_command_overwrite_camera_that_fails_keeps_its_earlier_outputs_after_another_was_replaced(
+    tmp_path: Path,
+) -> None:
+    ttl = np.arange(4) * 3.0e-3
+    pass_dir = tmp_path / "pass"
+    frames = np.full((3, 4, 6), 1000, dtype=np.uint16)
+    channels = {"cam_a": "green", "cam_b": "red"}
+    _write_pass(pass_dir, frames, ttl, ttl[:-1], ttl[1:], channels=channels, pictures=False)
+    (pass_dir / "red.ome.zarr" / "zarr.json").unlink()
+    out_dir = pass_dir / "resampled"
+    _leave_earlier_outputs(out_dir, "green")
+    _leave_earlier_outputs(out_dir, "red")
+    before = _files(out_dir)
+
+    status = run(["resample", str(pass_dir), "--overwrite"], stdout=io.StringIO(), stderr=io.StringIO())
+
+    assert status == 1
+    after = _files(out_dir)
+    assert {path: content for path, content in after.items() if path.parts[0].startswith("red.")} == {
+        path: content for path, content in before.items() if path.parts[0].startswith("red.")
+    }, "the camera that failed keeps its earlier outputs whole"
+    green = {path: content for path, content in after.items() if path.parts[0].startswith("green.")}
+    assert not any(content.startswith(b"EARLIER") for content in green.values()), "the camera before it was replaced"
+    assert (out_dir / "green.ome.zarr" / RESAMPLE_RECORD).is_file()
+    assert not (out_dir / "green.2d.ome.zarr").exists(), "an earlier picture with no successor goes with its image"
+    assert not [path for path in out_dir.iterdir() if path.name.startswith(".")], "the staging folder is cleaned up"
+
+
+def test_resample_command_first_run_that_fails_leaves_no_output_folder(tmp_path: Path) -> None:
+    ttl = np.arange(4) * 3.0e-3
+    pass_dir = tmp_path / "pass"
+    _write_pass(pass_dir, np.full((3, 4, 6), 1000, dtype=np.uint16), ttl, ttl[:-1], ttl[1:])
+    (pass_dir / "green.ome.zarr" / "zarr.json").unlink()
+
+    status = run(["resample", str(pass_dir)], stdout=io.StringIO(), stderr=io.StringIO())
+
+    assert status == 1
+    assert not (pass_dir / "resampled").exists()
+
+
+@pytest.mark.parametrize("frame", ["camera", "stage"])
+def test_resample_command_voxel_size_that_is_not_positive_is_refused_in_either_frame(
+    tmp_path: Path, frame: str
+) -> None:
+    ttl = np.arange(4) * 3.0e-3
+    pass_dir = tmp_path / "pass"
+    _write_pass(pass_dir, np.full((3, 4, 6), 1000, dtype=np.uint16), ttl, ttl[:-1], ttl[1:], shear_xz=0.5)
+    stderr = io.StringIO()
+
+    status = run(
+        ["resample", str(pass_dir), "--frame", frame, "--voxel-size", "0", "0"], stdout=io.StringIO(), stderr=stderr
+    )
+
+    assert status == 2
+    assert "--voxel-size must be positive" in stderr.getvalue()
+    assert not (pass_dir / "resampled").exists(), "a sheet that has a stage frame must not be recorded as having none"
+
+
+def test_resample_command_reverse_pass_in_the_stage_frame_records_the_frame_written_and_the_scan_direction(
+    tmp_path: Path,
+) -> None:
+    ttl = np.arange(4) * 3.0e-3
+    pass_dir = tmp_path / "pass"
+    frames = np.full((3, 4, 6), 1000, dtype=np.uint16)
+    _write_pass(pass_dir, frames, ttl, ttl[:-1], ttl[1:], shear_xz=0.5, scan_direction=-1, pictures=False)
+
+    status = run(["resample", str(pass_dir), "--frame", "stage"], stdout=io.StringIO(), stderr=io.StringIO())
+
+    assert status == 0
+    c1 = OmeZarrDataset.read_metadata(pass_dir / "resampled" / "green.ome.zarr")
+    record = json.loads((pass_dir / "resampled" / "green.ome.zarr" / RESAMPLE_RECORD).read_text())
+    assert record["output_frame"] == "stage"
+    assert record["stage_frame_mapping"] == record["matrix"], "C1 was written through the stage-frame mapping"
+    assert np.asarray(record["camera_frame_mapping"])[2, 2] == pytest.approx(-0.5 * 2.0 / 0.4), (
+        "for a reverse pass the camera-frame shear is negated, shifting -2.5 columns per 2 um plane"
+    )
+    written = SourceGeometry.read(c1)
+    grid = record["output_grid"]
+    # The 6 columns spread over 5 * 0.4 um * 0.5 = 1 um along the motion, half a plane, so one plane is added.
+    assert grid["shape"] == [c1.volume_shape.z, c1.volume_shape.y, c1.volume_shape.x] == [4, 4, 6]
+    assert grid["voxel_um"] == pytest.approx([2.0, 0.4, 0.4 * np.sqrt(0.75)]), "depth is sampled at 0.4 um * sin(60)"
+    assert grid["origin_um"] == pytest.approx([written.origin.z, written.origin.y, written.origin.x])
+    assert (grid["shear_xz"], grid["shear_yz"]) == (0.0, 0.0), "a stage-frame C1 is not sheared"
+    assert record["scan_direction"] == -1, "the planes are in acquisition order, which here runs against the stage"
+    assert (record["image_2d"], record["overview"]) == (None, None), "the pass asked for no pictures"
+
+
+def test_resample_command_output_reached_through_a_link_records_paths_that_open_from_the_record(
+    tmp_path: Path,
+) -> None:
+    ttl = np.arange(4) * 3.0e-3
+    pass_dir = tmp_path / "pass"
+    _write_pass(pass_dir, np.full((3, 4, 6), 1000, dtype=np.uint16), ttl, ttl[:-1], ttl[1:], pictures=False)
+    # The output folder really sits two levels deeper than the link that names it.
+    real = tmp_path / "elsewhere" / "deeper" / "out"
+    real.mkdir(parents=True)
+    link = tmp_path / "out"
+    link.symlink_to(real, target_is_directory=True)
+
+    status = run(["resample", str(pass_dir), "-o", str(link)], stdout=io.StringIO(), stderr=io.StringIO())
+
+    assert status == 0
+    record_dir = (real / "green.ome.zarr" / RESAMPLE_RECORD).parent
+    record = json.loads((real / "green.ome.zarr" / RESAMPLE_RECORD).read_text())
+    for named, expected in (
+        (record["time_model"]["events_file"], pass_dir / "scan_events.npz"),
+        (record["source"], pass_dir / "green.ome.zarr"),
+        (record["scan_json"], pass_dir / "scan.json"),
+    ):
+        assert (record_dir / named).resolve() == expected.resolve(), f"{named} must open from the record's folder"
+
+
+def test_resample_command_unreadable_acquisition_record_of_a_later_camera_stops_before_the_first_is_written(
+    tmp_path: Path,
+) -> None:
+    ttl = np.arange(4) * 3.0e-3
+    pass_dir = tmp_path / "pass"
+    frames = np.full((3, 4, 6), 1000, dtype=np.uint16)
+    _write_pass(pass_dir, frames, ttl, ttl[:-1], ttl[1:], channels={"cam_a": "green", "cam_b": "red"})
+    _write_acquisition_record(pass_dir, '{"image_id": "img-2026', channel="red")
+    stderr = io.StringIO()
+
+    status = run(["resample", str(pass_dir)], stdout=io.StringIO(), stderr=stderr)
+
+    assert status == 1
+    assert "red.ome.zarr" in stderr.getvalue()
+    assert not (pass_dir / "resampled").exists(), "the first camera must not be resampled before the second is checked"
+
+
+@pytest.mark.parametrize("channel", ["sub/../../escaped", "..", "escaped/green", "", "green.2d"])
+def test_resample_command_channel_that_is_not_a_plain_name_is_refused_before_any_path_is_built(
+    tmp_path: Path, channel: str
+) -> None:
+    ttl = np.arange(4) * 3.0e-3
+    pass_dir = tmp_path / "run" / "pass"
+    _write_pass(pass_dir, np.full((3, 4, 6), 1000, dtype=np.uint16), ttl, ttl[:-1], ttl[1:])
+    scan = json.loads((pass_dir / "scan.json").read_text())
+    scan["free_run"]["cameras"]["cam_a"]["channel"] = channel
+    (pass_dir / "scan.json").write_text(json.dumps(scan), encoding="utf-8")
+    before = sorted(path for path in tmp_path.rglob("*"))
+    stderr = io.StringIO()
+
+    status = run(["resample", str(pass_dir), "--overwrite"], stdout=io.StringIO(), stderr=stderr)
+
+    assert status == 1
+    assert "channel" in stderr.getvalue()
+    assert sorted(path for path in tmp_path.rglob("*")) == before, "nothing is written, in the output folder or outside"
+
+
+@pytest.mark.parametrize("overwrite", [[], ["--overwrite"]])
+@pytest.mark.parametrize(
+    ("pass_at", "output_at", "why"),
+    [
+        ("pass", "pass", "C1 would be the acquired dataset itself"),
+        ("pass", "pass/green.ome.zarr/out", "the outputs would be inside the acquired dataset"),
+        ("out/green.ome.zarr/pass", "out", "C1 would hold the whole pass"),
+    ],
+)
+def test_resample_command_output_that_overlaps_what_the_pass_reads_is_refused_whatever_the_flag(
+    tmp_path: Path, pass_at: str, output_at: str, why: str, overwrite: list[str]
+) -> None:
+    ttl = np.arange(4) * 3.0e-3
+    pass_dir = tmp_path / pass_at
+    _write_pass(pass_dir, np.full((3, 4, 6), 1000, dtype=np.uint16), ttl, ttl[:-1], ttl[1:])
+    _write_acquisition_record(pass_dir, json.dumps({"image_id": _S1_IMAGE_ID}))
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    stderr = io.StringIO()
+
+    status = run(
+        ["resample", str(pass_dir), "-o", str(tmp_path / output_at), *overwrite], stdout=io.StringIO(), stderr=stderr
+    )
+
+    assert status == 1, why
+    assert "which this pass reads" in stderr.getvalue()
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before, (
+        "what the pass reads is neither written over nor removed, and nothing is added"
+    )
+
+
+def test_resample_command_reverse_pass_in_stage_coordinates_writes_picture_positions_that_follow_the_stage(
+    tmp_path: Path,
+) -> None:
+    ttl = np.arange(4) * 3.0e-3
+    pass_dir = tmp_path / "pass"
+    frames = np.full((3, 4, 6), 1000, dtype=np.uint16)
+    _write_pass(pass_dir, frames, ttl, ttl[:-1], ttl[1:], shear_xz=0.5, scan_axis="x", scan_direction=-1)
+    acquired = {"image_id": _S1_IMAGE_ID, "image_axes_to_stage": {"z": "x", "y": "y", "x": "z"}}
+    _write_acquisition_record(pass_dir, json.dumps(acquired))
+
+    status = run(["resample", str(pass_dir)], stdout=io.StringIO(), stderr=io.StringIO())
+
+    assert status == 0
+    out_dir = pass_dir / "resampled"
+    record = json.loads((out_dir / "green.ome.zarr" / RESAMPLE_RECORD).read_text())
+    assert record["scan_direction"] == -1
+    assert record["output_grid"]["origin_um"] == pytest.approx([1001.0, 10.0, 20.0]), (
+        "C1's own grid stays as written: its first plane at the low end, though it was acquired at the high end"
+    )
+    position = json.loads((out_dir / "green.2d.ome.zarr" / TFORM_TRACK_RECORD).read_text())["position"]
+    assert (position["frame"], position["scan_direction"]) == ("camera", -1)
+    assert position["stage_axes"] == ["x", "y", "z"]
+    # The pass covers 1000 to 1006 um in three 2 um planes, the first acquired around 1005. A picture of an
+    # x scan has one column per plane, so its columns go down the stage axis, and each plane's shift along x,
+    # 0.5 um per um of stage position, goes down with them.
+    np.testing.assert_allclose(position["pixel_to_um"], [[0.0, -2.0, 1005.0], [0.0, 0.0, 10.6], [0.4, -1.0, 522.5]])

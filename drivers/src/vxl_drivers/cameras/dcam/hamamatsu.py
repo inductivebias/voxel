@@ -13,6 +13,7 @@ from vxl.devices.camera.base import (
     IntRange,
     PixelFormat,
     ROIGrid,
+    SensorReadout,
     SensorROI,
     StreamInfo,
     TriggerMode,
@@ -147,6 +148,19 @@ class HamamatsuCamera(Camera):
         return self._dcam
 
     # ==================== Sensor Properties ====================
+
+    @property
+    def serial(self) -> str | None:
+        return self._serial
+
+    @property
+    def sensor_readout(self) -> SensorReadout:
+        # Read from DCAM directly: the line_interval_us property rounds to its step and clamps to its range.
+        line_time_s = _unwrap(self._cam.prop_getvalue(_PROPS["line_interval"]), 0.0)
+        return SensorReadout(
+            sensor_mode=self._get_sensor_mode_name(),
+            line_time_s=line_time_s if line_time_s > 0 else None,
+        )
 
     @property
     @describe(label="Sensor Size", units="px", desc="The size of the camera sensor in pixels.")

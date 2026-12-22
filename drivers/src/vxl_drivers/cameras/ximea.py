@@ -99,6 +99,10 @@ class XimeaCamera(Camera):
     # ==================== Sensor Properties ====================
 
     @property
+    def serial(self) -> str | None:
+        return self._serial
+
+    @property
     @describe(label="Sensor Size", units="px", desc="The size of the camera sensor in pixels.")
     def sensor_size_px(self) -> IVec2D:
         """Get the size of the camera sensor in pixels."""

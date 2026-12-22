@@ -1,5 +1,6 @@
 """PCO camera driver using pco SDK."""
 
+from contextlib import suppress
 from enum import StrEnum
 
 import numpy as np
@@ -13,6 +14,7 @@ from vxl.devices.camera.base import (
     IntRange,
     PixelFormat,
     ROIGrid,
+    SensorReadout,
     SensorROI,
     StreamInfo,
     TriggerMode,
@@ -90,6 +92,24 @@ class PCOCamera(Camera):
         )
 
     # ==================== Sensor Properties ====================
+
+    @property
+    def sensor_readout(self) -> SensorReadout:
+        sensor_mode: str | None = None
+        line_time_s: float | None = None
+        # Each query is tried on its own. A camera or firmware that refuses one must not stop an
+        # acquisition, and what it does not say stays unreported rather than assumed.
+        with suppress(Exception):
+            # Not _get_readout_mode, which answers "rolling out" for a format code it does not know.
+            fmt = self._pco.sdk.get_interface_output_format("edge")["format"]
+            sensor_mode = next((mode for mode, value in _READOUT_MODE_MAP.items() if value == fmt), None)
+        with suppress(Exception):
+            # Not line_interval_us, which rounds to its step and clamps to its range. The line time is in
+            # force only while line timing is switched on.
+            timing = self._pco.sdk.get_cmos_line_timing()
+            if timing.get("parameter") == "on" and timing["line time"] > 0:
+                line_time_s = float(timing["line time"])
+        return SensorReadout(sensor_mode=sensor_mode, line_time_s=line_time_s)
 
     @property
     @describe(label="Sensor Size", units="px", desc="The size of the camera sensor in pixels.")
