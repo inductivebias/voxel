@@ -37,6 +37,7 @@ class ScoutRunInfo(BaseModel):
     translation: list[float] = Field(min_length=4, max_length=4)
     bounds: ScoutBounds
     z_positions: list[float]
+    live: bool = False
 
 
 def _extract_transforms(root_meta: dict[str, Any]) -> tuple[list[float], list[float]]:
@@ -105,6 +106,58 @@ def _read_scout_run(zarr_dir: Path, run_id: str) -> ScoutRunInfo | None:
     )
 
 
+def _read_live_scout_run(live_json: Path, run_id: str) -> ScoutRunInfo | None:
+    """Parse metadata for an in-progress `.live.json` + `.live.npy` overview snapshot."""
+    live_npy = live_json.with_name(live_json.name.removesuffix(".live.json") + ".live.npy")
+    if not live_json.is_file() or not live_npy.is_file():
+        return None
+    try:
+        meta = json.loads(live_json.read_text(encoding="utf-8"))
+        shape = [int(v) for v in meta["shape"]]
+        scale = [float(v) for v in meta["scale"]]
+        translation = [float(v) for v in meta["translation"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if len(shape) != 4 or len(scale) != 4 or len(translation) != 4:
+        return None
+    _, _, n_y, n_x = shape
+    _, _, y_step, x_step = scale
+    _, _, y0, x0 = translation
+    z_positions = [float(v) for v in meta.get("z_positions", [translation[1]])]
+    mtime = datetime.datetime.fromtimestamp(live_json.stat().st_mtime, tz=datetime.UTC).isoformat()
+    zarr_equiv = live_json.with_name(live_json.name.removesuffix(".live.json") + ".ome.zarr")
+    return ScoutRunInfo(
+        id=run_id,
+        name=_scout_display_name(zarr_equiv),
+        path=str(live_npy),
+        modified_at=mtime,
+        shape=shape,
+        scale=scale,
+        translation=translation,
+        bounds=ScoutBounds(x=x0, y=y0, width=float(n_x) * x_step, height=float(n_y) * y_step),
+        z_positions=z_positions,
+        live=True,
+    )
+
+
+def _candidate_live_jsons(roots: list[Path]) -> list[Path]:
+    """Return deduplicated in-progress `.live.json` overview snapshot paths sorted newest-first."""
+    seen: dict[Path, Path] = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for pattern in (
+            "*/volumes/*/*/*.overview.live.json",
+            "*/*/volumes/*/*/*.overview.live.json",
+            "scout*.live.json",
+            "scouts/*.live.json",
+        ):
+            for match in root.glob(pattern):
+                if match.is_file():
+                    seen.setdefault(match.resolve(), match)
+    return sorted(seen.values(), key=lambda p: p.stat().st_mtime, reverse=True)
+
+
 def _candidate_scout_dirs(roots: list[Path]) -> list[Path]:
     """Return deduplicated `.ome.zarr` scout overview paths sorted newest-first."""
     seen: dict[Path, Path] = {}
@@ -150,11 +203,28 @@ def _scout_display_name(zarr_dir: Path) -> str:
 
 
 def discover_scouts(roots: list[Path]) -> list[ScoutRunInfo]:
-    """Discover all valid scout overview OME-Zarr stores under ``roots``."""
+    """Discover all valid scout overview OME-Zarr stores and active live snapshots under ``roots``."""
     runs: list[ScoutRunInfo] = []
+    seen_names: set[str] = set()
     used_ids: dict[str, int] = {}
+
+    # Live snapshots appear first and shadow any matching final store until removed.
+    for live_json in _candidate_live_jsons(roots):
+        zarr_equiv = live_json.with_name(live_json.name.removesuffix(".live.json") + ".ome.zarr")
+        raw_name = _scout_display_name(zarr_equiv)
+        base_id = raw_name.replace("/", "__")
+        count = used_ids.get(base_id, 0)
+        used_ids[base_id] = count + 1
+        run_id = base_id if count == 0 else f"{base_id}-{count + 1}"
+        if (info := _read_live_scout_run(live_json, run_id)) is not None:
+            info.name = raw_name
+            seen_names.add(raw_name)
+            runs.append(info)
+
     for zarr_dir in _candidate_scout_dirs(roots):
         raw_name = _scout_display_name(zarr_dir)
+        if raw_name in seen_names:
+            continue
         base_id = raw_name.replace("/", "__")
         count = used_ids.get(base_id, 0)
         used_ids[base_id] = count + 1
@@ -163,6 +233,14 @@ def discover_scouts(roots: list[Path]) -> list[ScoutRunInfo]:
             info.name = raw_name
             runs.append(info)
     return runs
+
+
+def find_scout_live_npy(roots: list[Path], run_id: str) -> Path | None:
+    """Resolve an active live ``run_id`` to its `.live.npy` snapshot file, or None."""
+    for info in discover_scouts(roots):
+        if info.id == run_id and info.live:
+            return Path(info.path)
+    return None
 
 
 def find_scout_path(roots: list[Path], run_id: str) -> Path | None:

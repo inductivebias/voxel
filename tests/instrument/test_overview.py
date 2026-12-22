@@ -520,3 +520,37 @@ async def test_run_daq_overview_pass_arms_and_disarms_scan_window(tmp_path: Path
     assert events[1] == ("arm", 1010.0, 1990.0)
     # Reverse serpentine row (2000 -> 1000): pad = 10 -> (1990, 1010)
     assert events[6] == ("arm", 1990.0, 1010.0)
+
+
+def test_live_overview_snapshot_discovered_and_removed(tmp_path: Path) -> None:
+    """Verify live `.live.npy` + `.live.json` snapshots appear via discover_scouts and shadow the final Zarr."""
+    from vxl.instrument.overview import _remove_live_overview_snapshot, _write_live_overview_snapshot  # noqa: PLC0415
+    from vxl.web.scouts import discover_scouts, find_scout_live_npy  # noqa: PLC0415
+
+    vol_dir = tmp_path / "20261222-160000" / "volumes" / "000001" / "daq_single"
+    target = vol_dir / "bench_camera_2.overview.ome.zarr"
+    img = np.full((64, 4096), 800, dtype=np.uint16)
+    _write_live_overview_snapshot(
+        img,
+        target=target,
+        x_lo=1000.0,
+        y_lo=500.0,
+        z_um=16000.0,
+        z_step=600.0,
+        pixel_x_um=1.0,
+        pixel_y_um=1.0,
+        row_idx=1,
+        total=3,
+    )
+    runs = discover_scouts([tmp_path])
+    assert len(runs) == 1
+    assert runs[0].live is True
+    assert runs[0].name == "20261222-160000/bench_camera_2.overview"
+    assert runs[0].shape == [1, 1, 32, 2048]
+    assert abs(runs[0].bounds.width - 4096.0) < 1e-6
+    assert abs(runs[0].bounds.height - 64.0) < 1e-6
+    npy = find_scout_live_npy([tmp_path], runs[0].id)
+    assert npy is not None and int(np.load(npy).max()) == 800
+
+    _remove_live_overview_snapshot(target)
+    assert discover_scouts([tmp_path]) == []

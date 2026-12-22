@@ -322,6 +322,81 @@ class _OverviewAccumulator:
         return img
 
 
+def _live_snapshot_paths(target: Path) -> tuple[Path, Path]:
+    """Return `(live_npy_path, live_json_path)` sibling files for in-progress overview display."""
+    if not target.name.endswith(".ome.zarr"):
+        target = target.with_name(f"{target.name}.ome.zarr")
+    stem = target.name.removesuffix(".ome.zarr")
+    return target.with_name(f"{stem}.live.npy"), target.with_name(f"{stem}.live.json")
+
+
+def _write_live_overview_snapshot(
+    grid_2d: np.ndarray,
+    *,
+    target: Path,
+    x_lo: float,
+    y_lo: float,
+    z_um: float,
+    z_step: float,
+    pixel_x_um: float,
+    pixel_y_um: float,
+    row_idx: int,
+    total: int,
+    max_dim: int = 2048,
+) -> None:
+    """Atomically write a downsampled `.live.npy` + `.live.json` preview preserving exact stage bounds."""
+    import os  # noqa: PLC0415
+
+    import cv2  # noqa: PLC0415
+
+    h, w = grid_2d.shape
+    if h == 0 or w == 0:
+        return
+    if max_dim > 0 and max(h, w) > max_dim:
+        factor = max_dim / float(max(h, w))
+        new_w = max(1, round(w * factor))
+        new_h = max(1, round(h * factor))
+        small = cv2.resize(grid_2d, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    else:
+        new_h, new_w = h, w
+        small = grid_2d
+    live_px_x = (w * pixel_x_um) / new_w
+    live_px_y = (h * pixel_y_um) / new_h
+
+    live_npy, live_json = _live_snapshot_paths(target)
+    live_npy.parent.mkdir(parents=True, exist_ok=True)
+    tmp_npy = live_npy.with_name(f".{live_npy.name}.tmp")
+    with tmp_npy.open("wb") as f:
+        np.save(f, small)
+    os.replace(tmp_npy, live_npy)
+
+    meta = {
+        "name": target.name.removesuffix(".ome.zarr"),
+        "shape": [1, 1, int(new_h), int(new_w)],
+        "scale": [1.0, float(z_step), float(live_px_y), float(live_px_x)],
+        "translation": [0.0, float(z_um), float(y_lo), float(x_lo)],
+        "z_positions": [float(z_um)],
+        "row_idx": int(row_idx),
+        "total": int(total),
+        "modified_at": time.time(),
+    }
+    tmp_json = live_json.with_name(f".{live_json.name}.tmp")
+    tmp_json.write_text(json.dumps(meta), encoding="utf-8")
+    os.replace(tmp_json, live_json)
+
+
+def _remove_live_overview_snapshot(target: Path) -> None:
+    live_npy, live_json = _live_snapshot_paths(target)
+    for p in (
+        live_json,
+        live_npy,
+        live_json.with_name(f".{live_json.name}.tmp"),
+        live_npy.with_name(f".{live_npy.name}.tmp"),
+    ):
+        with contextlib.suppress(OSError):
+            p.unlink(missing_ok=True)
+
+
 def _write_2d_overview_zarr(
     grid_2d: np.ndarray,
     *,
@@ -591,6 +666,20 @@ async def run_overview_pass(  # noqa: C901, PLR0915
                         "frame_x": row_frame_x[ch_id],
                     }
                 )
+                snap_img, _ = grids[ch_id].to_array_and_counts(dtype="uint8")
+                await asyncio.to_thread(
+                    _write_live_overview_snapshot,
+                    snap_img,
+                    target=targets[ch_id],
+                    x_lo=x_lo,
+                    y_lo=y_lo,
+                    z_um=cfg.z_um,
+                    z_step=cfg.y_fov_um,
+                    pixel_x_um=px_x_um,
+                    pixel_y_um=px_y_um,
+                    row_idx=idx,
+                    total=total,
+                )
 
             if on_row is not None:
                 on_row(idx, total, y_um)
@@ -630,6 +719,7 @@ async def run_overview_pass(  # noqa: C901, PLR0915
             pixel_x_um=px_x_um,
             pixel_y_um=px_y_um,
         )
+        _remove_live_overview_snapshot(targets[ch_id])
         counts_name = targets[ch_id].name.removesuffix(".ome.zarr") + ".counts.ome.zarr"
         await asyncio.to_thread(
             _write_2d_overview_zarr,
@@ -945,6 +1035,21 @@ async def run_daq_overview_pass(
                 )
 
             await asyncio.to_thread(shutil.rmtree, row_dir, True)
+            for ch_id, grid in grids.items():
+                snap_img, _ = grid.to_array_and_counts(dtype="uint16")
+                await asyncio.to_thread(
+                    _write_live_overview_snapshot,
+                    snap_img,
+                    target=targets[ch_id],
+                    x_lo=x_lo,
+                    y_lo=y_lo,
+                    z_um=cfg.z_um,
+                    z_step=cfg.y_fov_um,
+                    pixel_x_um=px_x_um,
+                    pixel_y_um=px_y_um,
+                    row_idx=idx,
+                    total=total,
+                )
             if on_row is not None:
                 on_row(idx, total, y_um)
     finally:
@@ -981,6 +1086,7 @@ async def run_daq_overview_pass(
             pixel_x_um=px_x_um,
             pixel_y_um=px_y_um,
         )
+        _remove_live_overview_snapshot(targets[ch_id])
         counts_name = targets[ch_id].name.removesuffix(".ome.zarr") + ".counts.ome.zarr"
         await asyncio.to_thread(
             _write_2d_overview_zarr,

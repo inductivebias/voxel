@@ -22,6 +22,7 @@
     translation: [number, number, number, number];
     bounds: { x: number; y: number; width: number; height: number };
     z_positions: number[];
+    live?: boolean;
   }
 
   type ZMode = 'mean' | 'max' | 'slice';
@@ -326,23 +327,53 @@
 
   const OVERLAY_COLORS = ['#38bdf8', '#f472b6', '#34d399', '#fbbf24', '#a78bfa'];
 
-  async function loadRuns() {
-    loading = true;
-    error = null;
+  let knownLiveIds = new Set<string>();
+  const lastLiveMtime: Record<string, string> = {};
+
+  async function loadRuns(quiet = false) {
+    if (!quiet) {
+      loading = true;
+      error = null;
+    }
     try {
       const res = await fetch(`/api/stations/${encodeURIComponent(stationId)}/scouts`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        if (!quiet) throw new Error(`HTTP ${res.status}`);
+        return;
+      }
       const list: ScoutRunInfo[] = await res.json();
       runs = list;
+      const liveNow = list.filter((r) => r.live);
+      let shouldTick = false;
+      for (const r of liveNow) {
+        if (!knownLiveIds.has(r.id)) {
+          // Auto-select newly started live 2D overview so it appears immediately on the stage map.
+          if (hiddenIds.includes(r.id)) persistHidden(hiddenIds.filter((id) => id !== r.id));
+          if (!selectedIds.includes(r.id)) selectedIds = [r.id, ...selectedIds];
+          shouldTick = true;
+        } else if (lastLiveMtime[r.id] !== r.modified_at) {
+          shouldTick = true;
+        }
+        lastLiveMtime[r.id] = r.modified_at;
+      }
+      for (const oldId of knownLiveIds) {
+        if (!liveNow.some((r) => r.id === oldId)) {
+          // Transitioned from live snapshot to final full-res OME-Zarr: reload once.
+          delete lastLiveMtime[oldId];
+          shouldTick = true;
+        }
+      }
+      knownLiveIds = new Set(liveNow.map((r) => r.id));
       if (selectedIds.length === 0 && list.length > 0) {
         selectedIds = [list[0].id];
       } else {
         selectedIds = selectedIds.filter((id) => list.some((r) => r.id === id));
       }
+      if (shouldTick) liveTick += 1;
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      if (!quiet) error = e instanceof Error ? e.message : String(e);
     } finally {
-      loading = false;
+      if (!quiet) loading = false;
     }
   }
 
@@ -593,6 +624,20 @@
   onMount(() => {
     void loadRuns();
     void loadSavedRoi();
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const tick = async () => {
+      if (cancelled) return;
+      await loadRuns(true);
+      if (cancelled) return;
+      const delay = runs.some((r) => r.live) ? 1000 : 2500;
+      timer = setTimeout(() => void tick(), delay);
+    };
+    timer = setTimeout(() => void tick(), 2500);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
   });
 </script>
 
@@ -1117,7 +1162,14 @@
               <input type="checkbox" {checked} onchange={() => toggleRun(run.id)} class="accent-primary mt-0.5" />
               <span class="mt-1 size-2 shrink-0 rounded-full" style:background={swatch}></span>
               <span class="min-w-0 flex-1">
-                <span class="block truncate font-medium text-fg">{run.name}</span>
+                <span class="flex items-center gap-1.5 font-medium text-fg">
+                  <span class="truncate">{run.name}</span>
+                  {#if run.live}
+                    <span class="shrink-0 rounded bg-emerald-500/20 px-1 py-px text-[9px] font-semibold text-emerald-400">
+                      LIVE
+                    </span>
+                  {/if}
+                </span>
                 <span class="block font-mono text-[11px] text-fg-muted">
                   {run.shape[1]}Z × {run.shape[2]}Y × {run.shape[3]}X · Z {fmtZSummary(run.z_positions)}
                 </span>

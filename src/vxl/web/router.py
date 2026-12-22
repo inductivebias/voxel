@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
+import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket
 from fastapi.responses import HTMLResponse, Response
 from pydantic import AnyWebsocketUrl, BaseModel, Field, ValidationError, field_validator
@@ -60,6 +61,7 @@ from .scouts import (
     compute_scout_stats,
     discover_scouts,
     envelope_from_overview,
+    find_scout_live_npy,
     find_scout_path,
     register_scout_path,
     render_array_heatmap_png,
@@ -295,7 +297,19 @@ async def get_scout_stats(
 ) -> ScoutStats:
     """Return non-zero intensity min/max and percentiles for auto brightness/contrast."""
     del station_id
-    zarr_dir = find_scout_path(_scout_roots(station), run_id)
+    roots = _scout_roots(station)
+    live_npy = find_scout_live_npy(roots, run_id)
+    if live_npy is not None:
+        arr = await asyncio.to_thread(np.load, live_npy)
+        nz = arr[arr > 0]
+        sample = nz if nz.size > 0 else arr.ravel()
+        return ScoutStats(
+            min=float(np.min(sample)),
+            max=float(np.max(sample)),
+            p1=float(np.percentile(sample, 1.0)),
+            p99=float(np.percentile(sample, 99.5)),
+        )
+    zarr_dir = find_scout_path(roots, run_id)
     if zarr_dir is None:
         raise HTTPException(status_code=404, detail=f"No scout overview '{run_id}'")
     return await asyncio.to_thread(compute_scout_stats, zarr_dir, z_mode=z_mode, z_idx=z_idx)
@@ -317,8 +331,8 @@ async def get_scout_image(
     z_mode: ZProjectionMode = "mean",
     z_idx: int = 0,
     max_dim: Annotated[int, Query(ge=0, le=8192)] = 2048,
-    vmin: Annotated[float, Query(ge=0.0, le=255.0)] = 0.0,
-    vmax: Annotated[float, Query(ge=0.0, le=255.0)] = 255.0,
+    vmin: Annotated[float, Query(ge=0.0, le=65535.0)] = 0.0,
+    vmax: Annotated[float, Query(ge=0.0, le=65535.0)] = 65535.0,
 ) -> Response:
     """Render a 2D Z-projected and downsampled PNG for a scout overview run."""
     del station_id
@@ -329,7 +343,14 @@ async def get_scout_image(
         png_bytes = await asyncio.to_thread(render_array_png, grid_2d, max_dim=max_dim, vmin=vmin, vmax=vmax)
         return Response(content=png_bytes, media_type="image/png", headers={"Cache-Control": "no-store"})
 
-    zarr_dir = find_scout_path(_scout_roots(station), run_id)
+    roots = _scout_roots(station)
+    live_npy = find_scout_live_npy(roots, run_id)
+    if live_npy is not None:
+        grid_2d = await asyncio.to_thread(np.load, live_npy)
+        png_bytes = await asyncio.to_thread(render_array_png, grid_2d, max_dim=max_dim, vmin=vmin, vmax=vmax)
+        return Response(content=png_bytes, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    zarr_dir = find_scout_path(roots, run_id)
     if zarr_dir is None:
         raise HTTPException(status_code=404, detail=f"No scout overview '{run_id}'")
     png_bytes = await asyncio.to_thread(
