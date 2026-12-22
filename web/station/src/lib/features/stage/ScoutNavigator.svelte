@@ -585,7 +585,10 @@
         <input type="checkbox" bind:checked={scout3dBracket} class="accent-primary" />
         3D (±1mm)
       </label>
-      <label class="flex cursor-pointer items-center gap-1 text-xs text-fg-muted" title="Override default Scout X/Y bounds">
+      <label
+        class="flex cursor-pointer items-center gap-1 text-xs text-fg-muted"
+        title="Override default Scout X/Y bounds"
+      >
         <input type="checkbox" bind:checked={useCustomXyWindow} class="accent-primary" />
         use custom XY window
       </label>

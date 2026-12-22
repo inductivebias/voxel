@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { Checkbox, Field, Select, SpinBox } from '@voxel/kit';
   import { EnumeratedModel, type Instrument } from '$lib/core/model';
+  import { Checkbox, Field, Select, SpinBox } from '@voxel/kit';
 
   interface Props {
     instrument: Instrument;

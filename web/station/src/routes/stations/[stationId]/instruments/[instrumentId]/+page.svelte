@@ -28,7 +28,6 @@
   import { planOverlap, prefs } from '$lib/core/prefs';
   import { formatSpatialValue, getSpatialUnit } from '$lib/core/spatial-units';
   import MetadataEditor from '$lib/features/run/MetadataEditor.svelte';
-  import OutputProcessingControls from './OutputProcessingControls.svelte';
   import { acquisitionHref, deviceHref } from '$lib/navigation';
   import PageHeader from '$lib/shell/PageHeader.svelte';
   import { Badge, Button, Checkbox, CollapsibleSection, Field, Section, Select, SpinBox, TextBox } from '@voxel/kit';
@@ -37,6 +36,8 @@
   import { displayName } from '@voxel/kit/format';
   import { ArrowRight, Check, ChevronDown, CircleAlert, Plus, TriangleAlert } from '@voxel/kit/icons';
   import * as Sortable from '@voxel/kit/sortable';
+
+  import OutputProcessingControls from './OutputProcessingControls.svelte';
 
   type CheckTone = 'ok' | 'warn' | 'block';
 
