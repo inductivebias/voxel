@@ -3088,11 +3088,13 @@ class Instrument:
             raise RuntimeError("the continuous-scan axis and generator lost the capabilities checked at startup")
         if volume.scan is not None and volume.scan.overview and info.acceleration < 6000.0:
             # Overview mode runs at 10 mm/s and needs >= 5.13 mm/s^2 for a 1 s runway.
-            with contextlib.suppress(Exception):
+            try:
                 await axis.props.set(scan_acceleration=6000.0)
                 refreshed = await axis.get_continuous_scan_info()
                 if refreshed is not None:
                     info = refreshed
+            except Exception:
+                pass
         return info, pacing, (await axis.get_lower_limit(), await axis.get_upper_limit())
 
     async def _plan_free_run_pass(
