@@ -3740,8 +3740,14 @@ class Instrument:
         for volume in volumes:
             if not self._uses_continuous(volume):
                 continue
-            if self._free_runs(volume) and volume.scan is not None and volume.scan.dwell_time_ms is None:
-                found[f"Task '{volume.task}': free-run line scans need a dwell time (dwell_time_ms)"] = None
+            if (
+                self._free_runs(volume)
+                and volume.scan is not None
+                and self._free_run_dwell_ms(volume.scan) is None
+            ):
+                found[
+                    f"Task '{volume.task}': free-run line scans need dwell_time_ms or target_frame_rate_hz"
+                ] = None
                 continue
             # Camera timing must be queried after this volume's profile has been applied.
             if volume.scan is not None and self._needs_applied_timing(volume):
@@ -3815,12 +3821,20 @@ class Instrument:
         scan = self._hal.topology.continuous_scan
         return volume.scan is not None or (scan is not None and scan.axis == "z")
 
+    @staticmethod
+    def _free_run_dwell_ms(scan: Any) -> float | None:
+        if scan.dwell_time_ms is not None:
+            return scan.dwell_time_ms
+        if scan.target_frame_rate_hz is not None and scan.target_frame_rate_hz > 0:
+            return 1000.0 / scan.target_frame_rate_hz
+        return None
+
     def _needs_applied_timing(self, volume: PlannedVolume) -> bool:
         """Whether planning queries camera timing, which is valid only once the volume's profile is applied."""
         if volume.scan is None:
             return False
         if self._free_runs(volume):
-            return volume.scan.dwell_time_ms is not None
+            return self._free_run_dwell_ms(volume.scan) is not None
         return volume.scan.target_frame_rate_hz is None and volume.scan.camera_rate_fraction is not None
 
     def _free_runs(self, volume: PlannedVolume) -> bool:
@@ -3914,9 +3928,10 @@ class Instrument:
     async def _plan_free_run_pass(
         self, volume: PlannedVolume, scan: ContinuousScan, profile: ProfileConfig
     ) -> tuple[ContinuousPass | None, list[str]]:
-        """Plan a free-run line pass: its speed comes from the task's dwell time, not from camera timing."""
-        if volume.scan is None or volume.scan.dwell_time_ms is None:
-            return None, ["free-run line scans need a dwell time (dwell_time_ms)"]
+        """Plan a free-run line pass: speed comes from dwell_time_ms or target_frame_rate_hz."""
+        dwell_ms = self._free_run_dwell_ms(volume.scan) if volume.scan is not None else None
+        if volume.scan is None or dwell_ms is None:
+            return None, ["free-run line scans need dwell_time_ms or target_frame_rate_hz"]
         violations = await self._hold_violations(volume)
         rates, timing_errors = await self._camera_rate_limits(profile)
         violations.extend(timing_errors)
@@ -3940,7 +3955,7 @@ class Instrument:
             start=volume.scan.end if volume.scan_direction == -1 else volume.scan.start,
             spacing=volume.scan.spacing,
             planes=volume.frames_total,
-            dwell_time_s=volume.scan.dwell_time_ms / 1000,
+            dwell_time_s=dwell_ms / 1000,
             frame_rates_hz=rates,
             ttl_sample_rate_hz=ttl_rate,
             scan=scan,

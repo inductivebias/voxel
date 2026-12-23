@@ -300,6 +300,7 @@ def test_dynamic_mode_and_analog_gain(monkeypatch: pytest.MonkeyPatch) -> None:
         cam.analog_gain = "Gain3"
         assert cam.analog_gain == "Gain3"
         assert struct.unpack(">I", fake.regs[tucsen_gentl._REG_ANALOG_GAIN])[0] == 3
+        assert cam.acquisition_rate_limit_hz == cam.max_frame_rate_hz
 
         cam.analog_gain = "Gain9"
         assert cam.analog_gain == "Gain3"

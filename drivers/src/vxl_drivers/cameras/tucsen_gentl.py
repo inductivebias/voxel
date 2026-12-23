@@ -405,6 +405,12 @@ class TucsenGenTLCamera(Camera):
         return self._max_frame_rate_hz
 
     @property
+    @describe(label="Acquisition Rate Limit", units="Hz", stream=True)
+    def acquisition_rate_limit_hz(self) -> float:
+        """Firmware-reported max frame rate for the current mode/ROI/exposure."""
+        return self.max_frame_rate_hz
+
+    @property
     @describe(label="Sensor Op Mode", desc="Current SensorOperationMode reported by the camera.")
     def sensor_operation_mode(self) -> str:
         if self._ds is not None:
