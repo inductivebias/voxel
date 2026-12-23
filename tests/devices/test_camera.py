@@ -62,8 +62,8 @@ async def test_gpu_binning_snapshot_and_snr_pipeline(tmp_path: Path) -> None:
     cam.gpu_bin_x = 4
     cam.gpu_pre_filter = "mean"
     cam.gpu_filter_size = 3
-    cam.gpu_bin_mode = "sum"  # not offered (clips at the uint16 max); the enumerated property ignores it
-    assert cam.gpu_bin_mode == "mean"
+    cam.gpu_bin_mode = "sum"
+    assert cam.gpu_bin_mode == "sum"
     cam.gpu_bin_mode = "mean"
     assert cam.has_gpu_binning
     assert (cam.output_frame_size_px.y, cam.output_frame_size_px.x) == (32, 16)

@@ -152,8 +152,7 @@ PIXEL_FMT_TO_VALID_BITS: dict[PixelFormat, ValidBits] = {
 
 BINNING_OPTIONS = [1, 2, 4, 8]
 GPU_BINNING_OPTIONS = [1, 2, 3, 4, 6, 8]
-# SUM is not offered: the kernel keeps uint16 and clips at 65535, and SNR/preview saturation use the raw bit depth.
-GPU_BIN_MODE_OPTIONS = [mode.value for mode in BinningMode if mode is not BinningMode.SUM]
+GPU_BIN_MODE_OPTIONS = [mode.value for mode in BinningMode]
 GPU_FILTER_OPTIONS = [flt.value for flt in PreFilterType]
 GPU_FILTER_SIZE_OPTIONS = [3, 5]
 
