@@ -3,6 +3,7 @@
 
 import logging
 import math
+import threading
 import warnings
 from typing import Any
 
@@ -463,6 +464,65 @@ def _cpu_prefilter_and_bin_kernel(
 # ---------------------------------------------------------------------------
 
 
+_preprocess_lock = threading.Lock()
+_d_in_cache: dict[np.dtype, Any] = {}
+_d_out_cache: dict[np.dtype, Any] = {}
+
+
+def _get_cached_device_buf(cache: dict[np.dtype, Any], shape: tuple[int, int, int], dtype: np.dtype) -> Any:
+    """Return a reusable device array at least ``shape`` (avoids per-batch cuMemAlloc/cuMemFree)."""
+    dt = np.dtype(dtype)
+    buf = cache.get(dt)
+    if buf is None or buf.shape[0] < shape[0] or buf.shape[1] < shape[1] or buf.shape[2] < shape[2]:
+        new_shape = (
+            max(shape[0], buf.shape[0] if buf is not None else 0),
+            max(shape[1], buf.shape[1] if buf is not None else 0),
+            max(shape[2], buf.shape[2] if buf is not None else 0),
+        )
+        buf = cuda.device_array(new_shape, dtype=dt)
+        cache[dt] = buf
+    return buf[: shape[0], : shape[1], : shape[2]]
+
+
+def _cuda_bin_dispatch(
+    d_in: Any,
+    d_out: Any,
+    z: int,
+    y_out: int,
+    x_out: int,
+    bin_y: int,
+    bin_x: int,
+    pf: PreFilterType,
+    filter_size: int,
+    bm: BinningMode,
+    highpass_add: float,
+    dtype: np.dtype,
+) -> None:
+    is_int, max_val_f = _dtype_int_bounds(dtype)
+    grid = _grid_3d(z, y_out, x_out)
+    if pf is PreFilterType.NONE and bm is BinningMode.MEAN:
+        _cuda_mean_bin_kernel[grid, _THREADS_3D](d_in, d_out, bin_y, bin_x, is_int, max_val_f)  # type: ignore[index]
+    elif pf is PreFilterType.NONE and bm is BinningMode.SUM:
+        _cuda_sum_bin_kernel[grid, _THREADS_3D](d_in, d_out, bin_y, bin_x, is_int, max_val_f)  # type: ignore[index]
+    elif pf is PreFilterType.MEDIAN and filter_size == 3 and bm in (BinningMode.MEAN, BinningMode.SUM):
+        _cuda_median3_bin_kernel[grid, _THREADS_3D](  # type: ignore[index]
+            d_in, d_out, bin_y, bin_x, 1 if bm is BinningMode.SUM else 0, is_int, max_val_f
+        )
+    else:
+        _cuda_prefilter_and_bin_kernel[grid, _THREADS_3D](  # type: ignore[index]
+            d_in,
+            d_out,
+            bin_y,
+            bin_x,
+            _PREFILTER_TO_CODE[pf],
+            filter_size,
+            _BINMODE_TO_CODE[bm],
+            float(highpass_add),
+            is_int,
+            max_val_f,
+        )
+
+
 def filter_and_bin_volume(
     vol: np.ndarray,
     *,
@@ -505,31 +565,15 @@ def filter_and_bin_volume(
         *_dtype_int_bounds(vol.dtype),
     )
     if _cuda_ready(use_gpu):
-        with warnings.catch_warnings():
+        vol_c = np.ascontiguousarray(vol)
+        with _preprocess_lock, warnings.catch_warnings():
             warnings.simplefilter("ignore", NumbaPerformanceWarning)
-            d_in = cuda.to_device(np.ascontiguousarray(vol))
-            d_out = cuda.device_array((z, y_out, x_out), dtype=vol.dtype)
-            if pf is PreFilterType.NONE and bm is BinningMode.MEAN:
-                is_int, max_val_f = _dtype_int_bounds(vol.dtype)
-                _cuda_mean_bin_kernel[_grid_3d(z, y_out, x_out), _THREADS_3D](  # type: ignore[index]
-                    d_in, d_out, int(bin_y), int(bin_x), is_int, max_val_f
-                )
-            elif pf is PreFilterType.NONE and bm is BinningMode.SUM:
-                is_int, max_val_f = _dtype_int_bounds(vol.dtype)
-                _cuda_sum_bin_kernel[_grid_3d(z, y_out, x_out), _THREADS_3D](  # type: ignore[index]
-                    d_in, d_out, int(bin_y), int(bin_x), is_int, max_val_f
-                )
-            elif (
-                pf is PreFilterType.MEDIAN
-                and int(filter_size) == 3
-                and bm in (BinningMode.MEAN, BinningMode.SUM)
-            ):
-                is_int, max_val_f = _dtype_int_bounds(vol.dtype)
-                _cuda_median3_bin_kernel[_grid_3d(z, y_out, x_out), _THREADS_3D](  # type: ignore[index]
-                    d_in, d_out, int(bin_y), int(bin_x), 1 if bm is BinningMode.SUM else 0, is_int, max_val_f
-                )
-            else:
-                _cuda_prefilter_and_bin_kernel[_grid_3d(z, y_out, x_out), _THREADS_3D](d_in, d_out, *args)  # type: ignore[index]
+            d_in = _get_cached_device_buf(_d_in_cache, (z, y_in, x_in), vol_c.dtype)
+            d_out = _get_cached_device_buf(_d_out_cache, (z, y_out, x_out), vol_c.dtype)
+            d_in.copy_to_device(vol_c)
+            _cuda_bin_dispatch(
+                d_in, d_out, z, y_out, x_out, int(bin_y), int(bin_x), pf, int(filter_size), bm, float(highpass_add), vol_c.dtype
+            )
             d_out.copy_to_host(out)
         return out
     _cpu_prefilter_and_bin_kernel(np.ascontiguousarray(vol), out, *args)

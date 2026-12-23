@@ -21,7 +21,9 @@ from ome_zarr_writer.preprocess import (
     PreFilterType,
     PreprocessConfig,
     _cuda_mean_bin_kernel,
+    _cuda_median3_bin_kernel,
     _cuda_prefilter_and_bin_kernel,
+    _cuda_sum_bin_kernel,
     _dtype_int_bounds,
     _grid_3d,
 )
@@ -272,6 +274,29 @@ class GpuPyramidWorkspace:
                         is_int,
                         max_val_f,
                     )
+                elif pp.pre_filter == PreFilterType.NONE and pp.bin_mode == BinningMode.SUM:
+                    _cuda_sum_bin_kernel[_grid_3d(z0, y0, x0), _THREADS_3D](  # type: ignore[index]
+                        d_raw_view,
+                        d_l0,
+                        pp.bin_y,
+                        pp.bin_x,
+                        is_int,
+                        max_val_f,
+                    )
+                elif (
+                    pp.pre_filter == PreFilterType.MEDIAN
+                    and pp.filter_size == 3
+                    and pp.bin_mode in (BinningMode.MEAN, BinningMode.SUM)
+                ):
+                    _cuda_median3_bin_kernel[_grid_3d(z0, y0, x0), _THREADS_3D](  # type: ignore[index]
+                        d_raw_view,
+                        d_l0,
+                        pp.bin_y,
+                        pp.bin_x,
+                        1 if pp.bin_mode == BinningMode.SUM else 0,
+                        is_int,
+                        max_val_f,
+                    )
                 else:
                     _cuda_prefilter_and_bin_kernel[_grid_3d(z0, y0, x0), _THREADS_3D](  # type: ignore[index]
                         d_raw_view,
@@ -372,6 +397,12 @@ def warmup_gpu_pyramid(dtype: Dtype | np.dtype, reduction: DownscaleType = Downs
         warnings.simplefilter("ignore", NumbaPerformanceWarning)
         _cuda_mean_bin_kernel[_grid_3d(4, 4, 4), _THREADS_3D](  # type: ignore[index]
             d_in, d_in[:, :4, :4], 2, 2, is_int, max_val_f
+        )
+        _cuda_sum_bin_kernel[_grid_3d(4, 4, 4), _THREADS_3D](  # type: ignore[index]
+            d_in, d_in[:, :4, :4], 2, 2, is_int, max_val_f
+        )
+        _cuda_median3_bin_kernel[_grid_3d(4, 4, 4), _THREADS_3D](  # type: ignore[index]
+            d_in, d_in[:, :4, :4], 2, 2, 1, is_int, max_val_f
         )
         _cuda_prefilter_and_bin_kernel[_grid_3d(4, 4, 4), _THREADS_3D](  # type: ignore[index]
             d_in, d_in[:, :4, :4], 2, 2, 0, 3, 0, 100.0, is_int, max_val_f
