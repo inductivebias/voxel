@@ -599,3 +599,48 @@ def test_live_overview_snapshot_discovered_and_removed(tmp_path: Path) -> None:
 
     _remove_live_overview_snapshot(target)
     assert discover_scouts([tmp_path]) == []
+
+
+async def test_run_overview_pass_preserves_uint16(tmp_path: Path) -> None:
+    x_axis = _FakeAxis(1000.0)
+    y_axis = _FakeAxis(500.0)
+    z_axis = _FakeAxis(16000.0)
+    cam = _FakeCamera()
+    laser = _FakeLaser()
+    orig_move = x_axis.move_abs
+
+    async def _sweep(target: float, *, wait: bool = True) -> None:
+        start = x_axis.pos
+        if abs(target - start) > 10.0:
+            x_axis.pos = 0.5 * (start + target)
+            await cam.emit(np.full((32, 64), 1234, dtype=np.uint16))
+        await orig_move(target, wait=wait)
+
+    x_axis.move_abs = _sweep  # type: ignore[method-assign]
+    previews: list[np.ndarray] = []
+    cfg = OverviewConfig(
+        x_range_um=(1000.0, 2000.0),
+        y_positions_um=(500.0,),
+        y_step_um=500.0,
+        z_um=16000.0,
+        pixel_um=20.0,
+        y_fov_um=600.0,
+    )
+    out = await run_overview_pass(
+        stage=SimpleNamespace(x=x_axis, y=y_axis, z=z_axis),
+        cameras={"ch0": cam},
+        lasers=[laser],
+        cfg=cfg,
+        targets={"ch0": tmp_path / "u16.overview.ome.zarr"},
+        on_preview=lambda _ch, img: previews.append(img),
+    )
+    arr = np.asarray(
+        ts.open({"driver": "zarr3", "kvstore": {"driver": "file", "path": str(out["ch0"] / "0")}})
+        .result()
+        .read()
+        .result()
+    )[0, 0]
+    assert arr.dtype == np.uint16
+    assert int(arr.max()) == 1234
+    assert len(previews) == 1
+    assert previews[0].dtype == np.uint16

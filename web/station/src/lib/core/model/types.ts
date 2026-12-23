@@ -91,7 +91,7 @@ export interface HALConfig {
     rearm_margin_s: number;
     mode?: 'triggered' | 'free_run';
     ttl_line?: string | null;
-    camera_sync?: 'independent' | 'camera_1_leads';
+    camera_sync?: 'independent';
   } | null;
   detection: Record<string, DetectionAssemblyConfig>;
   illumination: Record<string, IlluminationAssemblyConfig>;

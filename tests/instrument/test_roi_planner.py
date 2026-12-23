@@ -8,10 +8,8 @@ from vxl.instrument.roi_planner import (
     ScoutSample,
     TissueEnvelope,
     build_envelope,
-    detect_tissue_2d_map,
     detect_tissue_samples,
     envelope_to_strips,
-    format_envelope_ascii,
     plan_roi_task,
     smooth_envelope,
     summarize_scout_frame,
@@ -51,7 +49,6 @@ def test_envelope_clips_x_and_varies_z_with_tilt() -> None:
         y_step_um=2000.0,
         spacing_um=4.0,
         x_margin_um=500.0,
-        z_fov_um=624.0,
         z_margin_um=100.0,
     )
     assert env.y_positions_um == (30000.0, 32000.0, 34000.0, 36000.0, 38000.0)
@@ -87,20 +84,7 @@ def test_envelope_clips_x_and_varies_z_with_tilt() -> None:
     assert dense_task.scan is not None
     assert dense_task.scan.strips is not None
     assert len(dense_task.scan.strips) > len(strips)
-
-    # 2D map detection keeps main blob and drops isolated outlier
-    blob = [
-        ScoutSample(x_um=50000.0 + i * 500.0, y_um=30000.0, z_um=16300.0, p99=32.0, bg_mean=21.0, bg_std=0.5)
-        for i in range(6)
-    ]
-    outlier = ScoutSample(x_um=120000.0, y_um=70000.0, z_um=16300.0, p99=40.0, bg_mean=21.0, bg_std=0.5)
-    kept = detect_tissue_2d_map([*blob, outlier], x_bin_um=500.0, y_step_um=4000.0)
-    assert len(kept) == 6
-    assert outlier not in kept
-
-    ascii_map = format_envelope_ascii(env, x_box_um=(40000.0, 80000.0), width=20)
-    assert "ROI outline" in ascii_map
-    assert "#" in ascii_map
+    assert max(s.y for s in dense_task.scan.strips) == pytest.approx(38000.0)
 
 
 def test_build_envelope_clamps_to_bounding_box() -> None:
@@ -120,6 +104,15 @@ def test_build_envelope_clamps_to_bounding_box() -> None:
     assert env.y_positions_um[0] >= 20000.0
     assert env.y_positions_um[-1] <= 82000.0
     assert all(xs >= 20000.0 and xe <= 130000.0 for xs, xe in env.x_bounds_um)
+
+
+def test_build_envelope_includes_high_y_endpoint() -> None:
+    samples = [
+        ScoutSample(x_um=50000.0, y_um=10000.0, z_um=16000.0, p99=50, bg_mean=20, bg_std=0.5),
+        ScoutSample(x_um=50000.0, y_um=15000.0, z_um=16000.0, p99=50, bg_mean=20, bg_std=0.5),
+    ]
+    env = build_envelope(samples, y_step_um=2000.0, spacing_um=4.0)
+    assert env.y_positions_um == (10000.0, 12000.0, 14000.0, 15000.0)
 
 
 def test_build_envelope_requires_tissue() -> None:

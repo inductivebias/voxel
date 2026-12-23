@@ -116,7 +116,6 @@ async def test_run_continuous_scout_serpentine_no_restart(tmp_path: Path) -> Non
         y_step_um=3000.0,
         z_positions_um=(16000.0,),
         speed_um_s=16667.0,
-        adaptive=False,
         edge_follow=False,
         ramp_margin_um=0.0,
         min_run_length=2,
@@ -184,3 +183,49 @@ async def test_run_continuous_scout_edge_follow_and_three_axis_limits(tmp_path: 
     assert len(strip_profiles) == len(samples)
     out = write_overview_omezarr(samples, cfg=cfg, target=tmp_path / "ov", strip_profiles=strip_profiles)
     assert (out / "zarr.json").is_file()
+
+
+@pytest.mark.asyncio
+async def test_run_continuous_scout_empty_detection_returns_none() -> None:
+    cam = _FakeCamera()
+    stage = _FakeStage(cam)
+    laser = _FakeLaser()
+    cfg = ScoutConfig(
+        x_range_um=(20000.0, 130000.0),
+        y_range_um=(20000.0, 26000.0),
+        y_step_um=3000.0,
+        z_positions_um=(16000.0,),
+        edge_follow=True,
+        snr_threshold=9999.0,
+        min_delta=9999.0,
+    )
+    samples, env = await run_continuous_scout(stage=stage, camera=cam, lasers=[laser], cfg=cfg)
+    assert len(samples) > 0
+    assert env is None
+
+
+def test_write_overview_omezarr_preserves_multi_z_planes_and_uint16(tmp_path: Path) -> None:
+    cfg = ScoutConfig(
+        x_range_um=(0.0, 1000.0),
+        y_range_um=(0.0, 1000.0),
+        y_step_um=500.0,
+        y_fov_um=500.0,
+        x_step_um=200.0,
+        z_positions_um=(10000.0, 11000.0),
+    )
+    prof_z0 = np.full(16, 400, dtype=np.uint16)
+    prof_z1 = np.full(16, 1200, dtype=np.uint16)
+    out = write_overview_omezarr(
+        [],
+        cfg=cfg,
+        target=tmp_path / "multi_z",
+        strip_profiles=[(300.0, 200.0, 10000.0, prof_z0), (500.0, 700.0, 11000.0, prof_z1)],
+    )
+    arr = np.asarray(
+        ts.open({"driver": "zarr3", "kvstore": {"driver": "file", "path": str(out / "0")}}).result().read().result()
+    )
+    assert arr.dtype == np.uint16
+    assert arr.shape[0] == 1
+    assert arr.shape[1] == 2
+    assert int(arr[0, 0].max()) == 400
+    assert int(arr[0, 1].max()) == 1200

@@ -4,10 +4,19 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from vxl.instrument.roi_planner import ScoutSample
 from vxl.instrument.scout import ScoutConfig, write_overview_omezarr
-from vxl.web.scouts import compute_scout_stats, discover_scouts, find_scout_path, render_scout_png
+from vxl.web.scouts import (
+    compute_scout_stats,
+    discover_scouts,
+    envelope_from_overview,
+    find_scout_path,
+    is_within_scout_roots,
+    register_scout_path,
+    render_scout_png,
+)
 
 
 def test_discover_and_render_scout_omezarr(tmp_path: Path) -> None:
@@ -63,3 +72,22 @@ def test_discover_and_render_scout_omezarr(tmp_path: Path) -> None:
     img_small = cv2.imdecode(np.frombuffer(png_small, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
     assert img_small is not None
     assert max(img_small.shape) == 3
+
+    allowed_root = tmp_path / "scouts"
+    outside_dir = tmp_path / "outside" / "rogue.ome.zarr"
+    outside_dir.mkdir(parents=True)
+    assert is_within_scout_roots(zarr_dir, [allowed_root])
+    assert not is_within_scout_roots(outside_dir, [allowed_root])
+    with pytest.raises(PermissionError):
+        register_scout_path(outside_dir, roots=[allowed_root])
+
+    # Anisotropic brush edit (x_step=200, y_step=2000, r=600 -> rx=3, ry=1): cv2.circle would span rx=3 rows
+    cfg_tall = ScoutConfig(x_range_um=(20000.0, 22000.0), y_range_um=(30000.0, 46000.0), y_step_um=2000.0)
+    tall_dir = tmp_path / "scouts" / "run-tall.ome.zarr"
+    write_overview_omezarr([], cfg=cfg_tall, target=tall_dir, x_step_um=200.0)
+    env = envelope_from_overview(
+        tall_dir,
+        confidence=0.99,
+        edits=[{"x": 21000.0, "y": 38000.0, "r": 600.0, "mode": "add"}],
+    )
+    assert max(env.y_positions_um) - min(env.y_positions_um) <= 4000.0

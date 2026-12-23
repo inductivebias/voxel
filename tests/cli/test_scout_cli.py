@@ -14,7 +14,6 @@ def test_scout_parser_defaults() -> None:
     assert args.y == [20000.0, 82000.0]
     assert args.y_step == 4000.0
     assert args.coarse_y_step == 6000.0
-    assert args.adaptive is False
     assert args.speed == 15000.0
     assert args.accel == 10000.0
     assert args.z == [16000.0, 16620.4]

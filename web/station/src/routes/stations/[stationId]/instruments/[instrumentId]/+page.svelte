@@ -820,11 +820,13 @@
                   <Badge>
                     {task.scan?.overview
                       ? '2D overview'
-                      : task.scan?.y_stack
-                        ? 'XY-Scan'
-                        : task.scan
-                          ? 'X-Scan'
-                          : TASK_TYPES[task.xy.mode]}
+                      : task.scan?.strips?.length
+                        ? 'Scout ROI'
+                        : task.scan?.y_stack
+                          ? 'XY-Scan'
+                          : task.scan
+                            ? 'X-Scan'
+                            : TASK_TYPES[task.xy.mode]}
                   </Badge>
                   {#if instrument}
                     <span class="text-sm text-fg-muted tabular-nums">{plural(taskVolumes(task.id), 'volume')}</span>

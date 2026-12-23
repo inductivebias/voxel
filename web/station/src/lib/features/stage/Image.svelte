@@ -15,6 +15,8 @@
     image,
     revision = 0,
     color = '#38bdf8',
+    origin = 'screen',
+    interactive = true,
     visible = $bindable(true),
     selected = $bindable(false),
     menu,
@@ -28,6 +30,8 @@
     image?: HTMLImageElement | HTMLCanvasElement | ImageBitmap;
     revision?: number;
     color?: string;
+    origin?: 'screen' | 'stage';
+    interactive?: boolean;
     visible?: boolean;
     selected?: boolean;
     menu?: Snippet<[MenuSelection]>;
@@ -63,6 +67,7 @@
   });
 
   onMount(() => {
+    if (!interactive) return;
     const unregisterFeature = context.register({
       id,
       get label() {
@@ -106,28 +111,43 @@
 
 <Group bind:this={group} {visible} {...worldTransform(context.view.scale, context.orientation)}>
   {#if image}
-    <KonvaImage
-      {image}
+    {#if origin === 'stage'}
+      <KonvaImage
+        {image}
+        x={bounds.minX}
+        y={bounds.minY}
+        width={bounds.maxX - bounds.minX}
+        height={bounds.maxY - bounds.minY}
+        listening={false}
+      />
+    {:else}
+      <KonvaImage
+        {image}
+        x={context.orientation.x > 0 ? bounds.minX : bounds.maxX}
+        y={context.orientation.y > 0 ? bounds.maxY : bounds.minY}
+        width={bounds.maxX - bounds.minX}
+        height={bounds.maxY - bounds.minY}
+        scaleX={context.orientation.x}
+        scaleY={-context.orientation.y}
+        listening={false}
+      />
+    {/if}
+  {/if}
+  {#if interactive}
+    <Rect
+      bind:this={footprint}
       x={bounds.minX}
       y={bounds.minY}
       width={bounds.maxX - bounds.minX}
       height={bounds.maxY - bounds.minY}
-      listening={false}
+      fill="transparent"
+      stroke={color}
+      strokeWidth={selected ? 2 : 1}
+      strokeScaleEnabled={false}
+      onpointerclick={(event) => {
+        if (!event.evt.altKey && !context.marquee) select(true);
+      }}
+      onpointerdblclick={() => onactivate?.()}
     />
   {/if}
-  <Rect
-    bind:this={footprint}
-    x={bounds.minX}
-    y={bounds.minY}
-    width={bounds.maxX - bounds.minX}
-    height={bounds.maxY - bounds.minY}
-    fill="transparent"
-    stroke={color}
-    strokeWidth={selected ? 2 : 1}
-    strokeScaleEnabled={false}
-    onpointerclick={(event) => {
-      if (!event.evt.altKey && !context.marquee) select(true);
-    }}
-    onpointerdblclick={() => onactivate?.()}
-  />
 </Group>

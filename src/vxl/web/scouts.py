@@ -4,6 +4,7 @@ import datetime
 import json
 import threading
 from collections import OrderedDict
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -190,9 +191,17 @@ def _candidate_scout_dirs(roots: list[Path]) -> list[Path]:
     return sorted(seen.values(), key=lambda p: p.stat().st_mtime, reverse=True)
 
 
-def register_scout_path(path: Path) -> ScoutRunInfo | None:
+def is_within_scout_roots(path: Path, roots: Sequence[Path]) -> bool:
+    """Return True if ``path`` resolves inside one of ``roots``."""
+    resolved = path.expanduser().resolve()
+    return any(resolved.is_relative_to(r.expanduser().resolve()) for r in roots)
+
+
+def register_scout_path(path: Path, *, roots: Sequence[Path] | None = None) -> ScoutRunInfo | None:
     """Register an explicit `.ome.zarr` path so it appears in Stage/Scout discovery."""
     resolved = path.expanduser().resolve()
+    if roots is not None and not is_within_scout_roots(resolved, roots):
+        raise PermissionError(f"Scout path is outside allowed station roots: {resolved}")
     info = _read_scout_run(resolved, f"custom__{resolved.name.removesuffix('.ome.zarr')}")
     if info is None:
         return None
@@ -243,20 +252,24 @@ def discover_scouts(roots: list[Path]) -> list[ScoutRunInfo]:
     return runs
 
 
+def resolve_scout_run(roots: list[Path], run_id: str) -> ScoutRunInfo | None:
+    """Resolve ``run_id`` to its ``ScoutRunInfo``, or None if not found."""
+    for info in discover_scouts(roots):
+        if info.id == run_id:
+            return info
+    return None
+
+
 def find_scout_live_npy(roots: list[Path], run_id: str) -> Path | None:
     """Resolve an active live ``run_id`` to its `.live.npy` snapshot file, or None."""
-    for info in discover_scouts(roots):
-        if info.id == run_id and info.live:
-            return Path(info.path)
-    return None
+    info = resolve_scout_run(roots, run_id)
+    return Path(info.path) if info is not None and info.live else None
 
 
 def find_scout_path(roots: list[Path], run_id: str) -> Path | None:
-    """Resolve ``run_id`` to its OME-Zarr directory, or None if not found."""
-    for info in discover_scouts(roots):
-        if info.id == run_id:
-            return Path(info.path)
-    return None
+    """Resolve ``run_id`` to its OME-Zarr directory (or `.live.npy` for live runs), or None if not found."""
+    info = resolve_scout_run(roots, run_id)
+    return Path(info.path) if info is not None else None
 
 
 class ScoutStats(BaseModel):
@@ -292,14 +305,8 @@ def _project_scout(zarr_dir: Path, *, z_mode: ZProjectionMode = "mean", z_idx: i
     raise ValueError(f"Unsupported z_mode: {z_mode!r}")
 
 
-def compute_scout_stats(
-    zarr_dir: Path,
-    *,
-    z_mode: ZProjectionMode = "mean",
-    z_idx: int = 0,
-) -> ScoutStats:
-    """Compute min/max and non-zero percentiles for auto-contrast."""
-    proj = _project_scout(zarr_dir, z_mode=z_mode, z_idx=z_idx)
+def compute_array_stats(proj: np.ndarray) -> ScoutStats:
+    """Compute min/max and non-zero percentiles for auto-contrast from a 2D array."""
     nz = proj[proj > 0]
     sample = nz if nz.size > 0 else proj.ravel()
     return ScoutStats(
@@ -308,6 +315,44 @@ def compute_scout_stats(
         p1=float(np.percentile(sample, 1.0)),
         p99=float(np.percentile(sample, 99.5)),
     )
+
+
+def compute_scout_stats(
+    zarr_dir: Path,
+    *,
+    z_mode: ZProjectionMode = "mean",
+    z_idx: int = 0,
+) -> ScoutStats:
+    """Compute min/max and non-zero percentiles for auto-contrast."""
+    proj = _project_scout(zarr_dir, z_mode=z_mode, z_idx=z_idx)
+    return compute_array_stats(proj)
+
+
+def _downsample_2d(arr: np.ndarray, max_dim: int) -> np.ndarray:
+    h, w = arr.shape
+    if max_dim > 0 and max(h, w) > max_dim:
+        scale_factor = max_dim / float(max(h, w))
+        new_w = max(1, round(w * scale_factor))
+        new_h = max(1, round(h * scale_factor))
+        return cv2.resize(arr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    return arr
+
+
+def load_scout_preview_2d(
+    roots: list[Path],
+    run_id: str,
+    *,
+    z_mode: ZProjectionMode = "mean",
+    z_idx: int = 0,
+    max_dim: int = 2048,
+) -> np.ndarray | None:
+    """Load a 2D preview projection from either an active `.live.npy` snapshot or cached Zarr overview."""
+    info = resolve_scout_run(roots, run_id)
+    if info is None:
+        return None
+    if info.live:
+        return _downsample_2d(np.load(info.path), max_dim)
+    return _load_scout_preview_cached(Path(info.path), z_mode=z_mode, z_idx=z_idx, max_dim=max_dim)
 
 
 def render_array_png(
@@ -321,15 +366,7 @@ def render_array_png(
     lo = float(vmin)
     hi = float(vmax) if vmax > lo else lo + 1e-3
     scaled = np.clip((proj.astype(np.float32) - lo) / (hi - lo), 0.0, 1.0) * 255.0
-    img_u8 = scaled.astype(np.uint8)
-
-    h, w = img_u8.shape
-    if max_dim > 0 and max(h, w) > max_dim:
-        scale_factor = max_dim / float(max(h, w))
-        new_w = max(1, round(w * scale_factor))
-        new_h = max(1, round(h * scale_factor))
-        img_u8 = cv2.resize(img_u8, (new_w, new_h), interpolation=cv2.INTER_AREA)
-
+    img_u8 = _downsample_2d(scaled.astype(np.uint8), max_dim)
     ok, buf = cv2.imencode(".png", img_u8)
     if not ok:
         raise RuntimeError("Failed to encode scout projection PNG")
@@ -352,13 +389,7 @@ def _load_scout_preview_cached(
         if cached is not None:
             _SCOUT_PREVIEW_CACHE.move_to_end(key)
             return cached
-    proj = _project_scout(zarr_dir, z_mode=z_mode, z_idx=z_idx)
-    h, w = proj.shape
-    if max_dim > 0 and max(h, w) > max_dim:
-        scale_factor = max_dim / float(max(h, w))
-        new_w = max(1, round(w * scale_factor))
-        new_h = max(1, round(h * scale_factor))
-        proj = cv2.resize(proj, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    proj = _downsample_2d(_project_scout(zarr_dir, z_mode=z_mode, z_idx=z_idx), max_dim)
     if max_dim > 0:
         with _SCOUT_PREVIEW_CACHE_LOCK:
             _SCOUT_PREVIEW_CACHE[key] = proj
@@ -403,14 +434,7 @@ def render_array_heatmap_png(
     max_dim: int = 2048,
 ) -> bytes:
     """Render an RGBA PNG tissue-confidence heatmap for pixels with confidence >= ``confidence``."""
-    conf = compute_tissue_confidence(proj)
-    h, w = conf.shape
-    if max_dim > 0 and max(h, w) > max_dim:
-        scale_factor = max_dim / float(max(h, w))
-        new_w = max(1, round(w * scale_factor))
-        new_h = max(1, round(h * scale_factor))
-        conf = cv2.resize(conf, (new_w, new_h), interpolation=cv2.INTER_AREA)
-
+    conf = _downsample_2d(compute_tissue_confidence(proj), max_dim)
     thr = float(np.clip(confidence, 0.0, 1.0))
     mask = conf >= thr
     # Colorize with VIRIDIS colormap (BGR -> BGRA for cv2.imencode), transparent below threshold.
@@ -423,19 +447,6 @@ def render_array_heatmap_png(
     if not ok:
         raise RuntimeError("Failed to encode scout heatmap PNG")
     return buf.tobytes()
-
-
-def render_scout_heatmap_png(
-    zarr_dir: Path,
-    *,
-    z_mode: ZProjectionMode = "mean",
-    z_idx: int = 0,
-    confidence: float = 0.35,
-    max_dim: int = 2048,
-) -> bytes:
-    """Project a `(1, Z, Y, X)` scout OME-Zarr and render an RGBA tissue confidence heatmap PNG."""
-    proj = _project_scout(zarr_dir, z_mode=z_mode, z_idx=z_idx)
-    return render_array_heatmap_png(proj, confidence=confidence, max_dim=max_dim)
 
 
 def _apply_envelope_margins(
@@ -523,7 +534,8 @@ def envelope_from_overview(
     mask_u8 = (conf >= float(np.clip(confidence, 0.0, 1.0))).astype(np.uint8)
 
     if edits:
-        px_scale = max(min(float(x_step), float(y_step)), 1.0)
+        sx = max(float(x_step), 1.0)
+        sy = max(float(y_step), 1.0)
         for ed in edits:
             ex = float(ed["x"])
             ey = float(ed["y"])
@@ -531,9 +543,10 @@ def envelope_from_overview(
             mode = ed.get("mode", "add")
             cx = round((ex - x0) / float(x_step))
             cy = round((ey - y0) / float(y_step))
-            rx = max(1, round(er / px_scale))
+            rx = max(1, round(er / sx))
+            ry = max(1, round(er / sy))
             val = 0 if mode == "erase" else 1
-            cv2.circle(mask_u8, (cx, cy), rx, val, thickness=-1)
+            cv2.ellipse(mask_u8, (cx, cy), (rx, ry), 0.0, 0.0, 360.0, val, thickness=-1)
 
     mask = mask_u8 > 0
     y_positions: list[float] = []

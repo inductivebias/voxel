@@ -43,12 +43,13 @@
   {/each}
 </Group>
 
-<Group listening={false}>
+<Group {...screenTransform(context.view)} listening={false}>
   {#each xTicks as x (x)}
     {@const p = context.project({ x, y: context.bounds.minY })}
     {@const label = `${(x / CM_UM).toFixed(0)} cm`}
     <Text
-      {...screenTransform({ x: p.x + 3, y: Math.max(4, p.y - 14), scale: context.view.scale })}
+      x={p.x + 3}
+      y={Math.max(4, p.y - 14)}
       text={label}
       fontSize={10}
       fontFamily="ui-monospace, monospace"
@@ -60,7 +61,8 @@
     {@const p = context.project({ x: context.bounds.minX, y })}
     {@const label = `${(y / CM_UM).toFixed(0)} cm`}
     <Text
-      {...screenTransform({ x: Math.max(4, p.x + 4), y: p.y + 3, scale: context.view.scale })}
+      x={Math.max(4, p.x + 4)}
+      y={p.y + 3}
       text={label}
       fontSize={10}
       fontFamily="ui-monospace, monospace"

@@ -127,6 +127,12 @@
     }
     if ('start' in patch || 'end' in patch || 'spacing' in patch || (scan.overview && 'overview_pixel_x_um' in patch)) {
       scan.end = roundScanEnd(scan.start, scan.end, scan.spacing);
+      if ('spacing' in patch && scan.strips?.length) {
+        scan.strips = scan.strips.map((s) => ({
+          ...s,
+          x_end: roundScanEnd(s.x_start, s.x_end, scan.spacing)
+        }));
+      }
     }
     patchTask({ scan }, context);
   }
@@ -526,11 +532,13 @@
       <Section
         heading={task.scan.overview
           ? '2D overview'
-          : task.scan.z_stack
-            ? 'XYZ-Scan'
-            : task.scan.y_stack
-              ? 'XY-Scan'
-              : 'X-Scan'}
+          : task.scan.strips?.length
+            ? 'Scout ROI'
+            : task.scan.z_stack
+              ? 'XYZ-Scan'
+              : task.scan.y_stack
+                ? 'XY-Scan'
+                : 'X-Scan'}
         variant="bordered"
       >
         <div class="flex flex-col gap-3">
@@ -1170,10 +1178,11 @@
           {@render save2DImageField()}
         </div>
       </Section>
-      <Section heading="Processing & Resampling" variant="bordered">
-        <OutputProcessingControls {instrument} {disabled} reportError={reportFailure} />
-      </Section>
     {/if}
+
+    <Section heading="Processing & Resampling" variant="bordered">
+      <OutputProcessingControls {instrument} {disabled} reportError={reportFailure} />
+    </Section>
 
     {#snippet save2DImageField()}
       <FieldRow label="2D Overview">

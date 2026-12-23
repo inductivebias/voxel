@@ -6,18 +6,19 @@ from collections.abc import Sequence
 from importlib import import_module
 from pathlib import Path
 from types import ModuleType
-from typing import TextIO
+from typing import Any, TextIO
 from uuid import UUID
-
-from .check import run_check
-from .node import serve as serve_node
-from .resample import run_resample
-from .scout import run_scout
-from .station import import_catalog
-from .station import initialize as initialize_station
 
 _COMMANDS = {"check", "serve", "web", "qt", "node", "station", "resample", "scout"}
 _DEFAULT_HOST = "127.0.0.1"
+
+# Lazily imported on dispatch; module-level placeholders allow direct monkeypatching in tests.
+run_check: Any = None
+serve_node: Any = None
+initialize_station: Any = None
+import_catalog: Any = None
+run_resample: Any = None
+run_scout: Any = None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -96,7 +97,6 @@ def build_parser() -> argparse.ArgumentParser:
     scout.add_argument("--y-step", type=float, default=4000.0, help="Y step (um)")
     scout.add_argument("--coarse-y-step", type=float, default=6000.0, help="Pass 1 coarse Y step (um)")
     scout.add_argument("--edge-band", type=float, default=5000.0, help="narrow-band half-width around edges (um)")
-    scout.add_argument("--adaptive", action="store_true", dest="adaptive", help="enable 2-pass narrow-band contouring")
     scout.add_argument("--z", type=float, nargs="+", default=[16000.0, 16620.4], help="coarse Z plane(s) (um)")
     scout.add_argument("--speed", type=float, default=15000.0, help="X scout speed (um/s)")
     scout.add_argument("--accel", type=float, default=10000.0, help="X scout acceleration (um/s^2)")
@@ -138,6 +138,13 @@ def _load_optional(module: str, extra: str, stderr: TextIO) -> ModuleType | None
         return None
 
 
+def _resolve_handler(name: str, module: str, attr: str) -> Any:
+    handler = globals()[name]
+    if handler is not None:
+        return handler
+    return getattr(import_module(module, package=__package__), attr)
+
+
 def run(
     argv: Sequence[str] | None = None,
     *,
@@ -150,7 +157,7 @@ def run(
     errors = sys.stderr if stderr is None else stderr
 
     if args.command == "check":
-        return run_check(args.paths, as_json=args.as_json, output=output)
+        return _resolve_handler("run_check", ".check", "run_check")(args.paths, as_json=args.as_json, output=output)
 
     if args.command in {"serve", "web"}:
         web_app = _load_optional("vxl.web", "web", errors)
@@ -166,18 +173,20 @@ def run(
         return qt_app.launch(args.config, verbose=args.verbose)
 
     if args.command == "node":
-        serve_node(args.node_id, args.address, debug=args.debug)
+        _resolve_handler("serve_node", ".node", "serve")(args.node_id, args.address, debug=args.debug)
         return 0
 
     if args.command == "station":
         if args.station_command == "init":
-            return initialize_station(args.name, station_id=args.station_id, output=output, errors=errors)
+            return _resolve_handler("initialize_station", ".station", "initialize")(
+                args.name, station_id=args.station_id, output=output, errors=errors
+            )
         if args.station_command == "import-catalog":
-            return import_catalog(output=output, errors=errors)
+            return _resolve_handler("import_catalog", ".station", "import_catalog")(output=output, errors=errors)
         raise AssertionError(f"Unhandled station command: {args.station_command}")
 
     if args.command == "resample":
-        return run_resample(
+        return _resolve_handler("run_resample", ".resample", "run_resample")(
             args.pass_dir,
             output=args.output,
             cameras=args.cameras,
@@ -193,7 +202,7 @@ def run(
         )
 
     if args.command == "scout":
-        return run_scout(
+        return _resolve_handler("run_scout", ".scout", "run_scout")(
             args.instrument,
             profile_id=args.profile_id,
             x_range=(args.x[0], args.x[1]),
@@ -201,7 +210,6 @@ def run(
             y_step=args.y_step,
             coarse_y_step=args.coarse_y_step,
             edge_band=args.edge_band,
-            adaptive=args.adaptive,
             z_positions=args.z,
             speed=args.speed,
             acceleration=args.accel,

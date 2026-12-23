@@ -42,6 +42,19 @@
   let painting = $state(false);
   let cursorPt = $state<Point | null>(null);
   let lastPaintPt: Point | null = null;
+  let prevDraggable: boolean | null = null;
+
+  const uniqueStrips = $derived.by(() => {
+    const seen = new Set<string>();
+    const out: RoiStrip[] = [];
+    for (const s of strips) {
+      const key = `${s.y}:${s.x_start}:${s.x_end}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(s);
+    }
+    return out;
+  });
 
   function stagePoint(evt: { evt: PointerEvent; target: { getStage: () => any } }): Point | null {
     const stage = evt.target.getStage();
@@ -69,15 +82,18 @@
     if (!painting) return;
     painting = false;
     lastPaintPt = null;
-    evt.target.getStage()?.draggable(true);
+    if (prevDraggable !== null) {
+      evt.target.getStage()?.draggable(prevDraggable);
+      prevDraggable = null;
+    }
     onStrokeEnd?.();
   }
 </script>
 
-<Group {...worldTransform(context.view.scale, context.orientation)}>
-  {#if visible && strips.length > 0}
+<Group {...worldTransform(context.view.scale, context.orientation)} listening={brushMode !== null}>
+  {#if visible && uniqueStrips.length > 0}
     <Group listening={false}>
-      {#each strips as strip, i (`${i}-${strip.y}-${strip.x_start}`)}
+      {#each uniqueStrips as strip (`${strip.y}-${strip.x_start}-${strip.x_end}`)}
         {@const minX = Math.min(strip.x_start, strip.x_end)}
         {@const width = Math.abs(strip.x_end - strip.x_start)}
         <Rect
@@ -130,7 +146,11 @@
       onpointerdown={(e) => {
         if (e.evt.button !== 0) return;
         e.cancelBubble = true;
-        e.target.getStage()?.draggable(false);
+        const stage = e.target.getStage();
+        if (stage && prevDraggable === null) {
+          prevDraggable = Boolean(stage.draggable());
+          stage.draggable(false);
+        }
         painting = true;
         lastPaintPt = null;
         const pt = stagePoint(e);
