@@ -406,7 +406,6 @@ class CameraController(DeviceController["Camera"]):
     async def _preview_loop(self):
         loop = asyncio.get_running_loop()
         valid_bits = self._valid_bits()
-        has_gpu_binning = self.device.has_gpu_binning
         size = self.device.frame_size_px
         scratch = np.empty((size.y, size.x), dtype=self.device.pixel_type.dtype)
 
@@ -426,7 +425,11 @@ class CameraController(DeviceController["Camera"]):
                 idx = self._frame_idx
                 self._frame_idx = idx + 1
                 if not self._previewer.overview_busy:
-                    frame = self.device.apply_gpu_binning_2d(scratch.copy()) if has_gpu_binning else scratch.copy()
+                    frame = (
+                        self.device.apply_gpu_binning_2d(scratch.copy())
+                        if self.device.has_gpu_binning
+                        else scratch.copy()
+                    )
                     loop.call_soon_threadsafe(_submit, frame, idx)
                 else:
                     self._previewer.health.record_frame()
