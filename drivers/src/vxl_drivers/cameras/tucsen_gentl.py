@@ -60,6 +60,12 @@ _REG_BINNING = 0xA184
 _REG_TRIGGER_MODE = 0xA200
 _REG_TRIGGER_EXP_TYPE = 0xA204
 _REG_TRIGGER_EDGE = 0xA208
+_REG_TRIGGER_PORT_ENABLE = 0xA21C
+_REG_TRIGGER_PORT = 0xA220
+_REG_TRIGGER_OUTPUT_SIGNAL = 0xA224
+_REG_TRIGGER_OUTPUT_EDGE = 0xA228
+_REG_TRIGGER_DIRECTION = 0xA234
+_REG_TRIGGER_LEVEL = 0xA238
 _REG_DEVICE_RESET = 0x021290
 
 _PIXEL_FORMAT_TO_HW: dict[PixelFormat, tuple[int, int]] = {
@@ -538,6 +544,13 @@ class TucsenGenTLCamera(Camera):
         self._reg.write_u32(_REG_TRIGGER_MODE, self._trigger_mode)
         self._reg.write_u32(_REG_TRIGGER_EXP_TYPE, _TRIGGER_EXP_TIMED)
         self._reg.write_u32(_REG_TRIGGER_EDGE, self._trigger_edge)
+        # Ensure Port2 (TRIG.OUT1 / cable 9) emits TTL rising-edge Exposure pulses for DAQ recording.
+        self._reg.write_u32(_REG_TRIGGER_PORT, 1)
+        self._reg.write_u32(_REG_TRIGGER_DIRECTION, 1)
+        self._reg.write_u32(_REG_TRIGGER_LEVEL, 0)
+        self._reg.write_u32(_REG_TRIGGER_OUTPUT_EDGE, 0)
+        self._reg.write_u32(_REG_TRIGGER_OUTPUT_SIGNAL, 4)
+        self._reg.write_u32(_REG_TRIGGER_PORT_ENABLE, 1)
         pre_op = self._reg.read_u32(_REG_SENSOR_OP_MODE)
         pre_fps = self._reg.read_f32(_REG_FRAME_RATE)
         pre_max = self._reg.read_f32(_REG_MAX_FRAME_RATE)
