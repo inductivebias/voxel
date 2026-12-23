@@ -280,6 +280,110 @@ def _cuda_sum_bin_kernel(
         vol_out[z, yo, xo] = acc_f
 
 
+@cuda.jit(device=True, inline=True)
+def _cuda_median9_f32(
+    p0: numba.float32,
+    p1: numba.float32,
+    p2: numba.float32,
+    p3: numba.float32,
+    p4: numba.float32,
+    p5: numba.float32,
+    p6: numba.float32,
+    p7: numba.float32,
+    p8: numba.float32,
+) -> numba.float32:
+    """Register-only optimal 19-CAS median-of-9 network (zero local memory)."""
+    if p1 > p2:
+        p1, p2 = p2, p1
+    if p4 > p5:
+        p4, p5 = p5, p4
+    if p7 > p8:
+        p7, p8 = p8, p7
+    if p0 > p1:
+        p0, p1 = p1, p0
+    if p3 > p4:
+        p3, p4 = p4, p3
+    if p6 > p7:
+        p6, p7 = p7, p6
+    if p1 > p2:
+        p1, p2 = p2, p1
+    if p4 > p5:
+        p4, p5 = p5, p4
+    if p7 > p8:
+        p7, p8 = p8, p7
+    if p0 > p3:
+        p0, p3 = p3, p0
+    if p5 > p8:
+        p5, p8 = p8, p5
+    if p4 > p7:
+        p4, p7 = p7, p4
+    if p3 > p6:
+        p3, p6 = p6, p3
+    if p1 > p4:
+        p1, p4 = p4, p1
+    if p2 > p5:
+        p2, p5 = p5, p2
+    if p4 > p7:
+        p4, p7 = p7, p4
+    if p4 > p2:
+        p4, p2 = p2, p4
+    if p6 > p4:
+        p6, p4 = p4, p6
+    if p4 > p2:
+        p4, p2 = p2, p4
+    return p4
+
+
+@cuda.jit(fastmath=True)
+def _cuda_median3_bin_kernel(
+    vol_in: Any,
+    vol_out: Any,
+    bin_y: int,
+    bin_x: int,
+    is_sum: int,
+    is_int: int,
+    max_val: float,
+) -> None:
+    """Fast register-only 3x3 median pre-filter + SUM/MEAN binning kernel."""
+    xo, yo, z = cuda.grid(3)  # type: ignore[misc]
+    z_out, y_out, x_out = vol_out.shape
+    if z >= z_out or yo >= y_out or xo >= x_out:
+        return
+    y_in = vol_in.shape[1]
+    x_in = vol_in.shape[2]
+    y_last = y_in - 1
+    x_last = x_in - 1
+    y0 = yo * bin_y
+    x0 = xo * bin_x
+    acc = numba.float32(0.0)
+    for dy in range(bin_y):
+        py = y0 + dy
+        ym = 0 if py == 0 else py - 1
+        yp = y_last if py >= y_last else py + 1
+        for dx in range(bin_x):
+            px = x0 + dx
+            xm = 0 if px == 0 else px - 1
+            xp = x_last if px >= x_last else px + 1
+            med = _cuda_median9_f32(
+                numba.float32(vol_in[z, ym, xm]),
+                numba.float32(vol_in[z, ym, px]),
+                numba.float32(vol_in[z, ym, xp]),
+                numba.float32(vol_in[z, py, xm]),
+                numba.float32(vol_in[z, py, px]),
+                numba.float32(vol_in[z, py, xp]),
+                numba.float32(vol_in[z, yp, xm]),
+                numba.float32(vol_in[z, yp, px]),
+                numba.float32(vol_in[z, yp, xp]),
+            )
+            acc += med
+    res = acc if is_sum == 1 else acc / numba.float32(bin_y * bin_x)
+    if is_int == 1:
+        r = math.floor(res + numba.float32(0.5))
+        max_f = numba.float32(max_val)
+        res = numba.float32(0.0) if r < numba.float32(0.0) else (max_f if r > max_f else r)  # noqa: FURB136
+    vol_out[z, yo, xo] = res
+
+
 @cuda.jit(fastmath=True)
 def _cuda_prefilter_and_bin_kernel(
     vol_in: Any,
@@ -414,6 +518,15 @@ def filter_and_bin_volume(
                 is_int, max_val_f = _dtype_int_bounds(vol.dtype)
                 _cuda_sum_bin_kernel[_grid_3d(z, y_out, x_out), _THREADS_3D](  # type: ignore[index]
                     d_in, d_out, int(bin_y), int(bin_x), is_int, max_val_f
+                )
+            elif (
+                pf is PreFilterType.MEDIAN
+                and int(filter_size) == 3
+                and bm in (BinningMode.MEAN, BinningMode.SUM)
+            ):
+                is_int, max_val_f = _dtype_int_bounds(vol.dtype)
+                _cuda_median3_bin_kernel[_grid_3d(z, y_out, x_out), _THREADS_3D](  # type: ignore[index]
+                    d_in, d_out, int(bin_y), int(bin_x), 1 if bm is BinningMode.SUM else 0, is_int, max_val_f
                 )
             else:
                 _cuda_prefilter_and_bin_kernel[_grid_3d(z, y_out, x_out), _THREADS_3D](d_in, d_out, *args)  # type: ignore[index]
