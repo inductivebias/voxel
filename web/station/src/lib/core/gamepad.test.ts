@@ -17,18 +17,18 @@ test('dead zone, missing axes, and unused right-X produce zero', () => {
 });
 
 test('directions match Voxel stage orientation and respect signs', () => {
-  assert.deepEqual(jog([1, 0, 0, 0]), [1, 0, 0]);
-  assert.deepEqual(jog([0, -1, 0, 0]), [0, 1, 0]);
+  assert.deepEqual(jog([1, 0, 0, 0]), [0, 1, 0]);
+  assert.deepEqual(jog([0, -1, 0, 0]), [1, 0, 0]);
   assert.deepEqual(jog([0, 0, 0, -1]), [0, 0, 1]);
   assert.deepEqual(jog([1, -1, 0, -1], { x: -1, y: 1, z: -1 }).map(Math.sign), [-1, 1, -1]);
 });
 
-test('remapped stage labels route left stick to physical X/Y and right stick to physical Z', () => {
+test('remapped stage labels route left stick up/down to physical X, left/right to physical Y, and right stick to physical Z', () => {
   const xScanLabels = { x: 'Y', y: 'Z', z: 'X' };
-  // Left stick right (+X) -> logical z
-  assert.deepEqual(jog([1, 0, 0, 0], SIGNS, 1, xScanLabels), [0, 0, 1]);
-  // Left stick up (+Y) -> logical x
-  assert.deepEqual(jog([0, -1, 0, 0], SIGNS, 1, xScanLabels), [1, 0, 0]);
+  // Left stick right (+Y) -> logical x
+  assert.deepEqual(jog([1, 0, 0, 0], SIGNS, 1, xScanLabels), [1, 0, 0]);
+  // Left stick up (+X) -> logical z
+  assert.deepEqual(jog([0, -1, 0, 0], SIGNS, 1, xScanLabels), [0, 0, 1]);
   // Right stick up (+Z) -> logical y
   assert.deepEqual(jog([0, 0, 0, -1], SIGNS, 1, xScanLabels), [0, 1, 0]);
 });
@@ -40,13 +40,13 @@ test('speed presets retain previous slow as medium and add a tenfold slower sett
   assert.equal(fast.id, 'fast');
   assert.ok(Math.abs(fast.scale / slow.scale - 30) < 1e-12);
   assert.ok(Math.abs(med.scale / slow.scale - 10) < 1e-12);
-  assert.deepEqual(jog([1, 0, 0, 0], SIGNS, slow.scale), [1 / 30, 0, 0]);
+  assert.deepEqual(jog([1, 0, 0, 0], SIGNS, slow.scale), [0, 1 / 30, 0]);
   assert.deepEqual(jog([0, 0, 0, -1], SIGNS, med.scale), [0, 0, 1 / 3]);
 });
 
 test('response curve is slow near center, monotonic, and bounded on diagonals', () => {
-  const [small] = jog([0.22, 0, 0, 0]);
-  const [mid] = jog([0.5, 0, 0, 0]);
+  const [, small] = jog([0.22, 0, 0, 0]);
+  const [, mid] = jog([0.5, 0, 0, 0]);
   assert.ok(small > 0 && small < 0.05 && mid < 0.3);
   const [dx, dy] = jog([1, 1, 0, 0]);
   assert.ok(Math.hypot(dx, dy) <= 1 + 1e-12);

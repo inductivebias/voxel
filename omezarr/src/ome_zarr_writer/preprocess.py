@@ -1,6 +1,7 @@
 # pyright: reportArgumentType=false
 """2D spatial pre-filtering and rectangular binning (CPU & CUDA)."""
 
+import logging
 import math
 import warnings
 from typing import Any
@@ -13,6 +14,8 @@ from pydantic import ConfigDict, Field
 from vxlib.schema import SparseModel
 
 from ome_zarr_writer.dataset import BinningMode, PreFilterType
+
+logging.getLogger("numba.cuda.cudadrv.driver").setLevel(logging.WARNING)
 
 _PREFILTER_TO_CODE: dict[PreFilterType, int] = {
     PreFilterType.NONE: 0,
