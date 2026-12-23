@@ -13,7 +13,7 @@ hal:
         hub: nidaq_1
         ports: {camera: ao21}
     camera:
-      target: vxl_drivers.cameras.tucsen.TucsenCamera
+      target: vxl_drivers.cameras.tucsen_gentl.TucsenGenTLCamera
       autosave: [exposure_time_ms]
       init: {index: 0, pixel_size_um: "5.5,5.5"}
     fw_emission:

@@ -197,7 +197,7 @@ def test_template_wires_real_daq_to_tucsen_trigger() -> None:
     assert devices["nidaq_1"].target == "vxl.devices.daq.hub_ni.NiDaqmx"
     assert devices["ao_main"].target == "vxl.devices.daq.clocked.ni.NiSignalGenerator"
     assert devices["ao_main"].init["ports"] == {"camera": "ao21"}
-    assert devices["camera"].target == "vxl_drivers.cameras.tucsen.TucsenCamera"
+    assert devices["camera"].target == "vxl_drivers.cameras.tucsen_gentl.TucsenGenTLCamera"
     simulated = {uid for uid, cfg in devices.items() if ".simulated." in cfg.target}
     assert simulated == set(devices) - {"nidaq_1", "ao_main", "camera"}
 
@@ -225,6 +225,7 @@ async def test_template_builds_with_simulated_daq(sdk: FakeTUCam) -> None:
     devices = dict(config.devices)
     devices["nidaq_1"] = DeviceConfig(target="vxl.devices.daq.SimulatedDaqmx", init={"device_name": "Dev3"})
     devices["ao_main"] = devices["ao_main"].model_copy(update={"target": "vxl.devices.daq.SimulatedSignalGenerator"})
+    devices["camera"] = devices["camera"].model_copy(update={"target": "vxl_drivers.cameras.tucsen.TucsenCamera"})
     hal = HAL(config.model_copy(update={"devices": devices}))
     await hal.open()
     try:
