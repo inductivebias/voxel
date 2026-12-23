@@ -117,7 +117,7 @@ export function createLineTask(
 ): AcquisitionTask {
   return {
     ...createPositionTask([{ x: position.x, y: position.y }], profile, { start: position.z, end: position.z }),
-    scan: { axis, start: position[axis], end: position[axis] + 100, spacing: 0.5, runway_s: 1 }
+    scan: { axis, start: position[axis], end: position[axis] + 100, spacing: 0.5, runway_s: 0.3 }
   };
 }
 

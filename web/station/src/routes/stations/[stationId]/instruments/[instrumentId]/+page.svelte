@@ -640,7 +640,7 @@
           end: currentPosition.x + 1000,
           spacing: 10,
           dwell_time_ms: 1,
-          runway_s: 1,
+          runway_s: 0.3,
           overview: true,
           y_stack: { start: currentPosition.y, end: currentPosition.y + 500, step: 500, serpentine: true }
         };

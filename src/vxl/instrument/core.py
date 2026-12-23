@@ -2949,8 +2949,18 @@ class Instrument:
                     continue
                 key = (vol.task, vol.profile)
                 tracker = await self._ensure_darkfield_started(manifest, vol, volume_index, trackers)
+                next_volume: PlannedVolume | None = None
+                if (
+                    volume_index + 1 < len(manifest.volumes)
+                    and not (key in trackers and volume_index == last_vol[key])
+                ):
+                    candidate = manifest.volumes[volume_index + 1]
+                    if candidate.scan is not None and not candidate.scan.overview:
+                        next_volume = candidate
                 try:
-                    manifest = await self._execute_volume(manifest, volume_index, darkfield=tracker)
+                    manifest = await self._execute_volume(
+                        manifest, volume_index, darkfield=tracker, next_volume=next_volume
+                    )
                     if tracker is not None:
                         tracker.completed_volumes.append(volume_index)
                 except Exception as error:
@@ -3330,6 +3340,7 @@ class Instrument:
         volume_index: int,
         *,
         darkfield: _DarkfieldTracker | None = None,
+        next_volume: PlannedVolume | None = None,
     ) -> AcquisitionManifest:
         """Execute and persist the complete lifecycle of one manifest volume.
 
@@ -3410,13 +3421,40 @@ class Instrument:
             capture_error = capture_error or error
         finally:
             cleanup = asyncio.create_task(self._teardown_capture(list(channels.values()), scanning_axis, progress))
+            pre_move: asyncio.Task[None] | None = None
+            pre_move_progress: _PassProgress | None = None
+            pause_requested = bool(active is not None and active.pause_requested)
+            if (
+                capture_error is None
+                and not pause_requested
+                and next_volume is not None
+                and next_volume.scan is not None
+            ):
+                pre_move_progress = _PassProgress()
+                pre_move = asyncio.create_task(self._position_stack_axes(next_volume, pre_move_progress))
             try:
                 cleanup_errors = await settle(cleanup)
             except asyncio.CancelledError as error:
                 cleanup_errors = cleanup.result()
                 capture_error = capture_error or error
+                if pre_move is not None and not pre_move.done():
+                    pre_move.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await pre_move
+                    self._cleanup_errors.extend(await self._halt_stack_axes(pre_move_progress))
             except Exception as error:
                 cleanup_errors = [error]
+            if pre_move is not None:
+                try:
+                    await settle(pre_move)
+                except asyncio.CancelledError as error:
+                    capture_error = capture_error or error
+                    self._cleanup_errors.extend(await self._halt_stack_axes(pre_move_progress))
+                except Exception as error:
+                    logger.warning(
+                        "Overlapped Y/Z pre-move before next strip failed; next strip will retry positioning: %s",
+                        error,
+                    )
             self._cleanup_errors.extend(cleanup_errors)
         if capture_error is None and not cleanup_errors:
             try:
