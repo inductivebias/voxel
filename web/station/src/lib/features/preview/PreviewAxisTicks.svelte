@@ -66,12 +66,12 @@
     const drawH = win.screen.h * bounds.h * canvasH;
     if (drawW < 40 || drawH < 40) return null;
 
-    // Without a pixel size the extent is in image pixels: absolute edges count from the image corner.
+    // Without a pixel size the extent is in image pixels: absolute edges count from 0 at the top-left corner.
     const pixels = extent.unit === 'px';
-    const origin = pixels ? { yUm: 0, zUm: 0 } : stagePos;
+    const origin = pixels ? { yUm: extent.widthUm / 2, zUm: extent.heightZUm / 2 } : stagePos;
     const ranges = computeEdgeRanges(extent, win.local, origin);
-    const absYOpts = origin ? { anchorUm: origin.yUm, minLabelSpacingPx: 54, pixels } : undefined;
-    const absZOpts = origin ? { anchorUm: origin.zUm, minLabelSpacingPx: 22, pixels } : undefined;
+    const absYOpts = origin ? { anchorUm: pixels ? 0 : origin.yUm, minLabelSpacingPx: 54, pixels } : undefined;
+    const absZOpts = origin ? { anchorUm: pixels ? 0 : origin.zUm, minLabelSpacingPx: 22, pixels } : undefined;
     const topTicks = ranges.absY ? computeAxisTicks(ranges.absY[0], ranges.absY[1], drawW, absYOpts) : null;
     const leftTicks = ranges.absZ ? computeAxisTicks(ranges.absZ[0], ranges.absZ[1], drawH, absZOpts) : null;
     const bottomTicks = computeAxisTicks(ranges.relY[0], ranges.relY[1], drawW, { ...REL_Y_OPTS, pixels });

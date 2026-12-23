@@ -384,6 +384,29 @@
     return channelRectInBoundingBox(channel, channelBoundingBox(previewer.channels));
   }
 
+  function overlayTicksMatch(channels: PreviewChannel[]): boolean {
+    if (channels.length <= 1) return true;
+    const refExtent = cameraExtent(channels[0]);
+    const refRect = channelImageRect(channels[0]);
+    if (!refExtent || !refRect) return false;
+    return channels.slice(1).every((ch) => {
+      const ext = cameraExtent(ch);
+      const rect = channelImageRect(ch);
+      if (!ext || !rect) return false;
+      return (
+        (ext.unit ?? 'µm') === (refExtent.unit ?? 'µm') &&
+        Math.abs(ext.widthUm - refExtent.widthUm) <= 1e-3 &&
+        Math.abs(ext.heightZUm - refExtent.heightZUm) <= 1e-3 &&
+        Math.abs(rect.x - refRect.x) <= 1e-4 &&
+        Math.abs(rect.y - refRect.y) <= 1e-4 &&
+        Math.abs(rect.w - refRect.w) <= 1e-4 &&
+        Math.abs(rect.h - refRect.h) <= 1e-4
+      );
+    });
+  }
+
+  const showOverlayTicks = $derived(axisTicksVisible.get() && !showSeparate && overlayTicksMatch(visibleChannels));
+
   // ── Scale bar ──
   // Pick a "nice" round bar length that fits ~15-25% of the canvas width.
   const NICE_STEPS = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000];
@@ -459,7 +482,7 @@
   {/if}
 {/snippet}
 
-<div class="relative size-full {axisTicksVisible.get() && !showSeparate ? 'bg-black' : ''}">
+<div class="relative size-full {showOverlayTicks ? 'bg-black' : ''}">
   {#if showSeparate}
     {@const gutterX = axisTicksVisible.get() ? AXIS_GUTTER_X : 0}
     {@const gutterY = axisTicksVisible.get() ? AXIS_GUTTER_Y : 0}
@@ -501,8 +524,8 @@
   {:else}
     {@const primaryChannel = visibleChannels[0]}
     {@const primaryExtent = cameraExtent(primaryChannel)}
-    {@const gutterX = axisTicksVisible.get() ? AXIS_GUTTER_X : 0}
-    {@const gutterY = axisTicksVisible.get() ? AXIS_GUTTER_Y : 0}
+    {@const gutterX = showOverlayTicks ? AXIS_GUTTER_X : 0}
+    {@const gutterY = showOverlayTicks ? AXIS_GUTTER_Y : 0}
     <div
       class="absolute"
       style:top="{gutterY}px"
@@ -523,7 +546,7 @@
         {@render crosshairOverlay({ cameraId: cameraOptions[0]?.id })}
       {/if}
     </div>
-    {#if axisTicksVisible.get()}
+    {#if showOverlayTicks}
       <PreviewAxisTicks
         extent={primaryExtent}
         viewport={previewer.viewport}
@@ -534,6 +557,12 @@
         {stagePos}
         showGrid={axisGridVisible.get()}
       />
+    {:else if axisTicksVisible.get() && visibleChannels.length > 1}
+      <div
+        class="text-2xs pointer-events-none absolute top-11 left-1/2 z-20 -translate-x-1/2 rounded bg-canvas/80 px-2 py-0.5 text-fg-muted"
+      >
+        Axis ticks hidden: cameras differ in extent
+      </div>
     {/if}
   {/if}
 

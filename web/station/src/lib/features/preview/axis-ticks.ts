@@ -2,8 +2,8 @@
  * Physical axis tick calculations for the camera preview canvas.
  *
  * Orientation matches `gamepad.ts` (standard left-stick right = +Y):
- * - Top edge (absolute Y): `yStageUm` at top-left corner, increasing to the right.
- * - Left edge (absolute Z): `zStageUm` at top-left corner, increasing downward along stage Z (not sheet Z').
+ * - Top edge (absolute Y): centered on `yStageUm` at the middle of the image, increasing to the right.
+ * - Left edge (absolute Z): centered on `zStageUm` at the middle of the image, increasing downward along stage Z (not sheet Z').
  * - Bottom edge (relative Y): centered at 0 in the middle of the image.
  * - Right edge (relative Z): centered at 0 in the middle of the image.
  *
@@ -301,12 +301,8 @@ export function computeEdgeRanges(
   const relZStart = (viewport.y - 0.5) * extent.heightZUm;
   const relZEnd = (viewport.y + viewport.h - 0.5) * extent.heightZUm;
 
-  const absY: readonly [number, number] | null = stagePos
-    ? [stagePos.yUm + viewport.x * extent.widthUm, stagePos.yUm + (viewport.x + viewport.w) * extent.widthUm]
-    : null;
-  const absZ: readonly [number, number] | null = stagePos
-    ? [stagePos.zUm + viewport.y * extent.heightZUm, stagePos.zUm + (viewport.y + viewport.h) * extent.heightZUm]
-    : null;
+  const absY: readonly [number, number] | null = stagePos ? [stagePos.yUm + relYStart, stagePos.yUm + relYEnd] : null;
+  const absZ: readonly [number, number] | null = stagePos ? [stagePos.zUm + relZStart, stagePos.zUm + relZEnd] : null;
 
   return { relY: [relYStart, relYEnd] as const, relZ: [relZStart, relZEnd] as const, absY, absZ };
 }

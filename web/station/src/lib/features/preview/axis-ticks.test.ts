@@ -70,17 +70,17 @@ test('computes physical image extent respecting magnification, hardware binning,
   assertClose(rotated.heightZUm, 1600 * 1.3);
 });
 
-test('computes absolute top/left and centered relative bottom/right ranges across zoom/pan', () => {
+test('computes centered absolute top/left and relative bottom/right ranges across zoom/pan', () => {
   const extent = { widthUm: 1000, heightZUm: 500, heightSheetUm: 500 };
   const full = computeEdgeRanges(extent, { x: 0, y: 0, w: 1, h: 1 }, { yUm: 2000, zUm: 300 });
-  assert.deepEqual(full.absY, [2000, 3000]);
-  assert.deepEqual(full.absZ, [300, 800]);
+  assert.deepEqual(full.absY, [1500, 2500]);
+  assert.deepEqual(full.absZ, [50, 550]);
   assert.deepEqual(full.relY, [-500, 500]);
   assert.deepEqual(full.relZ, [-250, 250]);
 
   const zoomed = computeEdgeRanges(extent, { x: 0.25, y: 0.5, w: 0.5, h: 0.5 }, { yUm: 2000, zUm: 300 });
-  assert.deepEqual(zoomed.absY, [2250, 2750]);
-  assert.deepEqual(zoomed.absZ, [550, 800]);
+  assert.deepEqual(zoomed.absY, [1750, 2250]);
+  assert.deepEqual(zoomed.absZ, [300, 550]);
   assert.deepEqual(zoomed.relY, [-250, 250]);
   assert.deepEqual(zoomed.relZ, [0, 250]);
 });
