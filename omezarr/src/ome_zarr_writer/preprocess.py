@@ -237,15 +237,47 @@ def _cuda_mean_bin_kernel(
         return
     y0 = yo * bin_y
     x0 = xo * bin_x
-    acc = 0.0
+    acc = numba.float32(0.0)
     for dy in range(bin_y):
         for dx in range(bin_x):
-            acc += float(vol_in[z, y0 + dy, x0 + dx])
-    res = acc / float(bin_y * bin_x)
+            acc += numba.float32(vol_in[z, y0 + dy, x0 + dx])
+    res = acc / numba.float32(bin_y * bin_x)
     if is_int == 1:
-        r = math.floor(res + 0.5)
-        res = 0.0 if r < 0.0 else (max_val if r > max_val else r)  # noqa: FURB136
+        r = math.floor(res + numba.float32(0.5))
+        max_f = numba.float32(max_val)
+        res = numba.float32(0.0) if r < numba.float32(0.0) else (max_f if r > max_f else r)  # noqa: FURB136
     vol_out[z, yo, xo] = res
+
+
+@cuda.jit(fastmath=True)
+def _cuda_sum_bin_kernel(
+    vol_in: Any,
+    vol_out: Any,
+    bin_y: int,
+    bin_x: int,
+    is_int: int,
+    max_val: float,
+) -> None:
+    """Fast scalar-only sum-binning kernel without local-memory scratch arrays."""
+    xo, yo, z = cuda.grid(3)  # type: ignore[misc]
+    z_out, y_out, x_out = vol_out.shape
+    if z >= z_out or yo >= y_out or xo >= x_out:
+        return
+    y0 = yo * bin_y
+    x0 = xo * bin_x
+    if is_int == 1:
+        acc_u = numba.uint64(0)
+        for dy in range(bin_y):
+            for dx in range(bin_x):
+                acc_u += numba.uint64(vol_in[z, y0 + dy, x0 + dx])
+        max_u = numba.uint64(max_val)
+        vol_out[z, yo, xo] = max_u if acc_u > max_u else acc_u
+    else:
+        acc_f = numba.float32(0.0)
+        for dy in range(bin_y):
+            for dx in range(bin_x):
+                acc_f += numba.float32(vol_in[z, y0 + dy, x0 + dx])
+        vol_out[z, yo, xo] = acc_f
 
 
 @cuda.jit(fastmath=True)
@@ -376,6 +408,11 @@ def filter_and_bin_volume(
             if pf is PreFilterType.NONE and bm is BinningMode.MEAN:
                 is_int, max_val_f = _dtype_int_bounds(vol.dtype)
                 _cuda_mean_bin_kernel[_grid_3d(z, y_out, x_out), _THREADS_3D](  # type: ignore[index]
+                    d_in, d_out, int(bin_y), int(bin_x), is_int, max_val_f
+                )
+            elif pf is PreFilterType.NONE and bm is BinningMode.SUM:
+                is_int, max_val_f = _dtype_int_bounds(vol.dtype)
+                _cuda_sum_bin_kernel[_grid_3d(z, y_out, x_out), _THREADS_3D](  # type: ignore[index]
                     d_in, d_out, int(bin_y), int(bin_x), is_int, max_val_f
                 )
             else:
