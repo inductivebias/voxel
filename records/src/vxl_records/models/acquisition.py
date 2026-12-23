@@ -176,7 +176,7 @@ class LineScan(RecordModel):
     end: float = Field(allow_inf_nan=False)
     spacing: float = Field(gt=0, allow_inf_nan=False)
     camera_sampling_yz: dict[str, CameraSamplingYZ] = Field(default_factory=dict)
-    runway_s: float = Field(default=1, gt=0, allow_inf_nan=False)
+    runway_s: float = Field(default=0.3, gt=0, allow_inf_nan=False)
     camera_rate_fraction: float | None = Field(default=0.95, gt=0, lt=1, allow_inf_nan=False)
     target_frame_rate_hz: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     dwell_time_ms: float | None = Field(default=None, gt=0, allow_inf_nan=False)
