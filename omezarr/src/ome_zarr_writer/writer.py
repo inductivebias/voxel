@@ -779,7 +779,7 @@ class DatasetWriter:
                 shape = meta.get("shape")
                 if not isinstance(shape, list) or len(shape) < 2:
                     continue
-                trimmed = max(1, math.ceil(frames_written / level.factor))
+                trimmed = max(1, frames_written // level.factor)
                 if int(shape[1]) <= trimmed:
                     continue
                 shape[1] = trimmed
@@ -966,7 +966,7 @@ class OMEZarrWriter:
         self,
         *,
         backend: ArrayWriter.Backend | None = None,
-        slots: int = 16,  # ring depth = max batches in flight (caller sizes from its RAM share)
+        slots: int = 4,  # ring depth = max batches in flight (caller sizes from its RAM share)
     ) -> None:
         self._backend = backend
         self._slots = slots

@@ -370,6 +370,9 @@ def warmup_gpu_pyramid(dtype: Dtype | np.dtype, reduction: DownscaleType = Downs
     is_int, max_val_f = _dtype_int_bounds(dt)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", NumbaPerformanceWarning)
+        _cuda_mean_bin_kernel[_grid_3d(4, 4, 4), _THREADS_3D](  # type: ignore[index]
+            d_in, d_in[:, :4, :4], 2, 2, is_int, max_val_f
+        )
         _cuda_prefilter_and_bin_kernel[_grid_3d(4, 4, 4), _THREADS_3D](  # type: ignore[index]
             d_in, d_in[:, :4, :4], 2, 2, 0, 3, 0, 100.0, is_int, max_val_f
         )
@@ -382,6 +385,7 @@ def warmup_gpu_pyramid(dtype: Dtype | np.dtype, reduction: DownscaleType = Downs
             reduction,
         )
     cuda.synchronize()
+    flush_gpu_deallocations()
 
 
 _WORKSPACE_CACHE: dict[tuple[tuple[int, int, int], str, int], GpuPyramidWorkspace] = {}

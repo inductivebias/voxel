@@ -247,6 +247,10 @@ def _worker_bind_output(setup: OutputSetup) -> None:
                         writer.warmup()  # type: ignore[attr-defined]
                 release_shared_encoder_device_buffers()
                 flush_gpu_deallocations()
+    elif _WORKER_GPU_WS:
+        for ws in _WORKER_GPU_WS.values():
+            ws.close()
+        _WORKER_GPU_WS.clear()
 
 
 def _worker_close_output() -> None:
@@ -290,12 +294,14 @@ def _warn_if_slow_threading_layer() -> None:
         log.debug("numba threading layer: %s", layer)
 
 
-def _write_host_levels(setup: OutputSetup, batch_idx: int, l0_block: np.ndarray | None = None) -> int:
+def _write_host_levels(setup: OutputSetup, batch_idx: int, filled_l0: int, l0_block: np.ndarray | None = None) -> int:
     z_start = batch_idx * setup.batch_z
-    z_end = min(z_start + setup.batch_z, setup.volume_z)
+    z_end = min(z_start + filled_l0, setup.volume_z)
     flushed = 0
     for level in setup.levels:
         z0, z1 = z_start // level.factor, z_end // level.factor
+        if z1 <= z0:
+            continue
         use_l0 = level == ScaleLevel.L0 and l0_block is not None
         src = l0_block[: z1 - z0] if use_l0 and l0_block is not None else _WORKER_ARRAYS[level][: z1 - z0]
         flushed += _WORKER_WRITERS[level].write_slice(setup.channel, z0, src)
@@ -337,7 +343,7 @@ def _worker_process_and_write(max_level_value: int, filled_l0: int, batch_idx: i
         arr[:z, :y, :x] = vol[:z, :y, :x].astype(arr.dtype)
 
     process_ended = datetime.now(UTC)  # also the flush start — the write begins as soon as the pyramid is ready
-    flushed = _write_host_levels(setup, batch_idx, l0_block=block)
+    flushed = _write_host_levels(setup, batch_idx, filled_l0, l0_block=block)
     return BatchResult(process_started, process_ended, process_ended, datetime.now(UTC), flushed)
 
 
@@ -367,17 +373,25 @@ def _get_worker_gpu_workspace(
     return ws
 
 
+def _release_worker_gpu_buffers(ws: Any | None) -> None:
+    from ome_zarr_writer.array.gpu import release_shared_encoder_device_buffers  # noqa: PLC0415
+    from ome_zarr_writer.pyramid_gpu import flush_gpu_deallocations  # noqa: PLC0415
+
+    for writer in _WORKER_WRITERS.values():
+        if _is_gpu_writer(writer) and hasattr(writer, "release_device_buffers"):
+            writer.release_device_buffers()  # type: ignore[attr-defined]
+    if ws is not None and hasattr(ws, "release_device_buffers"):
+        ws.release_device_buffers()
+    release_shared_encoder_device_buffers()
+    flush_gpu_deallocations()
+
+
 def _worker_process_and_write_gpu(max_level_value: int, filled_l0: int, batch_idx: int) -> BatchResult:
     """GPU worker: compute pyramid on GPU and write directly via GPUArrayWriter or host fallback."""
     setup = _WORKER_STATE.get("setup")
     if setup is None:
         raise RuntimeError("worker has no OutputSetup; call bind_output before flush")
-    from ome_zarr_writer.array.gpu import release_shared_encoder_device_buffers  # noqa: PLC0415
-    from ome_zarr_writer.pyramid_gpu import (  # noqa: PLC0415
-        flush_gpu_deallocations,
-        is_gpu_available,
-        register_pinned_host_memory,
-    )
+    from ome_zarr_writer.pyramid_gpu import is_gpu_available, register_pinned_host_memory  # noqa: PLC0415
 
     if not is_gpu_available():
         if not _GPU_FALLBACK_WARNED:
@@ -394,51 +408,53 @@ def _worker_process_and_write_gpu(max_level_value: int, filled_l0: int, batch_id
 
     all_gpu_writers = all(_is_gpu_writer(_WORKER_WRITERS[lvl]) for lvl in setup.levels)
     z_start = batch_idx * setup.batch_z
-    z_end = min(z_start + setup.batch_z, setup.volume_z)
+    z_end = min(z_start + filled_l0, setup.volume_z)
     flushed = 0
     written_bytes: int | None = None
     try:
         with _gpu_worker_slot():
-            process_started = datetime.now(UTC)
             ws = _get_worker_gpu_workspace(l0_full, raw_full, max_level, setup.preprocess.has_spatial_op)
-            d_levels: dict[ScaleLevel, Any] = {}
             try:
-                d_levels = ws.compute_from_host(
-                    src_full[:filled_l0],
-                    max_level,
-                    reduction=setup.reduction,
-                    preprocess=setup.preprocess,
-                    copy_levels_to=None if all_gpu_writers else _WORKER_ARRAYS,
-                    copy_l0_to=(l0_full if (not all_gpu_writers and setup.preprocess.has_spatial_op) else None),
-                    return_host_f32=False,
-                )
-                process_ended = datetime.now(UTC)
-                if all_gpu_writers:
-                    written_bytes = 0
-                    for level in setup.levels:
-                        z0, z1 = z_start // level.factor, z_end // level.factor
-                        gpu_writer: Any = _WORKER_WRITERS[level]
-                        flushed += gpu_writer.write_slice_gpu(setup.channel, z0, d_levels[level][: z1 - z0])
-                        written_bytes += gpu_writer.last_written_bytes
+                process_started = datetime.now(UTC)
+                d_levels: dict[ScaleLevel, Any] = {}
+                try:
+                    d_levels = ws.compute_from_host(
+                        src_full[:filled_l0],
+                        max_level,
+                        reduction=setup.reduction,
+                        preprocess=setup.preprocess,
+                        copy_levels_to=None if all_gpu_writers else _WORKER_ARRAYS,
+                        copy_l0_to=(l0_full if (not all_gpu_writers and setup.preprocess.has_spatial_op) else None),
+                        return_host_f32=False,
+                    )
+                    process_ended = datetime.now(UTC)
+                    if all_gpu_writers:
+                        written_bytes = 0
+                        for level in setup.levels:
+                            z0, z1 = z_start // level.factor, z_end // level.factor
+                            if z1 <= z0:
+                                continue
+                            gpu_writer: Any = _WORKER_WRITERS[level]
+                            flushed += gpu_writer.write_slice_gpu(setup.channel, z0, d_levels[level][: z1 - z0])
+                            written_bytes += gpu_writer.last_written_bytes
+                finally:
+                    d_levels.clear()
             finally:
-                d_levels.clear()
+                _release_worker_gpu_buffers(ws)
     except Exception as exc:
         if "OUT_OF_MEMORY" not in str(exc) and "OutOfMemory" not in type(exc).__name__:
             raise
         # Outside the GPU slot: redo the batch on the CPU, and route GPU writers through their CPU
         # (tensorstore) writer for the rest of this dataset so the retry cannot OOM on the encoder.
         log.warning("GPU VRAM exhausted during batch processing (%s); falling back to CPU worker", exc)
-        if (ws := _WORKER_GPU_WS.get("ws")) is not None:
-            ws.release_device_buffers()
-        release_shared_encoder_device_buffers()
-        flush_gpu_deallocations()
+        _release_worker_gpu_buffers(_WORKER_GPU_WS.get("ws"))
         for writer in _WORKER_WRITERS.values():
             if _is_gpu_writer(writer):
                 writer.use_cpu_fallback()  # type: ignore[attr-defined]
         return _worker_process_and_write(max_level_value, filled_l0, batch_idx)
 
     if not all_gpu_writers:
-        flushed = _write_host_levels(setup, batch_idx)
+        flushed = _write_host_levels(setup, batch_idx, filled_l0)
     return BatchResult(process_started, process_ended, process_ended, datetime.now(UTC), flushed, written_bytes)
 
 

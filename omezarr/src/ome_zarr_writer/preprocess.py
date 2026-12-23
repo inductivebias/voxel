@@ -370,7 +370,13 @@ def filter_and_bin_volume(
             warnings.simplefilter("ignore", NumbaPerformanceWarning)
             d_in = cuda.to_device(np.ascontiguousarray(vol))
             d_out = cuda.device_array((z, y_out, x_out), dtype=vol.dtype)
-            _cuda_prefilter_and_bin_kernel[_grid_3d(z, y_out, x_out), _THREADS_3D](d_in, d_out, *args)  # type: ignore[index]
+            if pf is PreFilterType.NONE and bm is BinningMode.MEAN:
+                is_int, max_val_f = _dtype_int_bounds(vol.dtype)
+                _cuda_mean_bin_kernel[_grid_3d(z, y_out, x_out), _THREADS_3D](  # type: ignore[index]
+                    d_in, d_out, int(bin_y), int(bin_x), is_int, max_val_f
+                )
+            else:
+                _cuda_prefilter_and_bin_kernel[_grid_3d(z, y_out, x_out), _THREADS_3D](d_in, d_out, *args)  # type: ignore[index]
             d_out.copy_to_host(out)
         return out
     _cpu_prefilter_and_bin_kernel(np.ascontiguousarray(vol), out, *args)

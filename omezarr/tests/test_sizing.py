@@ -216,11 +216,11 @@ def test_writer_trims_zarr_frame_extent_on_short_stack(tmp_path: Path) -> None:
     writer = OMEZarrWriter(slots=MIN_SLOTS)
     try:
         writer.begin_stack(cfg, Local(target=target))
-        for i in range(40):
+        for i in range(41):
             with writer.new_frame() as frame:
                 frame.fill(i + 1)
         writer.end_stack()
     finally:
         writer.close()
-    assert json.loads((target / "0" / "zarr.json").read_text())["shape"][1] == 40
+    assert json.loads((target / "0" / "zarr.json").read_text())["shape"][1] == 41
     assert json.loads((target / "1" / "zarr.json").read_text())["shape"][1] == 20

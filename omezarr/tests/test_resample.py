@@ -28,7 +28,6 @@ from ome_zarr_writer.resample import (
     ProjectionAxis,
     ReadoutOrder,
     camera_frame_mapping,
-    overlap_weights,
     plane_coordinate,
     projection_map,
     resample_dataset,
@@ -102,22 +101,6 @@ def test_plane_coordinate_interpolates_between_ttls_and_extrapolates_ends() -> N
     z = plane_coordinate(np.array([0.0, 1.3, 2.6, 4.2, 6.6, -1.3]) * 1e-3, ttl)
 
     np.testing.assert_allclose(z, [0.0, 0.5, 1.0, 1.5, 2.25, -0.5])
-
-
-def test_overlap_weights_splits_a_straddling_exposure_by_time() -> None:
-    # The worked example: TTLs at 0, 2.6 and 5.8 ms, a frame exposed 2.1 to 3.1 ms gives half its
-    # weight to each plane even though the planes have different speeds.
-    planes, weights = overlap_weights([2.1e-3, 0.5e-3], [3.1e-3, 1.5e-3], [0.0, 2.6e-3, 5.8e-3])
-
-    np.testing.assert_array_equal(planes, [[0, 1], [0, -1]])
-    np.testing.assert_allclose(weights, [[0.5, 0.5], [1.0, 0.0]])
-
-
-def test_overlap_weights_drop_light_outside_the_ttl_record() -> None:
-    planes, weights = overlap_weights([-0.5], [0.5], [0.0, 1.0, 2.0])
-
-    np.testing.assert_array_equal(planes, [[0]])
-    np.testing.assert_allclose(weights, [[0.5]])
 
 
 def test_row_delays_follow_readout_order() -> None:
@@ -263,30 +246,6 @@ def test_stage_frame_shows_a_tilted_sheet_bead_round_at_its_true_position() -> N
     np.testing.assert_allclose(centre, truth, atol=0.05, err_msg="bead centre (along, lateral, depth), um")
     np.testing.assert_allclose(widths, sigma, rtol=0.04, err_msg="bead width along each stage axis, um")
     assert np.all(np.abs(correlation[np.triu_indices(3, 1)]) < 0.02), f"bead is sheared: {correlation}"
-
-
-@settings(deadline=None, max_examples=60)
-@given(
-    intervals=st.lists(st.floats(1e-4, 10.0), min_size=1, max_size=12),
-    start=st.floats(0.0, 1.0),
-    length=st.floats(1e-6, 1.0),
-)
-def test_overlap_weights_for_any_increasing_times_sum_to_one(
-    intervals: list[float], start: float, length: float
-) -> None:
-    ttl = np.concatenate([[0.0], np.cumsum(intervals)])
-    # Exposures are at least a millionth of the record, far above float resolution in Z'.
-    duration = length * ttl[-1]
-    t0 = start * (ttl[-1] - duration)
-    t1 = t0 + duration
-
-    planes, weights = overlap_weights([t0], [t1], ttl)
-
-    used = planes[0] >= 0
-    assert np.all(weights[0] >= 0.0)
-    assert weights[0].sum() == pytest.approx(1.0, abs=1e-9)
-    np.testing.assert_array_equal(np.diff(planes[0][used]), 1, err_msg="a row's planes are consecutive")
-    assert planes[0][0] == np.searchsorted(ttl, t0, side="right") - 1
 
 
 @settings(deadline=None, max_examples=40)
@@ -641,3 +600,53 @@ def test_projection_map_sheared_grid_reports_how_far_the_voxels_behind_a_pixel_s
     _, averaged_um = projection_map("z", _sheared_grid(6, 10, 15, shear_xz=0.5, shear_yz=-0.25))
 
     assert averaged_um == pytest.approx((12.0, 3.0, 6.0)), "6 planes of 2 um, tilted by 0.25 in y and 0.5 in x"
+
+
+def test_plane_accumulator_saturates_uint16_instead_of_wrapping() -> None:
+    ttl = np.arange(4, dtype=np.float64)
+    frames = np.full((2, 2, 3), 65535, dtype=np.uint16)
+    # Frames cover planes 0 and 2; plane 1 is unobserved and receives negative cval.
+    timing = FrameTiming(frame_start_s=np.array([0.0, 2.0]), frame_end_s=np.array([1.0, 3.0]))
+
+    out, _ = _resample(frames, timing, ttl, cval=-5.0)
+
+    assert out.dtype == np.uint16
+    np.testing.assert_array_equal(out[[0, 2]], 65535)
+    np.testing.assert_array_equal(out[1], 0)
+
+
+def test_resample_dataset_writes_single_level_2d_outputs_when_source_has_l3(tmp_path: Path) -> None:
+    grid = WriterConfig(
+        volume_shape=UIVec3D(z=8, y=16, x=16),
+        voxel_size=UVec3D(z=2.0, y=0.5, x=0.5),
+        dtype=Dtype.UINT16,
+        max_level=ScaleLevel.L3,
+        downscale_type=DownscaleType.MEAN,
+        origin=Vec3D(z=0.0, y=0.0, x=0.0),
+        channel_label="green",
+    )
+    frames = np.full((8, 16, 16), 1234, dtype=np.uint16)
+    source = _write_dataset(tmp_path / "s1", grid, frames)
+    ttl = 0.003 * np.arange(9)
+
+    result = resample_dataset(
+        source,
+        Local(target=tmp_path / "c1"),
+        ttl_s=ttl,
+        timing=FrameTiming(frame_start_s=ttl[:-1], frame_end_s=ttl[1:]),
+        plane_spacing=2.0,
+        output_frame="camera",
+        image_2d_storage=Local(target=tmp_path / "c1.2d"),
+        overview_storage=Local(target=tmp_path / "c1.overview"),
+        overview_pixel_um=4.0,
+    )
+
+    assert result.image_2d is not None
+    assert result.overview is not None
+    for proj, expected_shape in ((result.image_2d, (1, 16, 16)), (result.overview, (1, 2, 2))):
+        target = Path(proj.target)
+        assert (target / "0" / "zarr.json").is_file()
+        assert not (target / "1").exists(), "2D projections must be single-level L0 OME-Zarrs"
+        data = TSArrayReader(target / "0").read_3d(0, 1)
+        assert data.shape == expected_shape
+        np.testing.assert_array_equal(data, 1234)

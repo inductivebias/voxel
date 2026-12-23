@@ -1,36 +1,9 @@
 """``vxl resample``: build C1 stage-plane datasets from a stored free-run pass.
 
-A free-run pass directory holds one S1 dataset per camera (``<channel>.ome.zarr``, z = delivered
-frame index), ``scan.json`` with a ``free_run`` block, and the time-tags in ``scan_events.npz``.
-For each camera this writes, under the output directory:
-
-- ``<channel>.ome.zarr``: C1, one plane per TTL interval, in the stage frame (slabs perpendicular to
-  the motion, unsheared) or the camera frame (camera slices at each plane's centre, S1's shear).
-- ``<channel>.coverage.npz``: ``coverage`` (planes x S1 rows), the fraction of each plane's TTL
-  interval that the row observed. Zero marks a plane the row never saw; its C1 voxels hold ``cval``.
-- ``<channel>.resample.json``: the inputs, time model and frame accounting needed to rebuild C1.
-- ``<channel>.2d.ome.zarr`` and ``<channel>.overview.ome.zarr``, unless the pass turns them off: the mean
-  of C1 along one axis, at C1's pixel size and at 1 um pixels.
-
-Inside C1, ``tform/voxel/resample.json`` holds the same and what ties C1 to its source, for tools that
-follow an image through later processing: C1's own image ID and S1's (read from
-``tform/voxel/acquisition.json`` inside S1), which TTLs and time model placed the planes, the row timing,
-the matrix of each output frame, how voxels were filled, and the grid written. Its paths are relative to
-itself, so C1 can move together with its pass.
-
-Inside each 2D picture, ``tform/voxel/tform_track.json`` names the acquisition and the C1 it came from, how
-it was made, and where its pixels sit. A picture has no image ID of its own.
-
-C1's planes are in the order they were acquired, counted up from S1's z origin, so for a pass that ran
-toward smaller stage positions C1's own grid is mirrored along the scan axis. The grid is left as it is. A
-picture's record gives the true positions instead, when S1's record says its coordinates are the stage's.
-
-A camera's outputs are written in a staging folder inside the output directory and moved into place only
-when all of them are complete, so a run that fails leaves none of them half-made. The run refuses to start
-if a dataset of a selected camera is already there, unless ``--overwrite`` is given. Then a camera's earlier
-outputs stay whole until its new ones are complete, and are removed entirely as the new ones take their
-place, with everything any tool put inside them: a dataset written again is a new image, with a new image ID.
-An output directory that would put an output on, inside or around something the pass reads is always refused.
+Writes per camera: ``<channel>.ome.zarr`` (C1), ``<channel>.coverage.npz``, ``<channel>.resample.json``,
+and (unless disabled) ``<channel>.2d.ome.zarr`` and ``<channel>.overview.ome.zarr``. Provenance is stored
+in ``tform/voxel/resample.json`` (C1) and ``tform/voxel/tform_track.json`` (2D pictures) using relative
+paths. Outputs are staged inside the output directory and renamed into place only when complete.
 """
 
 import datetime
@@ -59,6 +32,7 @@ from ome_zarr_writer.resample import (
     resample_dataset,
     time_model,
 )
+from ome_zarr_writer.sizing import RingSizingError
 from vxl_records import new_image_id
 from vxl_records.tform import ACQUISITION_RECORD, RESAMPLE_RECORD, TFORM_TRACK_RECORD
 from vxl_records.tform.resample import resample_record
@@ -144,12 +118,7 @@ def _readout_order(value: object, camera_id: str) -> ReadoutOrder:
 
 
 def load_free_run_pass(directory: Path) -> FreeRunPass:
-    """Read ``scan.json`` and its events file from a free-run pass directory.
-
-    Raises:
-        ValueError: if the pass is not a free-run pass, its files disagree, or a camera's channel is not a
-            plain name of letters, digits, ``_`` and ``-``.
-    """
+    """Read ``scan.json`` and its events file from a free-run pass directory."""
     record = json.loads((directory / "scan.json").read_text(encoding="utf-8"))
     if record.get("mode") != "free_run":
         raise ValueError(f"{directory / 'scan.json'} is not a free-run pass (mode={record.get('mode')!r})")
@@ -208,12 +177,7 @@ def load_free_run_pass(directory: Path) -> FreeRunPass:
 
 @dataclass(frozen=True)
 class AcquiredImage:
-    """What a resample takes from the record inside the acquired dataset it reads.
-
-    `image_axes_to_stage` names the stage axis that each of the dataset's ``z``, ``y`` and ``x`` axes follows.
-    It is ``None`` unless the record names all three, as it does not when the camera is not calibrated to the
-    stage.
-    """
+    """Metadata read from the acquired dataset's ``tform/voxel/acquisition.json``."""
 
     image_id: str
     acquisition_id: str | None = None
@@ -221,12 +185,7 @@ class AcquiredImage:
 
 
 def read_acquired_image(store: Path) -> AcquiredImage | None:
-    """Read ``tform/voxel/acquisition.json`` inside the acquired dataset ``store``; ``None`` when it has none.
-
-    Raises:
-        ValueError: if the record is there but is not readable JSON or names no image, as after an
-            interrupted write.
-    """
+    """Read ``tform/voxel/acquisition.json`` inside ``store``; return ``None`` if absent."""
     record = store / ACQUISITION_RECORD
     if not record.exists():
         return None
@@ -294,11 +253,7 @@ def _refuse_outputs_among_inputs(
     *,
     source_dir: Path | None = None,
 ) -> None:
-    """Refuse an output directory that would put an output on, inside or around something the pass reads.
-
-    Raises:
-        ValueError: naming the output and what it would write over.
-    """
+    """Refuse an output directory that overlaps any input read by this pass."""
     read = [scan.directory / "scan.json", scan.events_path]
     input_dir = source_dir or scan.directory
     read += [input_dir / f"{camera.channel}.ome.zarr" for camera in scan.cameras.values()]
@@ -315,11 +270,7 @@ def _refuse_outputs_among_inputs(
 
 
 def _refuse_earlier_datasets(scan: FreeRunPass, out_dir: Path, selected: Sequence[str]) -> None:
-    """Refuse an output directory that already holds a dataset of a selected camera.
-
-    Raises:
-        FileExistsError: naming the first such dataset.
-    """
+    """Refuse an output directory that already holds a dataset of a selected camera."""
     for camera_id in selected:
         for name in _Outputs.of(scan.cameras[camera_id].channel).datasets:
             if (out_dir / name).exists(follow_symlinks=False):
@@ -330,12 +281,7 @@ def _refuse_earlier_datasets(scan: FreeRunPass, out_dir: Path, selected: Sequenc
 
 
 def _relative(path: Path, start: Path) -> str:
-    """``path`` as a record in the folder ``start`` names it: relative, so both can move together.
-
-    Both must be real paths, with links already followed. A path worked out from names that go through a
-    link would not open from the folder the record is really in when the link stands for a folder at
-    another depth.
-    """
+    """Return ``path`` relative to ``start`` (both real/resolved) as POSIX text."""
     try:
         return Path(os.path.relpath(path, start)).as_posix()
     except ValueError:  # Windows: no relative path between drives
@@ -358,11 +304,7 @@ def _write_c1_record(
     row_timing_source: str,
     cval: float,
 ) -> None:
-    """Write ``tform/voxel/resample.json`` inside the C1 dataset ``result`` describes.
-
-    ``beside`` is what ``<channel>.resample.json`` records for the same dataset. ``placed`` is where the
-    dataset will be once it is complete, as a real path; the record's paths are relative to its place there.
-    """
+    """Write ``tform/voxel/resample.json`` inside the staged C1 dataset with paths relative to ``placed``."""
     record_dir = (placed / RESAMPLE_RECORD).parent
     located = {key: _relative(Path(beside[key]).resolve(), record_dir) for key in ("source", "scan_json")}
     # The pictures are not at their place yet either. They will sit beside this dataset.
@@ -410,11 +352,7 @@ def _write_picture_records(
     image_id: str,
     acquired: AcquiredImage | None,
 ) -> None:
-    """Write ``tform/voxel/tform_track.json`` inside each 2D picture that was made of a C1 dataset.
-
-    ``c1`` is where that dataset will be once it is complete, as a real path. The pictures will sit beside
-    it, and each record names its record from there. ``frame`` is the frame that dataset was written in.
-    """
+    """Write ``tform/voxel/tform_track.json`` inside each generated 2D picture dataset."""
     for picture in pictures:
         if picture is None:
             continue
@@ -436,11 +374,7 @@ def _write_picture_records(
 
 
 def _name_final_place(staged: Path, final: Path) -> None:
-    """Make the writer's ``metrics.json`` in the dataset at ``staged`` name ``final`` as where it was written.
-
-    The writer notes its target there for later analysis, and it wrote in the staging folder. Like the
-    writer's own note, this never fails a run.
-    """
+    """Rewrite ``metrics.json`` ``target`` inside ``staged`` to ``final`` (best-effort)."""
     metrics = staged / "metrics.json"
     with suppress(OSError, ValueError):
         content = json.loads(metrics.read_text(encoding="utf-8"))
@@ -450,15 +384,7 @@ def _name_final_place(staged: Path, final: Path) -> None:
 
 
 def _move_into_place(staging: Path, out_dir: Path, outputs: _Outputs, *, replace: bool) -> None:
-    """Put a camera's finished outputs from ``staging`` into ``out_dir``, in place of any earlier ones.
-
-    Every earlier output is first moved aside, whole, and only then are the new ones moved in. If a move
-    fails, the moves made are undone, so the earlier outputs are either all still in place or all replaced.
-    An earlier output this run made no successor for is removed too: it belongs to the image being replaced.
-
-    Raises:
-        FileExistsError: if a dataset is in the way and ``replace`` is not set.
-    """
+    """Atomically swap a camera's staged outputs into ``out_dir``, rolling back on failure."""
     if not replace:
         for name in outputs.datasets:
             if (out_dir / name).exists(follow_symlinks=False):
@@ -513,7 +439,7 @@ def _resample_camera(run: _Run, camera_id: str, acquired: AcquiredImage | None, 
     )
     source = (run.source_dir or scan.directory) / f"{camera.channel}.ome.zarr"
     save_2d = bool(scan.free_run.get("save_2d_image", True))
-    scan_dir: Literal[1, -1] = -1 if int(scan.free_run.get("scan_direction", 1)) == -1 else 1
+    scan_dir: Literal[1, -1] = scan.scan_direction or 1
     # Only a dataset acquired with a calibrated geometry is known to be in stage coordinates. Its z origin is
     # then the low end of the scan window whichever way the pass ran, and its shear is per unit of position.
     in_stage_coordinates = acquired is not None and acquired.image_axes_to_stage is not None
@@ -596,7 +522,7 @@ def _resample_camera(run: _Run, camera_id: str, acquired: AcquiredImage | None, 
         image_id=image_id,
         acquired=acquired,
     )
-    for name in outputs.datasets:
+    for name in (outputs.c1,):
         _name_final_place(staging / name, out_dir / name)
     _move_into_place(staging, out_dir, outputs, replace=run.replace)
     stdout.write(
@@ -638,22 +564,7 @@ def resample_pass(
     overwrite: bool = False,
     stdout: TextIO,
 ) -> list[Path]:
-    """Resample every (or each named) camera of a free-run pass; return the C1 dataset paths.
-
-    `output_frame` overrides the frame the pass requested. The sheet geometry comes from each S1
-    dataset's shear affine unless `sheet_angle_deg` is given.
-
-    A camera's outputs are moved into the output directory together, once all of them are complete. With
-    `overwrite` they take the place of that camera's earlier outputs, which are removed entirely; until
-    then the earlier outputs are untouched. If a camera fails, the cameras before it stay resampled.
-
-    Raises:
-        FileExistsError: if the output directory already holds a dataset of a selected camera and
-            `overwrite` is not set. Nothing has been written or removed.
-        ValueError: if the pass cannot be resampled. When the cause is the pass's own files, an output
-            that would land on something the pass reads, or an S1 dataset's acquisition record that is
-            there but unreadable, nothing has been written or removed.
-    """
+    """Resample every (or each named) camera of a free-run pass; return the C1 dataset paths."""
     scan = load_free_run_pass(directory)
     out_dir = output if output is not None else directory / _DEFAULT_OUTPUT
     selected = list(cameras) if cameras else list(scan.cameras)
@@ -733,7 +644,7 @@ def run_resample(
             overwrite=overwrite,
             stdout=stdout,
         )
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, KeyError, RingSizingError) as error:
         stderr.write(f"vxl resample: {error}\n")
         return 1
     return 0
