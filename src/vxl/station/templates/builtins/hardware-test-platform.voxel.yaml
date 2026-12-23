@@ -1,0 +1,81 @@
+# Hardware test platform: a mock instrument with two real devices, the exaSPIM NI DAQ and a Tucsen Libra 5514.
+# Everything else is simulated. ao_main plays one AO pulse per cycle on ao21 as the camera's TTL trigger.
+# Wiring and bench checks: docs/hardware-test-platform.md.
+
+hal:
+  devices:
+    nidaq_1:
+      target: vxl.devices.daq.hub_ni.NiDaqmx
+      init: {device_name: Dev3}
+    ao_main:
+      target: vxl.devices.daq.clocked.ni.NiSignalGenerator
+      init:
+        hub: nidaq_1
+        ports: {camera: ao21}
+    camera:
+      target: vxl_drivers.cameras.tucsen.TucsenCamera
+      autosave: [exposure_time_ms]
+      init: {index: 0, pixel_size_um: "5.5,5.5"}
+    fw_emission:
+      target: vxl.devices.axes.simulated.SimulatedDiscreteAxis
+      init:
+        slots: {"0": "BP525", "1": "BP600"}
+    laser_488:
+      target: vxl.devices.laser.simulated.SimulatedLaser
+      autosave: [source_power_setpoint_mw, output_level_percent]
+      init: {wavelength: 488, source_enable_delay_s: 0}
+    x_axis:
+      target: &axis_target vxl.devices.axes.simulated.SimulatedContinuousAxis
+      init: {lower_limit: 0, upper_limit: 40000}
+    y_axis:
+      target: *axis_target
+      init: {lower_limit: 0, upper_limit: 25000}
+    z_axis:
+      target: *axis_target
+      init: {lower_limit: 0, upper_limit: 50000, has_ttl_stepper: true}
+
+  stage:
+    x: x_axis
+    y: y_axis
+    z: z_axis
+
+  detection:
+    camera:
+      filter_wheels: [fw_emission]
+      magnification: 1.0
+
+  illumination:
+    laser_488: {}
+
+default:
+  imaging:
+    channels:
+      gfp:
+        detection: camera
+        illumination: laser_488
+        filters: {fw_emission: "BP525"}
+        desc: "Trigger test channel (simulated laser)"
+        label: GFP
+        emission: 510
+
+    profiles:
+      trigger_test:
+        channels: ["gfp"]
+        props:
+          camera: {pixel_format: MONO16, binning: 1, exposure_time_ms: 10}
+        z_step: 1.0
+        desc: "10 Hz external trigger: a 10 ms, 0-5 V pulse on ao21 at the start of each 100 ms cycle"
+        sync:
+          ao_main:
+            sample_rate: "10 kHz"
+            duration: "100 ms"
+            rest_time: "0 s"
+            waveforms:
+              camera:
+                type: pulse
+                voltage: {min: 0.0, max: 5.0}
+                window: {min: 0.0, max: 0.1}
+
+  output:
+    max_level: 3
+    compression: blosc.lz4
