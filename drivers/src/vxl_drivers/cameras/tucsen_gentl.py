@@ -177,10 +177,6 @@ class TucsenGenTLCamera(Camera):
         self._rate_window_frames = 0
         self._fps = 0.0
         self._frame_size_mb = 0.0
-        self._last_grab_exit: float | None = None
-        self._sum_event_s = 0.0
-        self._sum_copy_s = 0.0
-        self._sum_outside_s = 0.0
         self._trigger_mode = _TRIGGER_MODE_FREE_RUNNING
         self._trigger_edge = _TRIGGER_EDGE_RISING
 
@@ -521,10 +517,6 @@ class TucsenGenTLCamera(Camera):
         self._rate_window_frames = 0
         self._fps = 0.0
         self._frame_size_mb = buf_bytes / 1_000_000
-        self._last_grab_exit = None
-        self._sum_event_s = 0.0
-        self._sum_copy_s = 0.0
-        self._sum_outside_s = 0.0
 
     def _grab_frame(self, out: np.ndarray) -> None:
         ev = self._ev
@@ -532,17 +524,12 @@ class TucsenGenTLCamera(Camera):
         if ev is None or ds is None:
             raise RuntimeError("Tucsen GenTL camera not started")
 
-        t_enter = time.perf_counter()
-        if self._last_grab_exit is not None:
-            self._sum_outside_s += t_enter - self._last_grab_exit
-
         ev_data = (ctypes.c_uint64 * 2)()
         ev_sz = ctypes.c_size_t(ctypes.sizeof(ev_data))
         _check(
             "EventGetData",
             self._cti.EventGetData(ev, ctypes.byref(ev_data), ctypes.byref(ev_sz), ctypes.c_uint64(FRAME_TIMEOUT_MS)),
         )
-        t_after_ev = time.perf_counter()
         buf_handle = ctypes.c_void_p(ev_data[0])
         idx = int(ev_data[1])
         src = self._buffers[idx]
@@ -554,34 +541,16 @@ class TucsenGenTLCamera(Camera):
         ctypes.memmove(out.ctypes.data, src.ctypes.data, out.nbytes)
         _check("DSQueueBuffer", self._cti.DSQueueBuffer(ds, buf_handle))
         now = time.perf_counter()
-        self._sum_event_s += t_after_ev - t_enter
-        self._sum_copy_s += now - t_after_ev
-        self._last_grab_exit = now
         if self._rate_window_start is None:
             self._rate_window_start = now
             self._rate_window_frames = 0
-            self._sum_event_s = 0.0
-            self._sum_copy_s = 0.0
-            self._sum_outside_s = 0.0
         else:
             self._rate_window_frames += 1
             elapsed = now - self._rate_window_start
             if elapsed >= 0.5:
-                n = self._rate_window_frames
-                self._fps = n / elapsed
-                self.log.info(
-                    "Rate: %.1f fps (%.0f MB/s) | event_wait=%.2f ms copy=%.2f ms outside=%.2f ms",
-                    self._fps,
-                    self._fps * self._frame_size_mb,
-                    (self._sum_event_s / n) * 1000.0,
-                    (self._sum_copy_s / n) * 1000.0,
-                    (self._sum_outside_s / n) * 1000.0,
-                )
+                self._fps = self._rate_window_frames / elapsed
                 self._rate_window_start = now
                 self._rate_window_frames = 0
-                self._sum_event_s = 0.0
-                self._sum_copy_s = 0.0
-                self._sum_outside_s = 0.0
         self._frames_grabbed += 1
 
     def stop(self) -> None:
