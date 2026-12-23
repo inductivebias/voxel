@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import shutil
+import threading
 import time
 from abc import abstractmethod
 from contextlib import suppress
@@ -242,19 +243,47 @@ class CameraController(DeviceController["Camera"]):
         return "preview"
 
     async def _preview_loop(self):
-        try:
+        loop = asyncio.get_running_loop()
+        valid_bits = PIXEL_FMT_TO_VALID_BITS[cast("PixelFormat", str(self.device.pixel_format))]
+        size = self.device.frame_size_px
+        scratch = np.empty((size.y, size.x), dtype=self.device.pixel_type.dtype)
+
+        def _submit(frame: np.ndarray, idx: int) -> None:
+            if self._mode == CameraMode.PREVIEW:
+                self._previewer.submit_frame(frame, idx=idx, valid_bits=valid_bits)
+
+        def _drain() -> None:
+            # Run on a dedicated thread (not rigup's single-threaded _run_sync executor) so
+            # stop_preview() and property reads never deadlock behind the drain loop.
             while self._mode == CameraMode.PREVIEW:
-                frame = await self._run_sync(self.device.grab_frame_owned)
+                self.device.grab_frame(out=scratch)
                 if self._mode != CameraMode.PREVIEW:
                     break
-                self._previewer.submit_frame(
-                    frame,
-                    idx=self._frame_idx,
-                    valid_bits=PIXEL_FMT_TO_VALID_BITS[cast("PixelFormat", str(self.device.pixel_format))],
-                )
-                self._frame_idx += 1
+                idx = self._frame_idx
+                self._frame_idx = idx + 1
+                if not self._previewer.overview_busy:
+                    loop.call_soon_threadsafe(_submit, scratch.copy(), idx)
+                else:
+                    self._previewer.health.record_frame()
+                    self._previewer.health.record_overview_drop()
+
+        done = loop.create_future()
+
+        def _runner() -> None:
+            try:
+                _drain()
+            except BaseException as exc:
+                loop.call_soon_threadsafe(lambda e=exc: done.set_exception(e) if not done.done() else None)
+            else:
+                loop.call_soon_threadsafe(lambda: done.set_result(None) if not done.done() else None)
+
+        thread = threading.Thread(target=_runner, name=f"{self.device.uid}-preview-drain", daemon=True)
+        thread.start()
+        try:
+            await done
         except asyncio.CancelledError:
-            pass
+            self._mode = CameraMode.IDLE
+            await asyncio.to_thread(thread.join, 2.0)
         except Exception:
             self.log.exception("Preview loop error")
             self._mode = CameraMode.IDLE

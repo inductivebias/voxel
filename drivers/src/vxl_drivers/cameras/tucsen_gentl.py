@@ -6,6 +6,8 @@ Talks directly to the Samadhi GenTL producer (``/usr/lib/samadhi_cxp.cti``) via 
 
 import ctypes
 import struct
+import threading
+import time
 from contextlib import suppress
 from pathlib import Path
 
@@ -41,10 +43,13 @@ _DEVICE_INFO_SERIAL_NUMBER = 7
 _REG_ACQ_START = 0xA000
 _REG_WIDTH = 0xA004
 _REG_HEIGHT = 0xA008
+_REG_OFFSET_X = 0xA00C
+_REG_OFFSET_Y = 0xA010
 _REG_PIXEL_FORMAT = 0xA018
 _REG_ACQ_MODE = 0xA028
 _REG_FRAME_RATE = 0xA034
 _REG_EXPOSURE_TIME = 0xA038
+_REG_MAX_FRAME_RATE = 0xA03C
 _REG_ACQ_STOP = 0xA080
 _REG_WIDTH_MAX = 0xA078
 _REG_HEIGHT_MAX = 0xA07C
@@ -53,6 +58,7 @@ _REG_BINNING = 0xA184
 _REG_TRIGGER_MODE = 0xA200
 _REG_TRIGGER_EXP_TYPE = 0xA204
 _REG_TRIGGER_EDGE = 0xA208
+_REG_DEVICE_RESET = 0x021290
 
 _PIXEL_FORMAT_TO_HW: dict[PixelFormat, tuple[int, int]] = {
     "MONO8": (3, 0x0101),  # Speed + Mono8
@@ -64,6 +70,13 @@ _HW_TO_PIXEL_FORMAT: dict[int, PixelFormat] = {hw: fmt for fmt, (_, hw) in _PIXE
 
 _BINNING_TO_HW: dict[int, int] = {1: 0, 2: 1, 4: 3}
 _HW_TO_BINNING: dict[int, int] = {hw: b for b, hw in _BINNING_TO_HW.items()}
+_HW_TO_SENSOR_OP_MODE: dict[int, str] = {
+    0: "Dynamic",
+    1: "Standard",
+    2: "StandardBin2",
+    3: "Speed",
+    4: "SpeedBin2",
+}
 
 _ACQ_MODE_CONTINUOUS = 1
 _TRIGGER_MODE_FREE_RUNNING = 0
@@ -92,34 +105,45 @@ class _GenTLPort:
     def __init__(self, cti: ctypes.CDLL, port: ctypes.c_void_p) -> None:
         self._cti = cti
         self._port = port
+        self._lock = threading.Lock()
 
     def read_u32(self, addr: int) -> int:
         buf = ctypes.create_string_buffer(4)
         sz = ctypes.c_size_t(4)
-        _check(f"GCReadPort({addr:#x})", self._cti.GCReadPort(self._port, ctypes.c_uint64(addr), buf, ctypes.byref(sz)))
+        with self._lock:
+            _check(
+                f"GCReadPort({addr:#x})",
+                self._cti.GCReadPort(self._port, ctypes.c_uint64(addr), buf, ctypes.byref(sz)),
+            )
         return int(struct.unpack(">I", buf.raw)[0])
 
     def write_u32(self, addr: int, value: int) -> None:
         buf = ctypes.create_string_buffer(struct.pack(">I", value), 4)
         sz = ctypes.c_size_t(4)
-        _check(
-            f"GCWritePort({addr:#x})",
-            self._cti.GCWritePort(self._port, ctypes.c_uint64(addr), buf, ctypes.byref(sz)),
-        )
+        with self._lock:
+            _check(
+                f"GCWritePort({addr:#x})",
+                self._cti.GCWritePort(self._port, ctypes.c_uint64(addr), buf, ctypes.byref(sz)),
+            )
 
     def read_f32(self, addr: int) -> float:
         buf = ctypes.create_string_buffer(4)
         sz = ctypes.c_size_t(4)
-        _check(f"GCReadPort({addr:#x})", self._cti.GCReadPort(self._port, ctypes.c_uint64(addr), buf, ctypes.byref(sz)))
+        with self._lock:
+            _check(
+                f"GCReadPort({addr:#x})",
+                self._cti.GCReadPort(self._port, ctypes.c_uint64(addr), buf, ctypes.byref(sz)),
+            )
         return float(struct.unpack(">f", buf.raw)[0])
 
     def write_f32(self, addr: int, value: float) -> None:
         buf = ctypes.create_string_buffer(struct.pack(">f", value), 4)
         sz = ctypes.c_size_t(4)
-        _check(
-            f"GCWritePort({addr:#x})",
-            self._cti.GCWritePort(self._port, ctypes.c_uint64(addr), buf, ctypes.byref(sz)),
-        )
+        with self._lock:
+            _check(
+                f"GCWritePort({addr:#x})",
+                self._cti.GCWritePort(self._port, ctypes.c_uint64(addr), buf, ctypes.byref(sz)),
+            )
 
 
 class TucsenGenTLCamera(Camera):
@@ -132,7 +156,7 @@ class TucsenGenTLCamera(Camera):
         serial_number: str | None = None,
         cti_path: str = DEFAULT_CTI_PATH,
         pixel_size_um: Vec2D | tuple[float, float] | list[float] | str = (5.5, 5.5),
-        buffer_count: int = 4,
+        buffer_count: int = 16,
         free_run: bool = False,
     ) -> None:
         super().__init__(uid=uid)
@@ -149,22 +173,39 @@ class TucsenGenTLCamera(Camera):
         self._buffers: list[np.ndarray] = []
         self._buf_handles: list[ctypes.c_void_p] = []
         self._frames_grabbed = -1  # -1 while not acquiring
+        self._rate_window_start: float | None = None
+        self._rate_window_frames = 0
+        self._fps = 0.0
+        self._frame_size_mb = 0.0
+        self._last_grab_exit: float | None = None
+        self._sum_event_s = 0.0
+        self._sum_copy_s = 0.0
+        self._sum_outside_s = 0.0
         self._trigger_mode = _TRIGGER_MODE_FREE_RUNNING
         self._trigger_edge = _TRIGGER_EDGE_RISING
 
         _check("GCInitLib", self._cti.GCInitLib())
         try:
             self._open_device(index=index, serial_number=serial_number)
+            self._reg.write_u32(_REG_BINNING, _BINNING_TO_HW[1])
+            self._binning = 1
+            self._apply_pixel_format("MONO16")
+            self._pixel_format: PixelFormat = "MONO16"
+            self._sensor_op_mode = self._reg.read_u32(_REG_SENSOR_OP_MODE)
+            self._max_frame_rate_hz = self._reg.read_f32(_REG_MAX_FRAME_RATE)
+            self._sensor_size = IVec2D(
+                y=self._reg.read_u32(_REG_HEIGHT_MAX),
+                x=self._reg.read_u32(_REG_WIDTH_MAX),
+            )
+            self._roi = SensorROI(
+                x=self._reg.read_u32(_REG_OFFSET_X),
+                y=self._reg.read_u32(_REG_OFFSET_Y),
+                w=self._reg.read_u32(_REG_WIDTH),
+                h=self._reg.read_u32(_REG_HEIGHT),
+            )
         except Exception:
             self._cleanup_handles()
             raise
-
-        self._reg.write_u32(_REG_BINNING, _BINNING_TO_HW[1])
-        self._apply_pixel_format("MONO16")
-        self._sensor_size = IVec2D(
-            y=self._reg.read_u32(_REG_HEIGHT_MAX),
-            x=self._reg.read_u32(_REG_WIDTH_MAX),
-        )
         self.log.info(
             f"Opened Tucsen GenTL camera ({self._cti_serial}): sensor {self._sensor_size.x}x{self._sensor_size.y}"
         )
@@ -176,6 +217,24 @@ class TucsenGenTLCamera(Camera):
         op_mode, hw_fmt = _PIXEL_FORMAT_TO_HW[fmt]  # type: ignore[index]
         self._reg.write_u32(_REG_SENSOR_OP_MODE, op_mode)
         self._reg.write_u32(_REG_PIXEL_FORMAT, hw_fmt)
+        actual_op = self._reg.read_u32(_REG_SENSOR_OP_MODE)
+        if actual_op != op_mode:
+            # Some firmware versions clear SensorOperationMode on PixelFormat write; re-assert it after.
+            self._reg.write_u32(_REG_SENSOR_OP_MODE, op_mode)
+            self._reg.write_u32(_REG_PIXEL_FORMAT, hw_fmt)
+            actual_op = self._reg.read_u32(_REG_SENSOR_OP_MODE)
+        actual_fmt = self._reg.read_u32(_REG_PIXEL_FORMAT)
+        max_fps = self._reg.read_f32(_REG_MAX_FRAME_RATE)
+        self._sensor_op_mode = actual_op
+        self._max_frame_rate_hz = max_fps
+        self.log.info(
+            "Applied pixel_format=%s (reg=%#x), sensor_op_mode=%s (want=%s), max_frame_rate=%.2f Hz",
+            fmt,
+            actual_fmt,
+            _HW_TO_SENSOR_OP_MODE.get(actual_op, actual_op),
+            _HW_TO_SENSOR_OP_MODE.get(op_mode, op_mode),
+            max_fps,
+        )
 
     def _open_device(self, *, index: int, serial_number: str | None) -> None:
         cti = self._cti
@@ -271,26 +330,38 @@ class TucsenGenTLCamera(Camera):
 
     @enumerated(options=["MONO8", "MONO10", "MONO12", "MONO16"])
     def pixel_format(self) -> PixelFormat:
+        if self._ds is not None:
+            return self._pixel_format
         hw_fmt = self._reg.read_u32(_REG_PIXEL_FORMAT)
-        return _HW_TO_PIXEL_FORMAT.get(hw_fmt, "MONO16")
+        self._pixel_format = _HW_TO_PIXEL_FORMAT.get(hw_fmt, "MONO16")
+        return self._pixel_format
 
     @pixel_format.setter
     def pixel_format(self, pixel_format: str) -> None:
+        if self._ds is not None:
+            raise RuntimeError("Stop preview/acquisition before changing pixel format")
         fmt = pixel_format.upper()
         if fmt not in _PIXEL_FORMAT_TO_HW:
             raise ValueError(f"Unsupported pixel format {pixel_format!r}; expected one of {list(_PIXEL_FORMAT_TO_HW)}")
         self._apply_pixel_format(fmt)  # type: ignore[arg-type]
+        self._pixel_format = fmt  # type: ignore[assignment]
 
     @numeric_int(options=[1, 2, 4])
     def binning(self) -> int:
+        if self._ds is not None:
+            return self._binning
         hw_bin = self._reg.read_u32(_REG_BINNING)
-        return _HW_TO_BINNING.get(hw_bin, 1)
+        self._binning = _HW_TO_BINNING.get(hw_bin, 1)
+        return self._binning
 
     @binning.setter
     def binning(self, binning: int) -> None:
+        if self._ds is not None:
+            raise RuntimeError("Stop preview/acquisition before changing binning")
         if binning not in _BINNING_TO_HW:
             raise ValueError(f"Unsupported binning {binning}; expected one of {list(_BINNING_TO_HW)}")
         self._reg.write_u32(_REG_BINNING, _BINNING_TO_HW[binning])
+        self._binning = binning
 
     @numeric(minimum=0.002, maximum=10_000.0, step=0.001)
     def exposure_time_ms(self) -> float:
@@ -309,28 +380,67 @@ class TucsenGenTLCamera(Camera):
     def frame_rate_hz(self, value: float) -> None:
         self._reg.write_f32(_REG_FRAME_RATE, float(value))
 
+    @property
+    @describe(label="Max Frame Rate", units="Hz", desc="Firmware-reported max frame rate for current mode/ROI.")
+    def max_frame_rate_hz(self) -> float:
+        if self._ds is not None:
+            return self._max_frame_rate_hz
+        self._max_frame_rate_hz = self._reg.read_f32(_REG_MAX_FRAME_RATE)
+        return self._max_frame_rate_hz
+
+    @property
+    @describe(label="Sensor Op Mode", desc="Current SensorOperationMode reported by the camera.")
+    def sensor_operation_mode(self) -> str:
+        if self._ds is not None:
+            return _HW_TO_SENSOR_OP_MODE.get(self._sensor_op_mode, f"Unknown({self._sensor_op_mode})")
+        self._sensor_op_mode = self._reg.read_u32(_REG_SENSOR_OP_MODE)
+        return _HW_TO_SENSOR_OP_MODE.get(self._sensor_op_mode, f"Unknown({self._sensor_op_mode})")
+
     def _get_roi(self) -> SensorROI:
-        return SensorROI(w=self._sensor_size.x, h=self._sensor_size.y)
+        if self._ds is not None:
+            return self._roi
+        self._roi = SensorROI(
+            x=self._reg.read_u32(_REG_OFFSET_X),
+            y=self._reg.read_u32(_REG_OFFSET_Y),
+            w=self._reg.read_u32(_REG_WIDTH),
+            h=self._reg.read_u32(_REG_HEIGHT),
+        )
+        return self._roi
 
     def _set_roi(self, roi: SensorROI) -> None:
-        del roi  # roi_grid pins the ROI to the full sensor
+        if self._ds is not None:
+            raise RuntimeError("Stop preview/acquisition before changing ROI")
+        # Zero offsets before resizing so neither intermediate state exceeds WidthMax/HeightMax.
+        self._reg.write_u32(_REG_OFFSET_X, 0)
+        self._reg.write_u32(_REG_OFFSET_Y, 0)
+        self._reg.write_u32(_REG_WIDTH, roi.w)
+        self._reg.write_u32(_REG_HEIGHT, roi.h)
+        self._reg.write_u32(_REG_OFFSET_X, roi.x)
+        self._reg.write_u32(_REG_OFFSET_Y, roi.y)
+        self._roi = roi
 
     @property
     def roi_grid(self) -> ROIGrid:
         size = self._sensor_size
-        return ROIGrid(h=IntRange(min=size.x, max=size.x), v=IntRange(min=size.y, max=size.y))
+        # From Leo5514_CXP.xml: Width min 256 / inc 32, Height min 32 / inc 32,
+        # OffsetX inc 32, OffsetY inc 16 (step 32 satisfies both).
+        return ROIGrid(
+            h=IntRange(min=min(256, size.x), max=size.x, step=32 if size.x >= 32 else 1),
+            v=IntRange(min=min(32, size.y), max=size.y, step=32 if size.y >= 32 else 1),
+        )
 
     @property
     def stream_info(self) -> StreamInfo | None:
         if self._frames_grabbed < 0:
             return None
+        fps = self._fps
         return StreamInfo(
             frame_index=self._frames_grabbed,
             input_buffer_size=len(self._buffers),
             output_buffer_size=0,
             dropped_frames=0,
-            frame_rate_fps=0.0,
-            data_rate_mbs=0.0,
+            frame_rate_fps=fps,
+            data_rate_mbs=fps * self._frame_size_mb,
         )
 
     def _configure_trigger_mode(self, mode: TriggerMode) -> None:
@@ -349,12 +459,26 @@ class TucsenGenTLCamera(Camera):
         if self._ds is not None:
             self.stop()
         cti = self._cti
-        self._apply_pixel_format(self.pixel_format)
+        # Set binning BEFORE pixel_format/SensorOperationMode so it cannot reset Speed mode back to Dynamic.
         self._reg.write_u32(_REG_BINNING, _BINNING_TO_HW[self.binning])
+        self._apply_pixel_format(self.pixel_format)
         self._reg.write_u32(_REG_ACQ_MODE, _ACQ_MODE_CONTINUOUS)
         self._reg.write_u32(_REG_TRIGGER_MODE, self._trigger_mode)
         self._reg.write_u32(_REG_TRIGGER_EXP_TYPE, _TRIGGER_EXP_TIMED)
         self._reg.write_u32(_REG_TRIGGER_EDGE, self._trigger_edge)
+        pre_op = self._reg.read_u32(_REG_SENSOR_OP_MODE)
+        pre_fps = self._reg.read_f32(_REG_FRAME_RATE)
+        pre_max = self._reg.read_f32(_REG_MAX_FRAME_RATE)
+        self._sensor_op_mode = pre_op
+        self._max_frame_rate_hz = pre_max
+        self.log.info(
+            "Starting stream: op_mode=%s, frame_rate=%.2f Hz, max_frame_rate=%.2f Hz, roi=%s, fmt=%s",
+            _HW_TO_SENSOR_OP_MODE.get(pre_op, pre_op),
+            pre_fps,
+            pre_max,
+            self._roi,
+            self._pixel_format,
+        )
 
         ds_id = ctypes.create_string_buffer(256)
         ds_sz = ctypes.c_size_t(256)
@@ -393,6 +517,14 @@ class TucsenGenTLCamera(Camera):
         )
         self._reg.write_u32(_REG_ACQ_START, 1)
         self._frames_grabbed = 0
+        self._rate_window_start = None
+        self._rate_window_frames = 0
+        self._fps = 0.0
+        self._frame_size_mb = buf_bytes / 1_000_000
+        self._last_grab_exit = None
+        self._sum_event_s = 0.0
+        self._sum_copy_s = 0.0
+        self._sum_outside_s = 0.0
 
     def _grab_frame(self, out: np.ndarray) -> None:
         ev = self._ev
@@ -400,12 +532,17 @@ class TucsenGenTLCamera(Camera):
         if ev is None or ds is None:
             raise RuntimeError("Tucsen GenTL camera not started")
 
+        t_enter = time.perf_counter()
+        if self._last_grab_exit is not None:
+            self._sum_outside_s += t_enter - self._last_grab_exit
+
         ev_data = (ctypes.c_uint64 * 2)()
         ev_sz = ctypes.c_size_t(ctypes.sizeof(ev_data))
         _check(
             "EventGetData",
             self._cti.EventGetData(ev, ctypes.byref(ev_data), ctypes.byref(ev_sz), ctypes.c_uint64(FRAME_TIMEOUT_MS)),
         )
+        t_after_ev = time.perf_counter()
         buf_handle = ctypes.c_void_p(ev_data[0])
         idx = int(ev_data[1])
         src = self._buffers[idx]
@@ -416,6 +553,35 @@ class TucsenGenTLCamera(Camera):
             )
         ctypes.memmove(out.ctypes.data, src.ctypes.data, out.nbytes)
         _check("DSQueueBuffer", self._cti.DSQueueBuffer(ds, buf_handle))
+        now = time.perf_counter()
+        self._sum_event_s += t_after_ev - t_enter
+        self._sum_copy_s += now - t_after_ev
+        self._last_grab_exit = now
+        if self._rate_window_start is None:
+            self._rate_window_start = now
+            self._rate_window_frames = 0
+            self._sum_event_s = 0.0
+            self._sum_copy_s = 0.0
+            self._sum_outside_s = 0.0
+        else:
+            self._rate_window_frames += 1
+            elapsed = now - self._rate_window_start
+            if elapsed >= 0.5:
+                n = self._rate_window_frames
+                self._fps = n / elapsed
+                self.log.info(
+                    "Rate: %.1f fps (%.0f MB/s) | event_wait=%.2f ms copy=%.2f ms outside=%.2f ms",
+                    self._fps,
+                    self._fps * self._frame_size_mb,
+                    (self._sum_event_s / n) * 1000.0,
+                    (self._sum_copy_s / n) * 1000.0,
+                    (self._sum_outside_s / n) * 1000.0,
+                )
+                self._rate_window_start = now
+                self._rate_window_frames = 0
+                self._sum_event_s = 0.0
+                self._sum_copy_s = 0.0
+                self._sum_outside_s = 0.0
         self._frames_grabbed += 1
 
     def stop(self) -> None:
@@ -442,6 +608,10 @@ class TucsenGenTLCamera(Camera):
         self._buffers.clear()
         self._buf_handles.clear()
         self._frames_grabbed = -1
+        self._rate_window_start = None
+        self._rate_window_frames = 0
+        self._fps = 0.0
+        self._frame_size_mb = 0.0
 
     def _cleanup_handles(self) -> None:
         cti = self._cti
@@ -459,6 +629,13 @@ class TucsenGenTLCamera(Camera):
             self._tl = ctypes.c_void_p()
         with suppress(Exception):
             cti.GCCloseLib()
+
+    @describe(label="Reset Device", desc="Issue a GenICam DeviceReset to return the camera to power-up state.")
+    def reset_device(self) -> None:
+        """Send a soft reset to the camera (requires rediscovery/reopen afterward)."""
+        self.stop()
+        self._reg.write_u32(_REG_DEVICE_RESET, 0)
+        self.log.info("Issued GenICam DeviceReset; reopen the instrument once the camera rediscovers")
 
     def close(self) -> None:
         self.stop()

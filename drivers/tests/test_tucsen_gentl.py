@@ -8,7 +8,7 @@ import pytest
 from vxl_drivers.cameras import tucsen_gentl
 from vxl_drivers.cameras.tucsen_gentl import TucsenGenTLCamera
 
-from vxl.devices.camera.base import TriggerMode, TriggerPolarity
+from vxl.devices.camera.base import SensorROI, TriggerMode, TriggerPolarity
 
 W, H = 8, 4
 
@@ -25,11 +25,14 @@ class FakeGenTL:
             tucsen_gentl._REG_HEIGHT_MAX: struct.pack(">I", H),
             tucsen_gentl._REG_WIDTH: struct.pack(">I", W),
             tucsen_gentl._REG_HEIGHT: struct.pack(">I", H),
+            tucsen_gentl._REG_OFFSET_X: struct.pack(">I", 0),
+            tucsen_gentl._REG_OFFSET_Y: struct.pack(">I", 0),
             tucsen_gentl._REG_SENSOR_OP_MODE: struct.pack(">I", 0),
             tucsen_gentl._REG_PIXEL_FORMAT: struct.pack(">I", 0x0105),
             tucsen_gentl._REG_BINNING: struct.pack(">I", 0),
             tucsen_gentl._REG_EXPOSURE_TIME: struct.pack(">I", 10_000),
             tucsen_gentl._REG_FRAME_RATE: struct.pack(">f", 80.0),
+            tucsen_gentl._REG_MAX_FRAME_RATE: struct.pack(">f", 670.0),
         }
         self._buf_ptrs: list[tuple[int, int]] = []
         self._queued: list[int] = []
@@ -176,7 +179,9 @@ def test_open_missing_camera_cleans_up(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "GCCloseLib" in fake.calls
 
 
-def test_properties_and_grab(gentl: FakeGenTL) -> None:
+def test_properties_and_grab(gentl: FakeGenTL, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = [100.0]
+    monkeypatch.setattr(tucsen_gentl.time, "perf_counter", lambda: clock[0])
     cam = TucsenGenTLCamera("camera", buffer_count=2)
     try:
         assert (cam.sensor_size_px.x, cam.sensor_size_px.y) == (W, H)
@@ -193,6 +198,26 @@ def test_properties_and_grab(gentl: FakeGenTL) -> None:
         np.testing.assert_array_equal(frame, gentl.image)
         assert cam.stream_info is not None
         assert cam.stream_info.frame_index == 1
+        assert cam.stream_info.frame_rate_fps == 0.0
+        assert cam.stream_info.data_rate_mbs == 0.0
+
+        # Simulate 4 frames over a 0.5 s window -> steady 8.0 fps
+        for _ in range(4):
+            clock[0] += 0.125
+            cam.grab_frame_owned()
+        info = cam.stream_info
+        assert info is not None
+        assert info.frame_index == 5
+        assert info.frame_rate_fps == pytest.approx(8.0)
+        assert info.data_rate_mbs == pytest.approx(info.frame_rate_fps * cam.frame_size_mb)
+
+        with pytest.raises(RuntimeError, match="Stop preview/acquisition"):
+            cam.pixel_format = "MONO8"
+        with pytest.raises(RuntimeError, match="Stop preview/acquisition"):
+            cam.binning = 2
+        with pytest.raises(RuntimeError, match="Stop preview/acquisition"):
+            cam.update_roi(SensorROI(x=0, y=0, w=W, h=H))
+
         cam.stop()
         assert cam.stream_info is None
 
@@ -213,3 +238,37 @@ def test_properties_and_grab(gentl: FakeGenTL) -> None:
     finally:
         cam.close()
     assert gentl.calls[-1] == "GCCloseLib"
+
+
+def test_roi_cropping(monkeypatch: pytest.MonkeyPatch) -> None:
+    full_w, full_h = 4608, 3072
+    fake = FakeGenTL()
+    fake.regs[tucsen_gentl._REG_WIDTH_MAX] = struct.pack(">I", full_w)
+    fake.regs[tucsen_gentl._REG_HEIGHT_MAX] = struct.pack(">I", full_h)
+    fake.regs[tucsen_gentl._REG_WIDTH] = struct.pack(">I", full_w)
+    fake.regs[tucsen_gentl._REG_HEIGHT] = struct.pack(">I", full_h)
+    monkeypatch.setattr(tucsen_gentl, "_load_cti", lambda _path: fake)
+
+    cam = TucsenGenTLCamera("camera", buffer_count=2)
+    try:
+        grid = cam.roi_grid
+        assert (grid.h.min, grid.h.max, grid.h.step) == (256, full_w, 32)
+        assert (grid.v.min, grid.v.max, grid.v.step) == (32, full_h, 32)
+
+        applied = cam.update_roi(SensorROI(x=100, y=50, w=2000, h=1000))
+        assert applied == cam.roi
+        assert applied.w % 32 == 0
+        assert applied.h % 32 == 0
+        assert applied.x % 32 == 0
+        assert applied.y % 32 == 0
+        assert (cam.frame_size_px.x, cam.frame_size_px.y) == (applied.w, applied.h)
+
+        # Reset back to full sensor
+        reset = cam.reset_roi()
+        assert reset == SensorROI(x=0, y=0, w=full_w, h=full_h)
+
+        # Soft DeviceReset writes 0 to 0x021290
+        cam.reset_device()
+        assert struct.unpack(">I", fake.regs[tucsen_gentl._REG_DEVICE_RESET])[0] == 0
+    finally:
+        cam.close()

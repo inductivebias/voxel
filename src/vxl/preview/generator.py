@@ -129,6 +129,11 @@ class PreviewGenerator:
 
         self.health = PreviewHealth()
 
+    @property
+    def overview_busy(self) -> bool:
+        """True while an overview preview frame is still being generated."""
+        return self._overview_future is not None and not self._overview_future.done()
+
     def set_viewport(self, viewport: PreviewViewport, *, regenerate: bool = False) -> asyncio.Task[None] | None:
         self._viewport = viewport
         if regenerate and self._current_source is not None:
