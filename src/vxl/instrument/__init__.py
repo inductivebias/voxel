@@ -22,6 +22,7 @@ from .core import (
     IdleActivity,
     Instrument,
     PreviewActivity,
+    ScoutJobStatus,
     SnapshotResult,
 )
 from .errors import InstrumentBusyError, InstrumentError, OperationRejectedError, StartupError, Violation
@@ -52,6 +53,7 @@ __all__ = [
     "OperationRejectedError",
     "Point2D",
     "PreviewActivity",
+    "ScoutJobStatus",
     "SnapshotResult",
     "SnrReportResult",
     "StartupError",

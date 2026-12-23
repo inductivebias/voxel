@@ -41,20 +41,16 @@ def _constant(level: float) -> dict[str, Any]:
     }
 
 
-def held_gate_signals(signals: Signals, *, gates: Collection[str], keep: Collection[str] = ()) -> Signals:
+def held_gate_signals(signals: Signals, *, gates: Collection[str]) -> Signals:
     """``signals`` with every ``gates`` port held at its highest level for the whole pass.
 
-    Ports in ``keep`` (a follower camera's trigger) play unchanged; every other port holds its
-    rest level. A held port also rests at its high level, so it stays high between cycles and
-    through any retrigger the hardware misses.
+    Every other port holds its rest level. A held port also rests at its high level, so it stays
+    high between cycles and through any retrigger the hardware misses.
     """
     arrays = signals.arrays()
-    waveforms: dict[str, Any] = {}
-    for port, waveform in signals.waveforms.items():
-        if port in keep:
-            waveforms[port] = waveform.model_dump(mode="json")
-        else:
-            waveforms[port] = _constant(float(arrays[port].max() if port in gates else arrays[port][-1]))
+    waveforms = {
+        port: _constant(float(arrays[port].max() if port in gates else arrays[port][-1])) for port in signals.waveforms
+    }
     return Signals.model_validate({**signals.model_dump(mode="json"), "waveforms": waveforms})
 
 
@@ -88,8 +84,9 @@ class FreeRunPassInfo:
     scan_axis: str
     scan_direction: Literal[1, -1]
     ttl_source: Literal["di", "virtual"]
-    sync: Literal["independent", "camera_1_leads"]
-    output_frame: Literal["stage", "camera"]
+    sync: Literal["independent"] = "independent"
+    output_frame: Literal["stage", "camera"] = "stage"
+    save_2d_image: bool = True
 
 
 @dataclass(frozen=True)
@@ -210,6 +207,7 @@ def free_run_outputs(
         "di_ttl_count": None if recording.ttl_s is None else len(recording.ttl_s),
         "sync": info.sync,
         "output_frame": info.output_frame,
+        "save_2d_image": info.save_2d_image,
         "cameras": cameras,
     }
     summary = {
@@ -228,12 +226,15 @@ def free_run_outputs(
 
 def write_events(target: Path | S3Path, events: Mapping[str, np.ndarray]) -> None:
     """Write ``events`` as an uncompressed ``numpy.savez`` archive at ``target``."""
-    buffer = io.BytesIO()
     # Keys name the arrays; numpy's stubs would also match them against savez's own keywords.
     savez = cast("Callable[..., None]", np.savez)
-    savez(buffer, **events)
     if isinstance(target, Path):
         target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("wb") as handle:
+            savez(handle, **events)
+        return
+    buffer = io.BytesIO()
+    savez(buffer, **events)
     target.write_bytes(buffer.getvalue())
 
 

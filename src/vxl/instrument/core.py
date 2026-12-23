@@ -183,11 +183,14 @@ def _complete_trigger_loopbacks(recorded: RecordedPass, cameras: set[str], frame
 async def _sync_camera_scan_direction(cameras: Mapping[str, CameraHandle], direction: Literal[1, -1]) -> None:
     """Hot-swap rolling-shutter readout direction to match serpentine scan direction when supported."""
     target = "Down" if direction == 1 else "Up"
-    for camera in cameras.values():
+    for camera_id, camera in cameras.items():
+        prop = None
         with suppress(Exception):
             prop = (await camera.props.get("scan_direction")).ok.get("scan_direction")
-            if prop is not None and prop.value != target and prop.options is not None and target in prop.options:
-                await camera.props.set(scan_direction=target)
+        if prop is not None and prop.value != target and prop.options is not None and target in prop.options:
+            res = await camera.props.set(scan_direction=target)
+            if "scan_direction" not in res.ok:
+                logger.warning("Failed to set scan_direction=%s on camera %s: %s", target, camera_id, res.results)
 
 
 async def _nominal_calibration(camera: CameraHandle) -> dict[str, Any]:
@@ -417,6 +420,27 @@ class SnapshotResult(FrozenModel):
     frames: dict[str, SnapshotFrameInfo]
 
 
+class ScoutJobStatus(FrozenModel):
+    """Status snapshot of an active or most-recent background scout sweep."""
+
+    running: bool = False
+    rows_done: int = 0
+    rows_total: int = 0
+    current_x_um: float | None = None
+    current_y_um: float | None = None
+    current_z_um: float | None = None
+    z_positions_um: list[float] = Field(default_factory=list)
+    on_tissue: bool | None = None
+    latest_snr: float | None = None
+    elapsed_s: float = 0.0
+    eta_s: float | None = None
+    samples_count: int = 0
+    latest_overview_id: str | None = None
+    strips_planned: int = 0
+    warnings: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
 @dataclass(frozen=True)
 class Channel:
     """Runtime handles for one protocol channel.
@@ -495,6 +519,8 @@ class Instrument:
         self._lock = asyncio.Lock()  # Serializes the hardware-driving state machine(s)
         self._history = UndoHistory()
         self._acq_task: asyncio.Task[None] | None = None  # the in-flight acquisition run, if any
+        self._scout_task: asyncio.Task[None] | None = None
+        self._scout_state: dict[str, Any] | None = None
         self._resume_event = asyncio.Event()
         self._resume_event.set()
         self._continue_on_error_next = False
@@ -652,6 +678,12 @@ class Instrument:
     async def close(self) -> None:
         """Stop preview, close hardware, and clear history while retaining the selected profile."""
         await self._jog.stop()
+        if self._scout_task is not None and not self._scout_task.done():
+            self.cancel_scout()
+            self._scout_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await settle(self._scout_task)
+        self._scout_task = None
         await self.stop_acquisition()
         self._preview_source_ids.clear()
         self._preview_positions.clear()
@@ -919,6 +951,433 @@ class Instrument:
     def get_snr_report_html(self, report_id: str) -> str:
         """Read a previously generated ``snr_report.html`` by ``report_id``."""
         return read_snr_report_html(self._system.store / self.path.stem / "snr_diagnostics", report_id)
+
+    def task_scan_defaults(
+        self,
+        task_id: str = "scout-roi",
+        *,
+        default_spacing: float = 4.0,
+        default_dwell: float = 2.5,
+        default_y_pitch: float = 624.0 * 0.9,
+    ) -> tuple[float, float, float, str]:
+        """Return ``(spacing_um, dwell_time_ms, y_pitch_um, profile_id)`` from ``task_id`` or active defaults."""
+        plan = self._store.value.plan
+        existing = next((t for t in plan if t.id == task_id), plan[0] if plan else None)
+        profile = existing.profiles[0] if existing and existing.profiles else self._active_profile_id.value
+        spacing, dwell, y_pitch = default_spacing, default_dwell, default_y_pitch
+        if existing is not None and existing.scan is not None:
+            spacing = float(existing.scan.spacing)
+            if existing.scan.dwell_time_ms is not None:
+                dwell = float(existing.scan.dwell_time_ms)
+            if existing.scan.y_stack is not None:
+                y_pitch = float(existing.scan.y_stack.step)
+            elif existing.scan.strips and len(existing.scan.strips) > 1:
+                ys = sorted({round(s.y, 3) for s in existing.scan.strips})
+                if len(ys) > 1:
+                    y_pitch = float(ys[1] - ys[0])
+        return spacing, dwell, y_pitch, profile
+
+    async def upsert_roi_task(
+        self,
+        envelope: Any,
+        *,
+        task_id: str = "scout-roi",
+        spacing_um: float | None = None,
+        dwell_time_ms: float | None = None,
+        y_pitch_um: float | None = None,
+        profile: str | None = None,
+    ) -> AcquisitionTask:
+        """Build a strip-clipped ROI task from ``envelope`` and update or append ``task_id`` in ``state.json``."""
+        from vxl_records.models.acquisition import LineScan  # noqa: PLC0415
+
+        from vxl.instrument.roi_planner import plan_roi_task  # noqa: PLC0415
+
+        t_spacing, t_dwell, t_y_pitch, t_profile = self.task_scan_defaults(task_id)
+        use_spacing = float(spacing_um) if spacing_um is not None else t_spacing
+        use_dwell = float(dwell_time_ms) if dwell_time_ms is not None else t_dwell
+        use_pitch = float(y_pitch_um) if y_pitch_um is not None else t_y_pitch
+        use_profile = profile or t_profile
+        x_min = min(b[0] for b in envelope.x_bounds_um)
+        x_max = max(b[1] for b in envelope.x_bounds_um)
+        x_max_q = round(x_min + max(1, math.ceil((x_max - x_min) / use_spacing - 1e-9)) * use_spacing, 6)
+        template = LineScan(start=x_min, end=x_max_q, spacing=use_spacing, dwell_time_ms=use_dwell)
+        task = plan_roi_task(
+            task_id=task_id,
+            profile=use_profile,
+            envelope=envelope,
+            template_scan=template,
+            y_pitch_um=use_pitch,
+        )
+        if any(t.id == task_id for t in self._store.value.plan):
+            await self.update_task(
+                task_id,
+                TaskPatch(
+                    xy=task.xy,
+                    scan=task.scan,
+                    profiles=task.profiles,
+                    z=task.z,
+                    traversal=task.traversal,
+                ),
+            )
+        else:
+            await self.add_task(task)
+        return task
+
+    @asynccontextmanager
+    async def _continuous_laser_gates(self, profile: ProfileConfig, laser_ids: Collection[str]) -> AsyncIterator[None]:
+        """Hold DAQ-gated lasers high on the scan generator during continuous Overview/Scout sweeps."""
+        scan_hw = self._hal.topology.continuous_scan
+        needs_gate = (
+            scan_hw is not None
+            and scan_hw.generator in self._hal.signal_generators
+            and scan_hw.generator in profile.sync
+            and any(profile.lasers.get(uid) == "hardware" for uid in laser_ids)
+        )
+        if not needs_gate or scan_hw is None:
+            yield
+            return
+        generator = self._hal.signal_generators[scan_hw.generator]
+        await generator.stop()
+        await generator.load(held_gate_signals(profile.sync[scan_hw.generator], gates=set(laser_ids)))
+        await generator.start()
+        try:
+            yield
+        finally:
+            with suppress(Exception):
+                for warning in await self._rest_scan_generator():
+                    logger.warning("continuous laser gate rest: %s", warning)
+
+    def scout_status(self) -> ScoutJobStatus:
+        """Return the current or most recent background scout job status."""
+        job = self._scout_state
+        if job is None:
+            return ScoutJobStatus(running=False)
+        running = bool(job["running"])
+        rows_done = int(job["rows_done"])
+        rows_total = int(job["rows_total"])
+        started_mono = job.get("started_mono")
+        elapsed_s = (
+            max(0.0, time.monotonic() - float(started_mono))
+            if running and started_mono is not None
+            else float(job.get("elapsed_s", 0.0))
+        )
+        eta_s: float | None = None
+        if running and rows_total > 0:
+            if rows_done > 0:
+                eta_s = (elapsed_s / rows_done) * max(0, rows_total - rows_done)
+            elif job.get("est_row_s"):
+                eta_s = max(0.0, float(job["est_row_s"]) * rows_total - elapsed_s)
+        return ScoutJobStatus(
+            running=running,
+            rows_done=rows_done,
+            rows_total=rows_total,
+            current_x_um=job.get("current_x_um"),
+            current_y_um=job.get("current_y_um"),
+            current_z_um=job.get("current_z_um"),
+            z_positions_um=list(job.get("z_positions_um", [])),
+            on_tissue=job.get("on_tissue"),
+            latest_snr=job.get("latest_snr"),
+            elapsed_s=elapsed_s,
+            eta_s=eta_s,
+            samples_count=int(job.get("samples_count", 0)),
+            latest_overview_id=job.get("latest_overview_id"),
+            strips_planned=int(job.get("strips_planned", 0)),
+            warnings=list(job.get("warnings", [])),
+            error=job.get("error"),
+        )
+
+    def cancel_scout(self) -> ScoutJobStatus:
+        """Signal any running scout sweep to stop cleanly after the current move."""
+        if self._scout_state is not None and (ev := self._scout_state.get("cancel_event")) is not None:
+            ev.set()
+        return self.scout_status()
+
+    @asynccontextmanager
+    async def _scout_hardware_session(
+        self,
+        *,
+        profile_id: str | None,
+        laser_id: str | None,
+        laser_power_mw: float | None,
+        exposure_ms: float | None,
+        prelocked: bool,
+    ) -> AsyncIterator[tuple[ProfileConfig, Any, list[Illumination]]]:
+        """Acquire capture ownership, configure scout camera/lasers, and restore settings on exit."""
+        if not prelocked:
+            self._require_connected_hardware()
+            async with self._lock:
+                self._ensure_not_busy("run a scout sweep")
+                await self._stop_preview()
+                await self._activity.set(CaptureActivity())
+                await self._jog.stop()
+
+        prev_exp: float | None = None
+        prev_powers: list[tuple[Any, float]] = []
+        camera: Any = None
+        try:
+            use_pid = profile_id or self._active_profile_id.value
+            if use_pid != self._active_profile_id.value:
+                await self._apply_profile(use_pid)
+            profile = self._store.value.imaging.profiles[use_pid]
+            state = self._store.value
+            camera_id = next(
+                (
+                    state.imaging.channels[ch_id].detection
+                    for ch_id in profile.channels
+                    if ch_id in state.imaging.channels
+                ),
+                next(iter(self._hal.cameras)),
+            )
+            camera = self._hal.cameras[camera_id]
+            lasers = (
+                [Illumination(laser_id, self._hal.lasers[laser_id])]
+                if laser_id and laser_id in self._hal.lasers
+                else self._profile_lasers(profile)
+            )
+            if exposure_ms is not None and hasattr(camera, "props"):
+                with suppress(Exception):
+                    prev_exp = await camera.props.get_value("exposure_time_ms")
+                    await camera.props.set(exposure_time_ms=float(exposure_ms))
+            await self._inhibit_laser_outputs()
+            for ch in lasers:
+                await ch.prepare_laser(profile.lasers.get(ch.uid, "software"))
+                if laser_power_mw is not None and hasattr(ch.laser, "props"):
+                    with suppress(Exception):
+                        old_p = await ch.laser.props.get_value("source_power_setpoint_mw")
+                        if old_p is not None:
+                            prev_powers.append((ch.laser, float(old_p)))
+                        await ch.laser.props.set(source_power_setpoint_mw=float(laser_power_mw))
+            async with self._continuous_laser_gates(profile, [ch.uid for ch in lasers]):
+                yield profile, camera, lasers
+        finally:
+            with suppress(Exception):
+                await self._inhibit_laser_outputs()
+            if prev_exp is not None and camera is not None and hasattr(camera, "props"):
+                with suppress(Exception):
+                    await camera.props.set(exposure_time_ms=float(prev_exp))
+            for ldev, old_p in prev_powers:
+                with suppress(Exception):
+                    await ldev.props.set(source_power_setpoint_mw=old_p)
+            await self._activity.set(IdleActivity())
+
+    async def run_scout(
+        self,
+        cfg: Any,
+        *,
+        overview_path: Path | None = None,
+        profile_id: str | None = None,
+        laser_id: str | None = None,
+        laser_power_mw: float | None = None,
+        exposure_ms: float | None = None,
+        save_plan: bool = True,
+        task_id: str = "scout-roi",
+        spacing_um: float = 4.0,
+        dwell_time_ms: float = 2.5,
+        on_row: Callable[..., None] | None = None,
+        on_live: Callable[..., None] | None = None,
+        on_warning: Callable[[str], None] | None = None,
+        cancel_event: asyncio.Event | None = None,
+        resolve_z_if_empty: bool = False,
+        _prelocked: bool = False,
+    ) -> tuple[list[Any], Any | None, AcquisitionTask | None]:
+        """Execute a hardware-locked continuous scout sweep, write OME-Zarr overview, and optionally upsert ROI."""
+        from dataclasses import replace  # noqa: PLC0415
+
+        from vxl.instrument.overview import remove_live_overview_snapshot, write_live_overview_snapshot  # noqa: PLC0415
+        from vxl.instrument.scout import LiveOverviewGrid, run_continuous_scout, write_overview_omezarr  # noqa: PLC0415
+
+        samples: list[Any] = []
+        envelope: Any | None = None
+        async with self._scout_hardware_session(
+            profile_id=profile_id,
+            laser_id=laser_id,
+            laser_power_mw=laser_power_mw,
+            exposure_ms=exposure_ms,
+            prelocked=_prelocked,
+        ) as (_profile, camera, lasers):
+            try:
+                if resolve_z_if_empty or not cfg.z_positions_um:
+                    cfg = replace(cfg, z_positions_um=(float(await self._hal.stage.z.get_position()),))
+                strip_profiles: list[Any] = []
+                live_grid = (
+                    LiveOverviewGrid(
+                        x_range_um=cfg.x_range_um,
+                        y_range_um=cfg.y_range_um,
+                        y_fov_um=cfg.y_fov_um,
+                        y_step_um=cfg.y_step_um,
+                        x_step_um=cfg.x_step_um,
+                        y_pixel_um=cfg.y_pixel_um,
+                    )
+                    if overview_path is not None
+                    else None
+                )
+                est_rows = max(1, math.ceil((cfg.y_range_um[1] - cfg.y_range_um[0]) / cfg.y_step_um - 1e-9) + 1)
+                snap_state = [0.0, 0, est_rows]
+
+                def _emit_snap(force: bool = False) -> None:
+                    if overview_path is None or live_grid is None:
+                        return
+                    now = time.monotonic()
+                    if not force and now - snap_state[0] < 1.0:
+                        return
+                    snap_state[0] = now
+                    write_live_overview_snapshot(
+                        live_grid.to_array(),
+                        target=overview_path,
+                        x_lo=min(cfg.x_range_um),
+                        y_lo=min(cfg.y_range_um),
+                        z_um=float(cfg.z_positions_um[0]),
+                        z_step=float(cfg.y_fov_um),
+                        pixel_x_um=float(live_grid.x_step_um),
+                        pixel_y_um=float(live_grid.y_step_um),
+                        row_idx=int(snap_state[1]),
+                        total=int(snap_state[2]),
+                    )
+
+                def _handle_live(sample: Any, prof: Any) -> None:
+                    if live_grid is not None and prof is not None:
+                        live_grid.add_profile(sample.x_um, sample.y_um, prof)
+                        _emit_snap(force=False)
+                    if on_live is not None:
+                        on_live(sample, prof)
+
+                def _handle_row(idx: int, total: int, y_um: float, z_um: float, rs: list[Any]) -> None:
+                    snap_state[1], snap_state[2] = idx, total
+                    _emit_snap(force=True)
+                    if on_row is not None:
+                        on_row(idx, total, y_um, z_um, rs)
+
+                _emit_snap(force=True)
+                samples, envelope = await run_continuous_scout(
+                    stage=self._hal.stage,
+                    camera=camera,
+                    lasers=lasers,
+                    cfg=cfg,
+                    on_row=_handle_row,
+                    on_live=_handle_live,
+                    on_warning=on_warning,
+                    cancel_event=cancel_event,
+                    strip_profiles_out=strip_profiles,
+                )
+                if overview_path is not None:
+                    await asyncio.to_thread(
+                        write_overview_omezarr,
+                        samples,
+                        cfg=cfg,
+                        target=overview_path,
+                        strip_profiles=strip_profiles,
+                    )
+            finally:
+                if overview_path is not None:
+                    remove_live_overview_snapshot(overview_path)
+
+        planned_task: AcquisitionTask | None = None
+        if save_plan and not (cancel_event is not None and cancel_event.is_set()) and envelope is not None:
+            planned_task = await self.upsert_roi_task(
+                envelope,
+                task_id=task_id,
+                spacing_um=spacing_um,
+                dwell_time_ms=dwell_time_ms,
+                y_pitch_um=cfg.y_fov_um * 0.9,
+                profile=profile_id or self._active_profile_id.value,
+            )
+        return samples, envelope, planned_task
+
+    async def start_scout(
+        self,
+        cfg: Any,
+        *,
+        overview_path: Path,
+        laser_id: str | None = None,
+        laser_power_mw: float | None = None,
+        exposure_ms: float | None = None,
+        task_id: str = "scout-roi",
+        spacing_um: float = 4.0,
+        dwell_time_ms: float = 2.5,
+        resolve_z_if_empty: bool = False,
+    ) -> ScoutJobStatus:
+        """Start a background scout sweep under ``self._lock`` and return its initial status."""
+        if self._scout_task is not None and not self._scout_task.done():
+            return self.scout_status()
+        self._require_connected_hardware()
+        async with self._lock:
+            self._ensure_not_busy("start a scout sweep")
+            await self._stop_preview()
+            await self._activity.set(CaptureActivity())
+            await self._jog.stop()
+
+        cancel_event = asyncio.Event()
+        n_y_est = max(1, math.ceil((cfg.y_range_um[1] - cfg.y_range_um[0]) / cfg.y_step_um - 1e-9) + 1)
+        n_z_est = max(1, len(cfg.z_positions_um)) if not resolve_z_if_empty and cfg.z_positions_um else 1
+        est_row_s = abs(cfg.x_range_um[1] - cfg.x_range_um[0]) / max(cfg.speed_um_s, 1.0) + 2.0
+        overview_id = overview_path.name.removesuffix(".ome.zarr")
+        job: dict[str, Any] = {
+            "running": True,
+            "started_mono": time.monotonic(),
+            "elapsed_s": 0.0,
+            "est_row_s": est_row_s,
+            "rows_done": 0,
+            "rows_total": n_y_est * n_z_est,
+            "current_x_um": None,
+            "current_y_um": None,
+            "current_z_um": float(cfg.z_positions_um[0]) if not resolve_z_if_empty and cfg.z_positions_um else None,
+            "z_positions_um": [] if resolve_z_if_empty else [float(z) for z in cfg.z_positions_um],
+            "on_tissue": None,
+            "latest_snr": None,
+            "samples_count": 0,
+            "latest_overview_id": overview_id,
+            "strips_planned": 0,
+            "warnings": [],
+            "error": None,
+            "cancel_event": cancel_event,
+        }
+        self._scout_state = job
+
+        def _on_live(sample: Any, _prof: Any) -> None:
+            job["current_x_um"] = sample.x_um
+            job["current_y_um"] = sample.y_um
+            job["current_z_um"] = sample.z_um
+            if not job["z_positions_um"]:
+                job["z_positions_um"] = [sample.z_um]
+            job["latest_snr"] = sample.snr
+            job["on_tissue"] = sample.snr >= cfg.snr_threshold and (sample.p99 - sample.bg_mean) >= cfg.min_delta
+
+        def _on_row(idx: int, total: int, y_um: float, z_um: float, rs: list[Any]) -> None:
+            job["rows_done"] = idx
+            job["rows_total"] = total
+            job["current_y_um"] = y_um
+            job["current_z_um"] = z_um
+            job["samples_count"] = int(job["samples_count"]) + len(rs)
+
+        async def _runner() -> None:
+            try:
+                _, _, task = await self.run_scout(
+                    cfg,
+                    overview_path=overview_path,
+                    laser_id=laser_id,
+                    laser_power_mw=laser_power_mw,
+                    exposure_ms=exposure_ms,
+                    save_plan=True,
+                    task_id=task_id,
+                    spacing_um=spacing_um,
+                    dwell_time_ms=dwell_time_ms,
+                    on_row=_on_row,
+                    on_live=_on_live,
+                    on_warning=job["warnings"].append,
+                    cancel_event=cancel_event,
+                    resolve_z_if_empty=resolve_z_if_empty,
+                    _prelocked=True,
+                )
+                if task is not None and task.scan is not None:
+                    job["strips_planned"] = len(task.scan.strips or ())
+            except Exception as exc:
+                job["error"] = str(exc)
+            finally:
+                job["elapsed_s"] = max(0.0, time.monotonic() - float(job["started_mono"]))
+                job["running"] = False
+
+        self._scout_task = asyncio.create_task(_runner())
+        return self.scout_status()
 
     async def set_preview_channels(self, channel_ids: Collection[str]) -> None:
         """Choose which active-profile channels preview runs, restarting a running preview with them.
@@ -2132,9 +2591,16 @@ class Instrument:
         excluded = self._preview_excluded.value
         return tuple(uid for uid in profile.channels if uid not in excluded)
 
+    def _sheet_projection_params(self) -> tuple[str, float]:
+        output = self._store.value.output
+        sheet_axis = output.sheet_axis or "y"
+        cos_theta = abs(math.cos(math.radians(float(output.sheet_angle_deg or 62.0))))
+        return sheet_axis, cos_theta
+
     def _compute_profile_fovs(self) -> dict[str, dict[str, Bounds]]:
         """Resolve each saved profile ROI into specimen-space detection FOVs."""
         imaging = self._store.value.imaging
+        sheet_axis, cos_theta = self._sheet_projection_params()
         fovs: dict[str, dict[str, Bounds]] = {}
         for profile_id, profile in imaging.profiles.items():
             profile_fovs: dict[str, Bounds] = {}
@@ -2159,9 +2625,6 @@ class Instrument:
                 cx = (x + width_px / 2 - sensor_size.x / 2) * factor.x
                 cy = (y + height_px / 2 - sensor_size.y / 2) * factor.y
                 width, height = width_px * factor.x, height_px * factor.y
-                output = self._store.value.output
-                sheet_axis = output.sheet_axis or "y"
-                cos_theta = abs(math.cos(math.radians(float(output.sheet_angle_deg or 62.0))))
                 if sheet_axis == "y":
                     cx, cy, width, height = cy * cos_theta, cx, height * cos_theta, width
                 else:
@@ -2184,18 +2647,13 @@ class Instrument:
         if not self._hal.cameras:
             raise RuntimeError("Instrument is not open")
         detection = self._hal.topology.detection
-        output = self._store.value.output
-        sheet_axis = output.sheet_axis or "y"
-        cos_theta = abs(math.cos(math.radians(float(output.sheet_angle_deg or 62.0))))
+        sheet_axis, cos_theta = self._sheet_projection_params()
         fovs: list[tuple[float, float]] = []
         for ch_id, channel in self.active_channels.items():
             frame_area = await channel.camera.frame_area_um.get()
             path = detection[self._channel_config(ch_id).detection]
             w, h = frame_area.x / path.magnification, frame_area.y / path.magnification
-            if sheet_axis == "y":
-                w, h = h * cos_theta, w
-            else:
-                w = w * cos_theta
+            w, h = (h * cos_theta, w) if sheet_axis == "y" else (w * cos_theta, h)
             if path.rotation_deg % 180 != 0:
                 w, h = h, w
             fovs.append((w, h))
@@ -2245,6 +2703,7 @@ class Instrument:
                             routes=routes,
                             acquire_dark_frames=task.acquire_dark_frames,
                             dark_frame_count=task.dark_frame_count,
+                            save_2d_image=task.save_2d_image,
                         )
                     )
                 continue
@@ -2260,7 +2719,9 @@ class Instrument:
             y_directions: dict[int, Literal[1, -1]] = {}
             if task.scan is not None and task.scan.y_stack is not None:
                 positions = [Point2D(x=task.xy.points[0].x, y=y) for y in task.scan.y_stack.positions]
-                if task.scan.y_stack.serpentine:
+                scan_cfg = self._hal.topology.continuous_scan
+                can_reverse = task.scan.overview or (scan_cfg is not None and scan_cfg.mode == "free_run")
+                if task.scan.y_stack.serpentine and can_reverse:
                     y_directions = {i: (-1 if i % 2 else 1) for i in range(len(positions))}
             resolved = [
                 (
@@ -2303,6 +2764,7 @@ class Instrument:
                     routes=routes,
                     acquire_dark_frames=task.acquire_dark_frames,
                     dark_frame_count=task.dark_frame_count,
+                    save_2d_image=task.save_2d_image,
                 )
                 for point, z, routes, direction, profile in ordered
             )
@@ -2718,6 +3180,7 @@ class Instrument:
             frames_captured=0,
         )
 
+        overview_warnings = ["overview mode: single 2D pass with lasers held on; stage speed may vary during ramps"]
         completed_rows = 0
         progress_tasks: list[asyncio.Task[None]] = []
         progress_lock = asyncio.Lock()
@@ -2730,9 +3193,7 @@ class Instrument:
                     manifest = await self._records.acquisitions.complete_volume(
                         manifest.id,
                         volume_index=vol_idx,
-                        warnings=[
-                            "overview mode: single 2D pass with lasers held on; stage speed may vary during ramps"
-                        ],
+                        warnings=overview_warnings,
                     )
                     completed_rows = row_num
                     next_idx = vol_idx + 1
@@ -2771,47 +3232,53 @@ class Instrument:
             await self._apply_profile(first.profile)
             await _gather_hardware(*(ch.prepare_laser(profile.lasers[ch.laser.uid]) for ch in lasers))
             scan_hw = self._hal.topology.continuous_scan
-            if scan_hw is not None and scan_hw.mode == "free_run" and scan_hw.recorder in self._hal.recorders:
-                exposure_s_by_cam: dict[str, float] = {}
-                mag_by_cam: dict[str, float] = {}
-                ch_map: dict[str, tuple[str, Any]] = {}
-                for ch_id, ch in channels.items():
-                    cam_id = self._channel_config(ch_id).detection
-                    ch_map[ch_id] = (cam_id, ch.camera)
-                    mag_by_cam[cam_id] = float(self._hal.topology.detection[cam_id].magnification)
-                    exp_ms = await ch.camera.props.get_value("exposure_time_ms")
-                    exposure_s_by_cam[cam_id] = float(exp_ms) / 1000.0 if exp_ms is not None else 0.001
+            async with self._continuous_laser_gates(profile, [ch.uid for ch in lasers]):
+                if scan_hw is not None and scan_hw.mode == "free_run" and scan_hw.recorder in self._hal.recorders:
+                    exposure_s_by_cam: dict[str, float] = {}
+                    mag_by_cam: dict[str, float] = {}
+                    ch_map: dict[str, tuple[str, Any]] = {}
+                    for ch_id, ch in channels.items():
+                        cam_id = self._channel_config(ch_id).detection
+                        ch_map[ch_id] = (cam_id, ch.camera)
+                        mag_by_cam[cam_id] = float(self._hal.topology.detection[cam_id].magnification)
+                        exp_ms = await ch.camera.props.get_value("exposure_time_ms")
+                        exposure_s_by_cam[cam_id] = float(exp_ms) / 1000.0 if exp_ms is not None else 0.001
 
-                def _on_overview_preview(ch_id: str, frame: np.ndarray) -> None:
-                    self._schedule_output_preview(ch_id, frame, stream_id="overview-live")
+                    def _on_overview_preview(ch_id: str, frame: np.ndarray) -> None:
+                        self._schedule_output_preview(ch_id, frame, stream_id="overview-live")
 
-                written = await run_daq_overview_pass(
-                    stage=self._hal.stage,
-                    channels=ch_map,
-                    lasers=lasers,
-                    recorder=self._hal.recorders[scan_hw.recorder],
-                    storage=manifest.storage,
-                    tmp_base_subpath=subpath,
-                    tmp_base_dir=out_dir,
-                    cfg=cfg,
-                    targets=targets,
-                    exposure_s_by_cam=exposure_s_by_cam,
-                    magnification_by_cam=mag_by_cam,
-                    on_row=_on_overview_row,
-                    on_preview=_on_overview_preview,
-                )
-            else:
-                written = await run_overview_pass(
-                    stage=self._hal.stage,
-                    cameras={ch_id: ch.camera for ch_id, ch in channels.items()},
-                    lasers=lasers,
-                    cfg=cfg,
-                    targets=targets,
-                    on_row=_on_overview_row,
-                )
+                    written = await run_daq_overview_pass(
+                        stage=self._hal.stage,
+                        channels=ch_map,
+                        lasers=lasers,
+                        recorder=self._hal.recorders[scan_hw.recorder],
+                        storage=manifest.storage,
+                        tmp_base_subpath=subpath,
+                        tmp_base_dir=out_dir,
+                        cfg=cfg,
+                        targets=targets,
+                        exposure_s_by_cam=exposure_s_by_cam,
+                        magnification_by_cam=mag_by_cam,
+                        on_row=_on_overview_row,
+                        on_preview=_on_overview_preview,
+                    )
+                else:
+                    written = await run_overview_pass(
+                        stage=self._hal.stage,
+                        cameras={ch_id: ch.camera for ch_id, ch in channels.items()},
+                        lasers=lasers,
+                        cfg=cfg,
+                        targets=targets,
+                        on_row=_on_overview_row,
+                    )
             if progress_tasks:
                 await asyncio.gather(*progress_tasks)
         finally:
+            for t in progress_tasks:
+                if not t.done():
+                    t.cancel()
+            if progress_tasks:
+                await asyncio.gather(*progress_tasks, return_exceptions=True)
             await self._inhibit_laser_outputs()
 
         for idx in range(start_index + completed_rows, end_index):
@@ -2820,7 +3287,7 @@ class Instrument:
             manifest = await self._records.acquisitions.complete_volume(
                 manifest.id,
                 volume_index=idx,
-                warnings=["overview mode: single 2D pass with lasers held on; stage speed may vary during ramps"],
+                warnings=overview_warnings,
             )
         await self._update_acquisition(manifest)
         logger.info(
@@ -2927,22 +3394,50 @@ class Instrument:
                 cleanup_errors = [error]
             self._cleanup_errors.extend(cleanup_errors)
         if capture_error is None and not cleanup_errors:
-            await self._maybe_live_resample(manifest, subpath, planned, list(channels))
-            manifest = await self._records.acquisitions.complete_volume(
-                manifest.id, volume_index=volume_index, warnings=capture_warnings
-            )
-            await self._update_acquisition(manifest)
-            logger.info("Captured %d frames: task %s / profile %s", num_frames, volume.task, volume.profile)
-            return manifest
+            try:
+                await self._maybe_live_resample(manifest, subpath, planned, list(channels))
+                manifest = await self._records.acquisitions.complete_volume(
+                    manifest.id, volume_index=volume_index, warnings=capture_warnings
+                )
+                await self._update_acquisition(manifest)
+                logger.info("Captured %d frames: task %s / profile %s", num_frames, volume.task, volume.profile)
+                return manifest
+            except BaseException as error:
+                capture_error = error
 
-        location_status = LocationStatus.FAILED if cleanup_errors else LocationStatus.AVAILABLE
-        # A continuous pass that started moving has written frames even if it failed before counting them.
-        moved = progress is not None and progress.moving
-        dataset_status = (
-            DatasetStatus.PARTIAL
-            if frames_done or moved or (active is not None and active.frames_captured)
-            else DatasetStatus.FAILED
+        has_frames = bool(
+            frames_done or (progress is not None and progress.moving) or (active is not None and active.frames_captured)
         )
+        await self._persist_volume_failure(
+            manifest,
+            volume_index=volume_index,
+            volume=volume,
+            capture_error=capture_error,
+            cleanup_errors=cleanup_errors,
+            has_frames=has_frames,
+        )
+        if capture_error is not None:
+            for error in cleanup_errors:
+                logger.error(
+                    "Cleanup also failed for task %s / profile %s", volume.task, volume.profile, exc_info=error
+                )
+            raise capture_error.with_traceback(capture_error.__traceback__)
+        raise ExceptionGroup(
+            f"capture cleanup failed for task {volume.task} / profile {volume.profile}", cleanup_errors
+        )
+
+    async def _persist_volume_failure(
+        self,
+        manifest: AcquisitionManifest,
+        *,
+        volume_index: int,
+        volume: AcquisitionVolume,
+        capture_error: BaseException | None,
+        cleanup_errors: Sequence[Exception],
+        has_frames: bool,
+    ) -> None:
+        location_status = LocationStatus.FAILED if cleanup_errors else LocationStatus.AVAILABLE
+        dataset_status = DatasetStatus.PARTIAL if has_frames else DatasetStatus.FAILED
         try:
             terminalize = (
                 self._records.acquisitions.cancel_volume
@@ -2959,16 +3454,6 @@ class Instrument:
         except Exception:
             logger.exception("Failed to persist volume failure for task %s / profile %s", volume.task, volume.profile)
 
-        if capture_error is not None:
-            for error in cleanup_errors:
-                logger.error(
-                    "Cleanup also failed for task %s / profile %s", volume.task, volume.profile, exc_info=error
-                )
-            raise capture_error.with_traceback(capture_error.__traceback__)
-        raise ExceptionGroup(
-            f"capture cleanup failed for task {volume.task} / profile {volume.profile}", cleanup_errors
-        )
-
     async def _maybe_live_resample(
         self,
         manifest: AcquisitionManifest,
@@ -2978,11 +3463,14 @@ class Instrument:
     ) -> None:
         if planned is not None and planned.free_run is not None and self._store.value.output.live_resample:
             if self._store.value.output.use_gpu:
-                # Release camera writer rings (up to ~19 GB VRAM with 16 GPU slots) before CUDA resampling.
-                await asyncio.gather(
-                    *(cam.release_writer() for cam in self._hal.cameras.values()),
+                active_cams = {self._channel_config(ch_id).detection for ch_id in channel_ids}
+                results = await asyncio.gather(
+                    *(self._hal.cameras[cid].release_writer() for cid in active_cams if cid in self._hal.cameras),
                     return_exceptions=True,
                 )
+                for res in results:
+                    if isinstance(res, Exception):
+                        logger.warning("Failed to release camera writer before live resample: %s", res)
             loop = asyncio.get_running_loop()
             await asyncio.to_thread(self._finalize_live_resample, manifest, subpath, channel_ids, loop)
 
@@ -3036,6 +3524,7 @@ class Instrument:
             raise TypeError(f"Live resampling requires local storage, got {pass_dir!r}")
         sensor_dir = pass_dir / "sensor-stream"
         sensor_dir.mkdir(parents=True, exist_ok=True)
+        moved_pairs: list[tuple[Path, Path]] = []
         for ch_id in channel_ids:
             zarr_name = f"{ch_id}.ome.zarr"
             src = pass_dir / zarr_name
@@ -3044,6 +3533,7 @@ class Instrument:
                 if dst.exists():
                     shutil.rmtree(dst)
                 shutil.move(str(src), str(dst))
+                moved_pairs.append((src, dst))
         last_preview_t: dict[str, float] = {}
 
         def _on_plane(ch_id: str, plane: np.ndarray) -> None:
@@ -3054,17 +3544,24 @@ class Instrument:
             with suppress(Exception):
                 self._schedule_output_preview(ch_id, plane, stream_id="live-resample", loop=loop)
 
-        resample_pass(
-            pass_dir,
-            source_dir=sensor_dir,
-            output=pass_dir,
-            output_frame="stage" if output.deskew else "camera",
-            sheet_angle_deg=output.sheet_angle_deg,
-            sheet_axis=output.sheet_axis,
-            use_gpu=output.use_gpu,
-            on_plane=_on_plane if loop is not None else None,
-            stdout=io.StringIO(),
-        )
+        try:
+            resample_pass(
+                pass_dir,
+                source_dir=sensor_dir,
+                output=pass_dir,
+                output_frame="stage" if output.deskew else "camera",
+                sheet_angle_deg=output.sheet_angle_deg,
+                sheet_axis=output.sheet_axis,
+                use_gpu=output.use_gpu,
+                on_plane=_on_plane if loop is not None else None,
+                stdout=io.StringIO(),
+            )
+        except BaseException:
+            for orig_src, moved_dst in moved_pairs:
+                if moved_dst.exists() and not orig_src.exists():
+                    with suppress(Exception):
+                        shutil.move(str(moved_dst), str(orig_src))
+            raise
         if not output.keep_sensor_stream:
             shutil.rmtree(sensor_dir, ignore_errors=True)
 
@@ -3748,11 +4245,8 @@ class Instrument:
         if missing := sorted(set(camera_ids) - set(free.max_frames)):
             raise RuntimeError(f"the free-run plan has no frame bound for cameras {missing}")
         cameras = {camera_id: self._hal.cameras[camera_id] for camera_id in camera_ids}
-        followers = camera_ids[1:] if scan.camera_sync == "camera_1_leads" else []
-        exposure_s = {
-            camera_id: float(await camera.props.get_value("exposure_time_ms")) / 1000
-            for camera_id, camera in cameras.items()
-        }
+        exposures = await asyncio.gather(*(camera.props.get_value("exposure_time_ms") for camera in cameras.values()))
+        exposure_s = {camera_id: float(exp) / 1000 for camera_id, exp in zip(cameras, exposures, strict=True)}
         direction: Literal[1, -1] = 1 if planned.end >= planned.start else -1
         await _sync_camera_scan_direction(cameras, direction)
         start = (
@@ -3782,19 +4276,15 @@ class Instrument:
             )
         )
         progress.gates_held = True
-        await generator.load(
-            held_gate_signals(profile.sync[scan.generator], gates=set(profile.lasers), keep=set(followers))
-        )
+        await generator.load(held_gate_signals(profile.sync[scan.generator], gates=set(profile.lasers)))
         await _gather_hardware(*(ch.enable_laser_output() for ch in self._profile_lasers(profile)))
-        await _gather_hardware(*(cameras[cid].begin_batch(free.max_frames[cid], TriggerMode.ON) for cid in followers))
         # A DI TTL comes from the generator's encoder divider, which plays one held cycle per TTL.
         pacing: dict[str, Any] = {}
-        if scan.ttl_line is not None and not followers:
+        if scan.ttl_line is not None:
             pacing = await generator.start_paced(free.ttl_division)
         else:
             await generator.start()
-        leaders = [camera_id for camera_id in camera_ids if camera_id not in followers]
-        await _gather_hardware(*(cameras[cid].begin_batch(free.max_frames[cid], TriggerMode.OFF) for cid in leaders))
+        await _gather_hardware(*(cameras[cid].begin_batch(free.max_frames[cid], TriggerMode.OFF) for cid in camera_ids))
         await recorder.mark_motion()
         progress.moving = True
         await axis.start_continuous_scan(planned.end)
@@ -3803,7 +4293,7 @@ class Instrument:
         except Exception as capture_error:
             await _disable_lasers_and_halt(self._all_lasers(), axis, halt=True)
             try:
-                recording, numbers, _, _ = await self._end_free_run(cameras, followers, axis, recorder, progress)
+                recording, numbers, _, _ = await self._end_free_run(cameras, axis, recorder, progress)
                 outputs = await self._free_run_outputs(volume, planned, free, recording, numbers, camera_channels)
                 report = {"error": _error_text(capture_error), "prepared": prepared, "pacing": pacing}
                 await self._write_free_run(manifest, subpath, outputs, report, name="scan_failure.json")
@@ -3811,9 +4301,7 @@ class Instrument:
                 logger.exception("Could not save free-run scan failure diagnostics; teardown retries cleanup")
             raise
 
-        recording, numbers, rest_warnings, stop_errors = await self._end_free_run(
-            cameras, followers, axis, recorder, progress
-        )
+        recording, numbers, rest_warnings, stop_errors = await self._end_free_run(cameras, axis, recorder, progress)
         outputs = await self._free_run_outputs(volume, planned, free, recording, numbers, camera_channels)
         if stop_errors:
             report = {"error": "; ".join(map(_error_text, stop_errors)), "prepared": prepared, "pacing": pacing}
@@ -3926,27 +4414,19 @@ class Instrument:
     async def _end_free_run(
         self,
         cameras: Mapping[str, CameraHandle],
-        followers: Sequence[str],
         axis: ContinuousAxisHandle,
         recorder: PositionRecorderHandle,
         progress: "_PassProgress",
     ) -> tuple[FreeRunRecording, dict[str, FrameNumbers], list[str], list[Exception]]:
-        """Stop the cameras, inhibit light, return the gates to rest, and collect the recording.
-
-        Followers stop before the leader so none waits for a trigger that never comes. A camera that fails to
-        stop does not end the shutdown: light is still inhibited and the recording still collected, so the
-        caller can save the pass's time-tags before raising the returned stop errors.
-        """
-        leaders = [camera_id for camera_id in cameras if camera_id not in followers]
-        stop_errors: list[Exception] = []
-        for group in (list(followers), leaders):
-            try:
-                await _gather_hardware(*(cameras[camera_id].stop_batch() for camera_id in group))
-                await self._await_cameras_done([cameras[camera_id] for camera_id in group])
-            except Exception as error:
-                stop_errors.append(error)
-        # Inhibit emission before potentially waiting for serial retries while closing the window.
+        """Inhibit light, stop the cameras, return the gates to rest, and collect the recording."""
+        # Inhibit laser emission immediately before waiting up to 15 s for cameras to drain.
         await self._inhibit_laser_outputs()
+        stop_errors: list[Exception] = []
+        try:
+            await _gather_hardware(*(camera.stop_batch() for camera in cameras.values()))
+            await self._await_cameras_done(list(cameras.values()))
+        except Exception as error:
+            stop_errors.append(error)
         await axis.disarm_scan_window()
         await self._stop_signal_generators()
         rest_warnings = await self._rest_scan_generator()
@@ -3957,12 +4437,18 @@ class Instrument:
         return recording, numbers, rest_warnings, stop_errors
 
     async def _await_cameras_done(self, cameras: Sequence[CameraHandle]) -> None:
-        """Wait until every camera's batch has ended; a camera whose capture failed has ended too."""
+        """Wait until every camera's batch has ended, raising any camera capture failure."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _FREE_RUN_STOP_TIMEOUT_S
         while True:
             states = await asyncio.gather(*(camera.capture_state() for camera in cameras), return_exceptions=True)
             if all(state is CaptureState.DONE or isinstance(state, BaseException) for state in states):
+                if errors := [
+                    state if isinstance(state, Exception) else RuntimeError(str(state))
+                    for state in states
+                    if isinstance(state, BaseException)
+                ]:
+                    raise errors[0] if len(errors) == 1 else ExceptionGroup("camera capture failed", errors)
                 return
             if loop.time() > deadline:
                 raise TimeoutError(f"free-running cameras did not stop within {_FREE_RUN_STOP_TIMEOUT_S:g} s")
@@ -4017,12 +4503,13 @@ class Instrument:
         camera_channels: Mapping[str, str],
     ) -> FreeRunOutputs:
         scan = self._continuous_scan()
-        exposure_s: dict[str, float] = {}
-        calibration: dict[str, dict[str, Any]] = {}
-        for camera_id in camera_channels:
-            camera = self._hal.cameras[camera_id]
-            exposure_s[camera_id] = float(await camera.props.get_value("exposure_time_ms")) / 1000
-            calibration[camera_id] = await _nominal_calibration(camera)
+        cam_ids = list(camera_channels)
+        exposures, calibrations = await asyncio.gather(
+            asyncio.gather(*(self._hal.cameras[cid].props.get_value("exposure_time_ms") for cid in cam_ids)),
+            asyncio.gather(*(_nominal_calibration(self._hal.cameras[cid]) for cid in cam_ids)),
+        )
+        exposure_s = {cid: float(exp) / 1000 for cid, exp in zip(cam_ids, exposures, strict=True)}
+        calibration = dict(zip(cam_ids, calibrations, strict=True))
         return free_run_outputs(
             recording,
             numbers,
@@ -4035,6 +4522,7 @@ class Instrument:
                 ttl_source="di" if scan.ttl_line is not None else "virtual",
                 sync=scan.camera_sync,
                 output_frame="stage",
+                save_2d_image=volume.save_2d_image,
             ),
             channels=camera_channels,
             exposure_s=exposure_s,

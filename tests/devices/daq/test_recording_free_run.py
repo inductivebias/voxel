@@ -119,6 +119,20 @@ def test_free_run_tracker_reads_di_ttls_and_compares_them_with_virtual_ttls():
     assert recording.readback["ttl_vs_virtual"]["compared"] == PLANES + 1
 
 
+def test_free_run_tracker_handles_uint8_line7_bitmask_without_int8_overflow():
+    positions = _trace()
+    virtual = _track(positions).result({}).virtual_ttl_s
+    level = np.zeros(len(positions), dtype=np.uint8)
+    delay = 2
+    for sample in np.rint(np.asarray(virtual) * RATE_HZ).astype(int):
+        level[sample + delay : sample + delay + 2] = 0x80  # port0/line7 bitmask overflows signed int8 to -128
+
+    recording = _track(positions, request=_arm(ttl_line="port0/line7"), lines={"port0/line7": level}).result({})
+
+    assert recording.ttl_s == pytest.approx(np.asarray(virtual) + delay / RATE_HZ)
+    assert recording.readback["ttl_vs_virtual"]["compared"] == PLANES + 1
+
+
 def test_free_run_tracker_keeps_every_exposure_and_bounds_memory():
     positions = _trace()
     exposures = np.arange(10, len(positions), 100)
@@ -266,6 +280,29 @@ def test_reconcile_edges_recovers_from_fast_startup_burst_to_steady_period():
         "faster camera startup interval" in note and "dt=1.260 ms" in note and "steady=1.850 ms" in note
         for note in notes
     )
+
+
+def test_reconcile_edges_preserves_half_period_startup_burst():
+    period = 0.002
+    burst = [0.0, 0.001, 0.002, 0.003]
+    steady = [0.003 + period * k for k in range(1, 10)]
+    recorded = np.asarray(burst + steady)
+
+    edges, lost_from, notes = reconcile_edges(recorded)
+
+    assert lost_from is None
+    assert edges.tolist() == pytest.approx(recorded.tolist())
+    assert any("faster camera startup interval" in note for note in notes)
+
+
+def test_reconcile_edges_rejects_spurious_glitch_at_first_interval():
+    recorded = np.asarray([0.0, 0.1, 2.0, 4.0, 6.0, 8.0])
+
+    edges, lost_from, notes = reconcile_edges(recorded)
+
+    assert lost_from is None
+    assert edges.tolist() == pytest.approx([0.0, 2.0, 4.0, 6.0, 8.0])
+    assert any("spurious edge" in note for note in notes)
 
 
 def test_simulated_recorder_free_run_pass_records_exposures_ttls_and_trace():

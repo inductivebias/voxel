@@ -238,6 +238,7 @@ class PlannedVolume(RecordModel):
     scan_direction: Literal[1, -1] = 1
     acquire_dark_frames: bool = False
     dark_frame_count: int = Field(default=256, ge=1, le=4096)
+    save_2d_image: bool = True
 
     @model_validator(mode="after")
     def _check_z_range(self) -> Self:

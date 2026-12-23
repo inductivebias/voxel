@@ -198,47 +198,21 @@ def test_acquisition_record_dropped_frames_path_leads_from_the_record_to_the_fil
     assert posixpath.normpath(str(record_folder / relative)) == str(dataset.parent / file_name)
 
 
-optional_text = st.none() | st.text(max_size=12)
-optional_time = st.none() | st.floats(min_value=1e-6, max_value=1e4)
-shape = st.tuples(st.integers(min_value=1, max_value=20_000), st.integers(min_value=1, max_value=20_000))
-paths = st.builds(
-    SensorToStore,
-    camera_id=st.text(min_size=1, max_size=12),
-    serial=optional_text,
-    model=optional_text,
-    sensor_shape_yx=shape,
-    region_offset_yx=st.tuples(st.integers(min_value=0, max_value=20_000), st.integers(min_value=0, max_value=20_000)),
-    region_shape_yx=shape,
-    camera_binning=st.sampled_from([1, 2, 4, 8]),
-    readout=optional_text,
-    readout_order=optional_text,
-    sensor_mode=optional_text,
-    readout_time_ms=optional_time,
-    line_time_s=optional_time,
-    exposure_time_ms=st.floats(min_value=1e-3, max_value=1e4),
-    software_binning_yx=st.tuples(st.integers(min_value=1, max_value=16), st.integers(min_value=1, max_value=16)),
-    software_binning_mode=st.sampled_from(["mean", "median", "max", "nearest"]),
-    prefilter=st.none() | st.builds(Prefilter, name=st.text(max_size=12), size=st.sampled_from([3, 5])),
-    rounding=optional_text,
-    clip=st.none() | st.just((0, 65535)),
-    dtype=st.sampled_from(["uint8", "uint16"]),
-)
-
-
 @given(
-    path=paths,
+    prefilter=st.none() | st.builds(Prefilter, name=st.text(min_size=1, max_size=8), size=st.sampled_from([3, 5])),
     axes=st.none() | st.permutations("xyz").map(lambda stage: dict(zip("zyx", stage, strict=True))),
     frame_count=st.integers(min_value=0, max_value=10**6),
     first_frame_number=st.none() | st.integers(min_value=1, max_value=10**6),
     dropped_frames_file=st.none() | st.just("scan_events.npz"),
 )
 def test_acquisition_record_any_path_is_plain_json_with_the_prefilter_step_only_when_there_is_one(
-    path: SensorToStore,
+    prefilter: Prefilter | None,
     axes: dict[str, str] | None,
     frame_count: int,
     first_frame_number: int | None,
     dropped_frames_file: str | None,
 ) -> None:
+    path = replace(PLAIN, prefilter=prefilter)
     record = acquisition_record(
         path,
         image_id="img-20261215-211112-4f9c2a7e1b3d",

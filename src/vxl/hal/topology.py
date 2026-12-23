@@ -194,10 +194,9 @@ class ContinuousScan(FrozenModel):
         description="Recorder DI line carrying the divided-encoder stage TTL in free-run mode; "
         "None records encoder-derived (virtual) TTLs only",
     )
-    camera_sync: Literal["independent", "camera_1_leads"] = Field(
+    camera_sync: Literal["independent"] = Field(
         default="independent",
-        description="Free-run camera timing: each camera on its own timer, or camera 1's exposure output "
-        "triggering the others",
+        description="Free-run camera timing: each camera runs on its own timer",
     )
     stop_on_frame_drop: bool = Field(
         default=False, description="Free-run only: fail the pass at the first dropped frame instead of recording it"
@@ -292,7 +291,7 @@ class HardwareTopology(RigConfig, frozen=True):
         if (scan := self.continuous_scan) is None:
             return []
         devices = self.device_uids
-        violations = [
+        return [
             Violation(
                 code="hal.continuous_scan.device_missing",
                 msg=f"Continuous scan {role} '{uid}' is not a configured device.",
@@ -301,19 +300,6 @@ class HardwareTopology(RigConfig, frozen=True):
             for role, uid in (("generator", scan.generator), ("recorder", scan.recorder))
             if uid not in devices
         ]
-        if scan.mode == "free_run" and scan.camera_sync == "camera_1_leads":
-            # An input-triggered generator cannot play a rest cycle after the pass, so the laser gate lines would
-            # stay at their held-high level with only the lasers' software disable between them and emission.
-            # Allow this once the rest levels can be written with a static output task.
-            violations.append(
-                Violation(
-                    code="hal.continuous_scan.camera_sync",
-                    msg="camera_1_leads is not available yet: after the pass the laser gate lines cannot be "
-                    "returned to rest.",
-                    loc=(*loc, "continuous_scan", "camera_sync"),
-                )
-            )
-        return violations
 
     def _stage_violations(self, loc: ViolationLoc) -> list[Violation]:
         devices = self.device_uids

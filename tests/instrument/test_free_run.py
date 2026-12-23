@@ -42,13 +42,13 @@ INFO = FreeRunPassInfo(
 CALIBRATION = {"delta_s": 0.0, "line_time_s": 1e-5, "readout_order": "top_down", "source": "nominal"}
 
 
-def test_held_gate_signals_hold_gates_high_keep_followers_and_rest_the_rest():
-    held = held_gate_signals(SIGNALS, gates={"laser_488"}, keep={"camera_2"})
+def test_held_gate_signals_hold_gates_high_and_rest_the_rest():
+    held = held_gate_signals(SIGNALS, gates={"laser_488"})
 
     arrays = held.arrays()
     assert np.all(arrays["laser_488"] == 4.0), "the gate is high on every sample, including the rest sample"
     assert np.all(arrays["camera_1"] == 0.0), "a free-running camera's trigger stays at rest"
-    assert np.array_equal(arrays["camera_2"], SIGNALS.arrays()["camera_2"]), "a follower keeps its trigger"
+    assert np.all(arrays["camera_2"] == 0.0), "every non-gate line stays at rest"
     timing = (held.sample_rate, held.duration, held.rest_time)
     assert timing == (SIGNALS.sample_rate, SIGNALS.duration, SIGNALS.rest_time)
 
@@ -118,6 +118,7 @@ def test_free_run_outputs_follow_the_contract():
         "di_ttl_count": 3,
         "sync": "independent",
         "output_frame": "stage",
+        "save_2d_image": True,
         "cameras": {
             "camera_1": {
                 "channel": "gfp",

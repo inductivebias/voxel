@@ -271,21 +271,13 @@ def test_acquisition_geometry_requires_calibrated_distinct_axes():
     assert origin.x + geometry.shear_xz * origin.z == 100
 
 
-@pytest.mark.parametrize(
-    ("mode", "camera_sync", "refused"),
-    [("free_run", "camera_1_leads", True), ("free_run", "independent", False), ("triggered", "camera_1_leads", False)],
-)
-def test_continuous_scan_refuses_free_run_camera_sync_until_gates_can_rest(
-    mode: str, camera_sync: str, refused: bool
-) -> None:
-    hal = _hal_config().model_copy(
-        update={
-            "continuous_scan": ContinuousScan.model_validate(
-                {"generator": "laser", "recorder": "camera", "mode": mode, "camera_sync": camera_sync}
-            )
-        }
+@pytest.mark.parametrize("mode", ["free_run", "triggered"])
+def test_continuous_scan_rejects_removed_camera_1_leads_sync_mode(mode: str) -> None:
+    with pytest.raises(ValidationError, match="independent"):
+        ContinuousScan.model_validate(
+            {"generator": "laser", "recorder": "camera", "mode": mode, "camera_sync": "camera_1_leads"}
+        )
+    scan = ContinuousScan.model_validate(
+        {"generator": "laser", "recorder": "camera", "mode": mode, "camera_sync": "independent"}
     )
-
-    codes = [violation.code for violation in hal.semantic_violations()]
-
-    assert ("hal.continuous_scan.camera_sync" in codes) is refused
+    assert scan.camera_sync == "independent"

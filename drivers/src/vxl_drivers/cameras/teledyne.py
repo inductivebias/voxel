@@ -428,6 +428,8 @@ class PyvcamDevice:
             if scan_dir_param is not None and camera.check_param(scan_dir_param)
             else {}
         )
+        self._last_readout_key: tuple[int, int] | None = None
+        self._last_readout_s: float | None = None
 
     @property
     def exposure_range_us(self) -> tuple[int, int]:
@@ -444,12 +446,17 @@ class PyvcamDevice:
         with self._lock:
             return int(self._camera.readout_port), int(self._camera.speed), int(self._camera.gain)
 
+    def _invalidate_readout_cache(self) -> None:
+        self._last_readout_key = None
+        self._last_readout_s = None
+
     def set_readout(self, port: int, speed: int, gain: int) -> None:
         # PyVCAM documents this exact order; legacy cameras can end up inconsistent otherwise.
         with self._lock:
             self._camera.readout_port = port
             self._camera.speed = speed
             self._camera.gain = gain
+            self._invalidate_readout_cache()
 
     def bit_depth_host(self) -> int:
         with self._lock:
@@ -462,6 +469,7 @@ class PyvcamDevice:
             self._camera.reset_rois()
             self._camera.set_roi(x, y, w, h)
             self._camera.binning = binning
+            self._invalidate_readout_cache()
 
     def set_exposure_us(self, exposure_us: int) -> None:
         with self._lock:
@@ -480,6 +488,7 @@ class PyvcamDevice:
     def set_expose_out_mode(self, mode: int) -> None:
         with self._lock:
             self._camera.exp_out_mode = mode
+            self._invalidate_readout_cache()
 
     def scan_direction(self) -> int:
         param_id = getattr(self._const, "PARAM_SCAN_DIRECTION", None)
@@ -494,6 +503,7 @@ class PyvcamDevice:
             return
         with self._lock:
             self._camera.set_param(param_id, direction)
+            self._invalidate_readout_cache()
 
     def temperature_c(self) -> float | None:
         with self._lock:
@@ -504,12 +514,23 @@ class PyvcamDevice:
             except Exception:
                 return None
 
+    def _query_readout_s(self, exposure_mode: int, out: int) -> float:
+        camera = self._camera
+        pvc = import_module("pyvcam.pvc")
+        pvc.setup_live(camera.handle, camera.rois, camera.exp_time, exposure_mode | out, 2, None)
+        readout = float(camera.readout_time) * 1e-6
+        if not math.isfinite(readout) or readout <= 0:
+            raise RuntimeError("PVCAM returned invalid readout timing")
+        self._last_readout_key = (exposure_mode, out)
+        self._last_readout_s = readout
+        return readout
+
     def acquisition_rate_limit(self, exposure_mode: int, exposure_us: int) -> float:
         """Refresh PVCAM's setup-dependent timing without starting sensor exposure."""
-        readout = self.readout_time_s(exposure_mode)
         with self._lock:
             camera = self._camera
             out = self.expose_out_mode()
+            readout = self._query_readout_s(exposure_mode, out)
             exposure = exposure_us * 1e-6
             # Kinetix First Row overlaps readout and exposure; other expose-out modes
             # are deliberately treated conservatively until their overlap is established.
@@ -527,14 +548,11 @@ class PyvcamDevice:
     def readout_time_s(self, exposure_mode: int) -> float:
         """Refresh PVCAM's setup-dependent sensor readout duration in seconds."""
         with self._lock:
-            camera = self._camera
             out = self.expose_out_mode()
-            pvc = import_module("pyvcam.pvc")
-            pvc.setup_live(camera.handle, camera.rois, camera.exp_time, exposure_mode | out, 2, None)
-            readout = float(camera.readout_time) * 1e-6
-            if not math.isfinite(readout) or readout <= 0:
-                raise RuntimeError("PVCAM returned invalid readout timing")
-            return readout
+            cached = getattr(self, "_last_readout_s", None)
+            if cached is not None and getattr(self, "_last_readout_key", None) == (exposure_mode, out):
+                return cached
+            return self._query_readout_s(exposure_mode, out)
 
     def start_live(self, buffer_frame_count: int) -> None:
         with self._lock:
@@ -929,6 +947,7 @@ class Kinetix(Camera):
             self._scan_direction = self._scan_directions[value]
             if not self._running:
                 self._device.set_scan_direction(self._scan_direction)
+                self._timing_queried = False
             else:
                 self._restart_needed = True
 

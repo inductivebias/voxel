@@ -1052,7 +1052,11 @@ def test_query_timing_sets_up_external_mode_without_starting(
         teledyne, "import_module", lambda _: SimpleNamespace(setup_live=lambda *args: calls.append(args))
     )
     assert device.acquisition_rate_limit(EDGE, 10000) == pytest.approx(1 / period)
-    assert calls == [(1, ["roi"], 10000, EDGE | out, 2, None)]
+    assert device.readout_time_s(EDGE) == pytest.approx(0.012)
+    assert calls == [(1, ["roi"], 10000, EDGE | out, 2, None)], "readout_time_s reuses cached setup_live result"
+    device._invalidate_readout_cache()
+    assert device.readout_time_s(EDGE) == pytest.approx(0.012)
+    assert len(calls) == 2
 
 
 def test_timing_limit_cached_and_invalidated_by_settings(
@@ -1075,6 +1079,9 @@ def test_timing_limit_cached_and_invalidated_by_settings(
     cam.binning = 2
     assert cam.acquisition_rate_limit_hz == 80
     assert len(calls) == 3
+    cam.scan_direction = "Up"
+    assert cam.acquisition_rate_limit_hz == 80
+    assert len(calls) == 4
 
 
 def test_sensor_readout_idle_camera_reports_its_mode_and_readout_time_but_not_while_acquiring(

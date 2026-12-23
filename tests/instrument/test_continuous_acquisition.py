@@ -1458,30 +1458,23 @@ async def test_nominal_calibration_software_binned_camera_gets_its_line_time_per
     assert calibration["sources"]["readout_order"] == "nominal", "top-down is assumed; the camera was not asked"
 
 
-class _FreeRunningCamera:
+class _FreeRunningCamera(_Writer):
     """Stands in for a free-running camera's writer: frames keep arriving until ``stop_batch``.
 
     ``delivered`` are the camera's frame numbers for the frames that reach the writer.
     """
 
     def __init__(self, root: Path, delivered: list[int]) -> None:
-        self._root = root
+        super().__init__(root)
         self.delivered = delivered
         self.opened_frames: list[int] = []
-        self.batches: list[tuple[int, TriggerMode]] = []
+        self.batches: list[tuple[int, TriggerMode]] = []  # type: ignore[assignment]
         self._stopped = False
-        self._closing = False
 
-    async def check_writable(self, _storage: StorageSpec) -> None:
-        return
-
-    async def open_stack(
-        self, *, storage: StorageSpec, subpath: PurePosixPath, num_frames: int, **_kwargs: object
-    ) -> LocalLocation:
-        self.opened_frames.append(num_frames)
-        self._closing = False
-        target = self._root / storage.path.as_posix() / f"{subpath.as_posix()}.ome.zarr"
-        return LocalLocation(role=LocationRole.DESTINATION, status=LocationStatus.WRITING, host="h", path=str(target))
+    async def open_stack(self, *, storage: StorageSpec, subpath: PurePosixPath, **_kwargs: object) -> LocalLocation:
+        if isinstance(num_frames := _kwargs.get("num_frames"), int):
+            self.opened_frames.append(num_frames)
+        return await super().open_stack(storage=storage, subpath=subpath, **_kwargs)
 
     async def begin_batch(self, num_frames: int, trigger_mode: TriggerMode = TriggerMode.ON) -> None:
         self.batches.append((num_frames, trigger_mode))
@@ -1503,12 +1496,6 @@ class _FreeRunningCamera:
 
     async def frame_numbers(self) -> FrameNumbers:
         return FrameNumbers(numbers=list(self.delivered), source="camera")
-
-    async def close_stack(self) -> None:
-        self._closing = True
-
-    async def release_writer(self) -> None:
-        return
 
 
 DELIVERED = [n for n in range(1, 26) if n not in (5, 9)]
@@ -1606,6 +1593,7 @@ async def test_free_run_pass_writes_every_frame_time_ttl_and_drop_per_the_contra
         "di_ttl_count": 3,
         "sync": "independent",
         "output_frame": "stage",
+        "save_2d_image": True,
     }
     camera = block["cameras"]["camera_1"]
     assert camera["channel"] == "gfp"
@@ -1800,6 +1788,47 @@ async def test_free_run_pass_saves_its_time_tags_when_a_camera_fails_to_stop(
     enabled = [await laser.props.get_value("is_output_enabled") for laser in instrument._hal.lasers.values()]
     assert not any(enabled), "laser output is inhibited after the failed stop"
     assert await instrument._hal.recorders["scan_recorder"].get_state() == "idle"
+
+
+@pytest.mark.parametrize("scan_options", [{"free_run": {}}], indirect=True)
+@pytest.mark.usefixtures("free_running_camera")
+async def test_free_run_inhibits_lasers_before_camera_stop_and_surfaces_capture_error(
+    opened_instrument: Instrument,
+    records: SQLiteRecords,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    instrument = opened_instrument
+    plan_free_run(instrument, monkeypatch)
+    await add_task(instrument)
+    order: list[str] = []
+    camera = instrument._hal.cameras["camera_1"]
+    orig_inhibit = instrument._inhibit_laser_outputs
+    orig_stop = camera.stop_batch
+
+    async def track_inhibit() -> None:
+        order.append("inhibit_lasers")
+        await orig_inhibit()
+
+    async def track_stop() -> None:
+        order.append("stop_batch")
+        await orig_stop()
+
+    async def fail_state() -> CaptureState:
+        raise RuntimeError("camera buffer overrun")
+
+    monkeypatch.setattr(instrument, "_inhibit_laser_outputs", track_inhibit)
+    monkeypatch.setattr(camera, "stop_batch", track_stop)
+    monkeypatch.setattr(camera, "capture_state", fail_state)
+
+    started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=20)
+
+    manifest = await records.acquisitions.get(started.id)
+    assert manifest.status is AcquisitionStatus.FAILED
+    assert order.index("inhibit_lasers") < order.index("stop_batch")
+    failure = json.loads((tmp_path / "data/run/volumes/000001/single_gfp/scan_failure.json").read_text())
+    assert "camera buffer overrun" in failure["error"]
 
 
 @pytest.mark.parametrize("scan_options", [{"free_run": {}}], indirect=True)

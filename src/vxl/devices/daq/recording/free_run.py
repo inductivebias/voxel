@@ -251,9 +251,10 @@ class FreeRunTracker:
         if self._ttl is not None and self._request.ttl_line is not None:
             if lines is None or self._request.ttl_line not in lines:
                 raise ValueError(f"TTL line '{self._request.ttl_line}' is missing from the block")
-            level = np.asarray(lines[self._request.ttl_line], dtype=np.int8)
-            if len(level) != n:
-                raise ValueError(f"TTL line block has {len(level)} samples; positions have {n}")
+            raw_line = np.asarray(lines[self._request.ttl_line])
+            if len(raw_line) != n:
+                raise ValueError(f"TTL line block has {len(raw_line)} samples; positions have {n}")
+            level = (raw_line != 0).astype(np.int8)
             previous_level = level[0] if self._ttl_level is None else self._ttl_level
             rises = np.flatnonzero(np.diff(level, prepend=previous_level) > 0)
             self._ttl.extend(start + rises)
@@ -429,23 +430,23 @@ def reconcile_edges(rise_s: ArrayLike) -> tuple[np.ndarray, int | None, list[str
     placed = [float(rise_s[0])]
     last = float(rise_s[0])
     seen_steady = False
+    in_startup_burst = False
     rate_transition_noted = False
     i = 1
     while i < len(rise_s):
         dt = float(rise_s[i] - last)
         ratio = dt / period
         if ratio < 1.0 - _PERIOD_TOLERANCE:
-            following = (rise_s[i + 1] - last) / period if i + 1 < len(rise_s) else None
-            if following is None or (abs(following - round(following)) <= _PERIOD_TOLERANCE and round(following) >= 1):
-                notes.append(f"ignored a spurious edge at {rise_s[i]:.6f} s")
-                i += 1
-                continue
+            matches_short = False
+            matches_steady = False
+            next_dt = 0.0
             if not seen_steady and i + 1 < len(rise_s) and dt > 0.0:
                 next_dt = float(rise_s[i + 1] - rise_s[i])
                 next_ratio = next_dt / period
                 matches_short = abs(next_dt / dt - 1.0) <= _PERIOD_TOLERANCE
                 matches_steady = abs(next_ratio - round(next_ratio)) <= _PERIOD_TOLERANCE and round(next_ratio) >= 1
-                if matches_short or matches_steady:
+                if matches_short or (in_startup_burst and matches_steady):
+                    in_startup_burst = True
                     if not rate_transition_noted:
                         notes.append(
                             f"accepted faster camera startup interval from {rise_s[i]:.6f} s "
@@ -457,6 +458,23 @@ def reconcile_edges(rise_s: ArrayLike) -> tuple[np.ndarray, int | None, list[str
                     last = float(rise_s[i])
                     i += 1
                     continue
+            following = (rise_s[i + 1] - last) / period if i + 1 < len(rise_s) else None
+            if following is None or (abs(following - round(following)) <= _PERIOD_TOLERANCE and round(following) >= 1):
+                notes.append(f"ignored a spurious edge at {rise_s[i]:.6f} s")
+                i += 1
+                continue
+            if not seen_steady and i + 1 < len(rise_s) and dt > 0.0 and matches_steady:
+                if not rate_transition_noted:
+                    notes.append(
+                        f"accepted faster camera startup interval from {rise_s[i]:.6f} s "
+                        f"(dt={dt * 1e3:.3f} ms, next_dt={next_dt * 1e3:.3f} ms, "
+                        f"steady={period * 1e3:.3f} ms, ratio={ratio:.2f})"
+                    )
+                    rate_transition_noted = True
+                placed.append(float(rise_s[i]))
+                last = float(rise_s[i])
+                i += 1
+                continue
             next_dt_str = f"{(rise_s[i + 1] - rise_s[i]) * 1e3:.3f} ms" if i + 1 < len(rise_s) else "n/a"
             notes.append(
                 f"cannot place edges from {rise_s[i]:.6f} s: interval {ratio:.2f} periods "
