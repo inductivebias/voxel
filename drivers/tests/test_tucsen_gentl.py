@@ -28,6 +28,8 @@ class FakeGenTL:
             tucsen_gentl._REG_OFFSET_X: struct.pack(">I", 0),
             tucsen_gentl._REG_OFFSET_Y: struct.pack(">I", 0),
             tucsen_gentl._REG_SENSOR_OP_MODE: struct.pack(">I", 0),
+            tucsen_gentl._REG_DYNAMIC: struct.pack(">I", 2),
+            tucsen_gentl._REG_ANALOG_GAIN: struct.pack(">I", 0),
             tucsen_gentl._REG_PIXEL_FORMAT: struct.pack(">I", 0x0105),
             tucsen_gentl._REG_BINNING: struct.pack(">I", 0),
             tucsen_gentl._REG_EXPOSURE_TIME: struct.pack(">I", 10_000),
@@ -270,5 +272,39 @@ def test_roi_cropping(monkeypatch: pytest.MonkeyPatch) -> None:
         # Soft DeviceReset writes 0 to 0x021290
         cam.reset_device()
         assert struct.unpack(">I", fake.regs[tucsen_gentl._REG_DEVICE_RESET])[0] == 0
+    finally:
+        cam.close()
+
+
+def test_dynamic_mode_and_analog_gain(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeGenTL()
+    monkeypatch.setattr(tucsen_gentl, "_load_cti", lambda _path: fake)
+
+    cam = TucsenGenTLCamera("camera", buffer_count=2)
+    try:
+        # In MONO16 (Dynamic op_mode=0), dynamic_mode is writable and analog_gain is locked
+        assert cam.dynamic_mode == "HDR"
+        cam.dynamic_mode = "LowGain"
+        assert cam.dynamic_mode == "LowGain"
+        assert struct.unpack(">I", fake.regs[tucsen_gentl._REG_DYNAMIC])[0] == 1
+
+        # @enumerated ignores invalid options before reaching the setter
+        cam.dynamic_mode = "Bogus"
+        assert cam.dynamic_mode == "LowGain"
+
+        with pytest.raises(RuntimeError, match="analog_gain is locked"):
+            cam.analog_gain = "Gain2"
+
+        # Switching to MONO12 (Standard op_mode=1) unlocks analog_gain and locks dynamic_mode
+        cam.pixel_format = "MONO12"
+        cam.analog_gain = "Gain3"
+        assert cam.analog_gain == "Gain3"
+        assert struct.unpack(">I", fake.regs[tucsen_gentl._REG_ANALOG_GAIN])[0] == 3
+
+        cam.analog_gain = "Gain9"
+        assert cam.analog_gain == "Gain3"
+
+        with pytest.raises(RuntimeError, match="requires MONO16"):
+            cam.dynamic_mode = "HighGain"
     finally:
         cam.close()

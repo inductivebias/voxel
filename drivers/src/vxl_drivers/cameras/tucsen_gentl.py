@@ -54,6 +54,8 @@ _REG_ACQ_STOP = 0xA080
 _REG_WIDTH_MAX = 0xA078
 _REG_HEIGHT_MAX = 0xA07C
 _REG_SENSOR_OP_MODE = 0xA148
+_REG_DYNAMIC = 0xA144
+_REG_ANALOG_GAIN = 0xA170
 _REG_BINNING = 0xA184
 _REG_TRIGGER_MODE = 0xA200
 _REG_TRIGGER_EXP_TYPE = 0xA204
@@ -77,6 +79,22 @@ _HW_TO_SENSOR_OP_MODE: dict[int, str] = {
     3: "Speed",
     4: "SpeedBin2",
 }
+
+_DYNAMIC_MODE_TO_HW: dict[str, int] = {
+    "HighGain": 0,
+    "LowGain": 1,
+    "HDR": 2,
+}
+_HW_TO_DYNAMIC_MODE: dict[int, str] = {hw: mode for mode, hw in _DYNAMIC_MODE_TO_HW.items()}
+
+_ANALOG_GAIN_TO_HW: dict[str, int] = {
+    "Gain0": 0,
+    "Gain1": 1,
+    "Gain2": 2,
+    "Gain3": 3,
+    "Gain4": 4,
+}
+_HW_TO_ANALOG_GAIN: dict[int, str] = {hw: gain for gain, hw in _ANALOG_GAIN_TO_HW.items()}
 
 _ACQ_MODE_CONTINUOUS = 1
 _TRIGGER_MODE_FREE_RUNNING = 0
@@ -188,6 +206,8 @@ class TucsenGenTLCamera(Camera):
             self._apply_pixel_format("MONO16")
             self._pixel_format: PixelFormat = "MONO16"
             self._sensor_op_mode = self._reg.read_u32(_REG_SENSOR_OP_MODE)
+            self._dynamic_mode = _HW_TO_DYNAMIC_MODE.get(self._reg.read_u32(_REG_DYNAMIC), "HDR")
+            self._analog_gain = _HW_TO_ANALOG_GAIN.get(self._reg.read_u32(_REG_ANALOG_GAIN), "Gain0")
             self._max_frame_rate_hz = self._reg.read_f32(_REG_MAX_FRAME_RATE)
             self._sensor_size = IVec2D(
                 y=self._reg.read_u32(_REG_HEIGHT_MAX),
@@ -392,6 +412,52 @@ class TucsenGenTLCamera(Camera):
         self._sensor_op_mode = self._reg.read_u32(_REG_SENSOR_OP_MODE)
         return _HW_TO_SENSOR_OP_MODE.get(self._sensor_op_mode, f"Unknown({self._sensor_op_mode})")
 
+    @enumerated(options=["HighGain", "LowGain", "HDR"])
+    @describe(
+        label="Dynamic Gain Mode",
+        desc="Sensor Dynamic mode (well-capacity / dual-gain selection). Active in MONO16 (Dynamic) mode only.",
+    )
+    def dynamic_mode(self) -> str:
+        if self._ds is not None:
+            return self._dynamic_mode
+        hw = self._reg.read_u32(_REG_DYNAMIC)
+        self._dynamic_mode = _HW_TO_DYNAMIC_MODE.get(hw, "HDR")
+        return self._dynamic_mode
+
+    @dynamic_mode.setter
+    def dynamic_mode(self, mode: str) -> None:
+        if self._ds is not None:
+            raise RuntimeError("Stop preview/acquisition before changing dynamic_mode")
+        if mode not in _DYNAMIC_MODE_TO_HW:
+            raise ValueError(f"Unsupported dynamic_mode {mode!r}; expected one of {list(_DYNAMIC_MODE_TO_HW)}")
+        if self._reg.read_u32(_REG_SENSOR_OP_MODE) != 0:
+            raise RuntimeError("dynamic_mode requires MONO16 (Dynamic sensor operation mode)")
+        self._reg.write_u32(_REG_DYNAMIC, _DYNAMIC_MODE_TO_HW[mode])
+        self._dynamic_mode = mode
+
+    @enumerated(options=["Gain0", "Gain1", "Gain2", "Gain3", "Gain4"])
+    @describe(
+        label="Analog Gain",
+        desc="Sensor analog gain preset. Active in MONO12 (Standard) and MONO10/MONO8 (Speed) modes only.",
+    )
+    def analog_gain(self) -> str:
+        if self._ds is not None:
+            return self._analog_gain
+        hw = self._reg.read_u32(_REG_ANALOG_GAIN)
+        self._analog_gain = _HW_TO_ANALOG_GAIN.get(hw, "Gain0")
+        return self._analog_gain
+
+    @analog_gain.setter
+    def analog_gain(self, gain: str) -> None:
+        if self._ds is not None:
+            raise RuntimeError("Stop preview/acquisition before changing analog_gain")
+        if gain not in _ANALOG_GAIN_TO_HW:
+            raise ValueError(f"Unsupported analog_gain {gain!r}; expected one of {list(_ANALOG_GAIN_TO_HW)}")
+        if self._reg.read_u32(_REG_SENSOR_OP_MODE) == 0:
+            raise RuntimeError("analog_gain is locked in MONO16 (Dynamic) mode; use dynamic_mode instead")
+        self._reg.write_u32(_REG_ANALOG_GAIN, _ANALOG_GAIN_TO_HW[gain])
+        self._analog_gain = gain
+
     def _get_roi(self) -> SensorROI:
         if self._ds is not None:
             return self._roi
@@ -458,6 +524,10 @@ class TucsenGenTLCamera(Camera):
         # Set binning BEFORE pixel_format/SensorOperationMode so it cannot reset Speed mode back to Dynamic.
         self._reg.write_u32(_REG_BINNING, _BINNING_TO_HW[self.binning])
         self._apply_pixel_format(self.pixel_format)
+        if self._sensor_op_mode == 0:
+            self._reg.write_u32(_REG_DYNAMIC, _DYNAMIC_MODE_TO_HW[self._dynamic_mode])
+        else:
+            self._reg.write_u32(_REG_ANALOG_GAIN, _ANALOG_GAIN_TO_HW[self._analog_gain])
         self._reg.write_u32(_REG_ACQ_MODE, _ACQ_MODE_CONTINUOUS)
         self._reg.write_u32(_REG_TRIGGER_MODE, self._trigger_mode)
         self._reg.write_u32(_REG_TRIGGER_EXP_TYPE, _TRIGGER_EXP_TIMED)
