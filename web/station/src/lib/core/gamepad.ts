@@ -1,6 +1,6 @@
 /**
  * Xbox-style gamepad reading and stick-to-stage mapping (browser standard layout).
- * Left stick drives physical X/Y, right stick vertical drives Z, LB toggles arming, RB cycles speed, B halts.
+ * Left stick up/down drives physical X, left/right drives physical Y, right stick vertical drives Z, LB toggles arming, RB cycles speed, B halts.
  */
 import type { StageAxisLabels, StageOrientation } from './model/types';
 
@@ -54,8 +54,8 @@ export function jogVector(
   const scale = mag > DEAD_ZONE ? (curve(mag) / mag) * speedScale : 0;
   const rz = axes[3] ?? 0;
   const stick: readonly [number, number, number] = [
-    lx * scale,
     -ly * scale,
+    lx * scale,
     -Math.sign(rz) * curve(Math.abs(rz)) * speedScale
   ];
   const [ix, iy, iz] = resolveStickAxes(labels);
