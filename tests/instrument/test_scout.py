@@ -1,5 +1,6 @@
 """Unit tests for the continuous no-Zarr scout runner."""
 
+import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -229,3 +230,53 @@ def test_write_overview_omezarr_preserves_multi_z_planes_and_uint16(tmp_path: Pa
     assert arr.shape[1] == 2
     assert int(arr[0, 0].max()) == 400
     assert int(arr[0, 1].max()) == 1200
+
+
+@pytest.mark.asyncio
+async def test_run_continuous_scout_cancel_halts_x_mid_row_and_projects_sheet_axis() -> None:
+    cam = _FakeCamera()
+    stage = _FakeStage(cam)
+    laser = _FakeLaser()
+    halted: list[float] = []
+    cancel_event = asyncio.Event()
+
+    async def _slow_move_abs(pos: float, *, wait: bool = True) -> None:
+        del wait
+        # Simulate a slow X sweep across the 80 mm row and fire cancel_event mid-row once active
+        if abs(pos - stage.x.pos) > 50000.0:
+            stage.x.pos = float(stage.x.pos + 5000.0)
+            await cam.preview_frames.emit(np.full((12, 20), 500, dtype=np.uint16))
+            await asyncio.sleep(0.02)
+            cancel_event.set()
+            await asyncio.sleep(5.0)
+        stage.x.pos = float(pos)
+
+    async def _halt() -> None:
+        halted.append(stage.x.pos)
+
+    stage.x.move_abs = _slow_move_abs  # type: ignore[method-assign]
+    stage.x.halt = _halt  # type: ignore[attr-defined]
+
+    strip_profiles: list[tuple[float, float, float, np.ndarray]] = []
+    cfg = ScoutConfig(
+        x_range_um=(20000.0, 100000.0),
+        y_range_um=(20000.0, 24000.0),
+        y_step_um=4000.0,
+        z_positions_um=(16000.0,),
+        z_probe_points=0,
+        sheet_axis="x",
+    )
+    t0 = asyncio.get_running_loop().time()
+    await run_continuous_scout(
+        stage=stage,
+        camera=cam,
+        lasers=[laser],
+        cfg=cfg,
+        cancel_event=cancel_event,
+        strip_profiles_out=strip_profiles,
+    )
+    elapsed = asyncio.get_running_loop().time() - t0
+    assert elapsed < 1.0, "cancel_event must halt mid-row instead of waiting 5s for move_abs"
+    assert len(halted) == 1
+    assert len(strip_profiles) >= 1
+    assert strip_profiles[0][3].shape == (12,)

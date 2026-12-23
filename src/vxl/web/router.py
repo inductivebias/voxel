@@ -1032,7 +1032,7 @@ class _ScoutRequest(BaseModel):
     y_step_um: float = 4000.0
     edge_band_um: float = 2000.0
     z_positions_um: list[float] | None = None
-    z_probe_points: int | None = None
+    z_probe_points: int = 0
     z_probe_span_um: float | None = None
     speed_um_s: float = 5000.0
     acceleration_um_s2: float = 2500.0
@@ -1072,7 +1072,7 @@ async def start_scout(
         y_step_um=req.y_step_um,
         edge_band_um=req.edge_band_um,
         z_positions_um=tuple(float(z) for z in req.z_positions_um) if req.z_positions_um else (),
-        z_probe_points=req.z_probe_points if req.z_probe_points is not None else 9,
+        z_probe_points=req.z_probe_points,
         z_probe_span_um=req.z_probe_span_um if req.z_probe_span_um is not None else 2000.0,
         speed_um_s=req.speed_um_s,
         acceleration_um_s2=req.acceleration_um_s2,

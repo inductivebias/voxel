@@ -964,7 +964,9 @@ class Instrument:
         plan = self._store.value.plan
         existing = next((t for t in plan if t.id == task_id), plan[0] if plan else None)
         profile = existing.profiles[0] if existing and existing.profiles else self._active_profile_id.value
-        spacing, dwell, y_pitch = default_spacing, default_dwell, default_y_pitch
+        fov_bounds = list(self.profile_fovs.value.get(profile, {}).values())
+        fov_y_pitch = min(b.height for b in fov_bounds) * 0.9 if fov_bounds else default_y_pitch
+        spacing, dwell, y_pitch = default_spacing, default_dwell, fov_y_pitch
         if existing is not None and existing.scan is not None:
             spacing = float(existing.scan.spacing)
             if existing.scan.dwell_time_ms is not None:
@@ -1092,6 +1094,22 @@ class Instrument:
             ev.set()
         return self.scout_status()
 
+    async def _camera_y_fov_um(self, camera_id: str, camera: Any) -> float | None:
+        """Resolve specimen-space stage-Y FOV in µm for ``camera_id`` from ``frame_area_um`` and topology."""
+        path = self._hal.topology.detection.get(camera_id)
+        if path is None or not hasattr(camera, "frame_area_um"):
+            return None
+        sheet_axis, cos_theta = self._sheet_projection_params()
+        with suppress(Exception):
+            area = await camera.frame_area_um.get()
+            w, h = float(area.x / path.magnification), float(area.y / path.magnification)
+            w, h = (h * cos_theta, w) if sheet_axis == "y" else (w * cos_theta, h)
+            if path.rotation_deg % 180 != 0:
+                w, h = h, w
+            if h > 0:
+                return h
+        return None
+
     @asynccontextmanager
     async def _scout_hardware_session(
         self,
@@ -1101,7 +1119,7 @@ class Instrument:
         laser_power_mw: float | None,
         exposure_ms: float | None,
         prelocked: bool,
-    ) -> AsyncIterator[tuple[ProfileConfig, Any, list[Illumination]]]:
+    ) -> AsyncIterator[tuple[ProfileConfig, str, Any, list[Illumination]]]:
         """Acquire capture ownership, configure scout camera/lasers, and restore settings on exit."""
         if not prelocked:
             self._require_connected_hardware()
@@ -1148,7 +1166,7 @@ class Instrument:
                             prev_powers.append((ch.laser, float(old_p)))
                         await ch.laser.props.set(source_power_setpoint_mw=float(laser_power_mw))
             async with self._continuous_laser_gates(profile, [ch.uid for ch in lasers]):
-                yield profile, camera, lasers
+                yield profile, camera_id, camera, lasers
         finally:
             with suppress(Exception):
                 await self._inhibit_laser_outputs()
@@ -1194,8 +1212,15 @@ class Instrument:
             laser_power_mw=laser_power_mw,
             exposure_ms=exposure_ms,
             prelocked=_prelocked,
-        ) as (_profile, camera, lasers):
+        ) as (_profile, camera_id, camera, lasers):
             try:
+                sheet_axis: Literal["x", "y"] = self._store.value.output.sheet_axis or "y"
+                dyn_y_fov = await self._camera_y_fov_um(camera_id, camera)
+                cfg = replace(
+                    cfg,
+                    sheet_axis=sheet_axis,
+                    y_fov_um=dyn_y_fov if dyn_y_fov is not None else cfg.y_fov_um,
+                )
                 if resolve_z_if_empty or not cfg.z_positions_um:
                     cfg = replace(cfg, z_positions_um=(float(await self._hal.stage.z.get_position()),))
                 strip_profiles: list[Any] = []

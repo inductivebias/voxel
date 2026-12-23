@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -15,6 +15,7 @@ from vxl.instrument.overview import (
     active_lasers,
     clamp_axis_span,
     decode_frame,
+    move_abs_cancellable,
     poll_axis_trace,
     preview_subscriptions,
     saved_stage_motion,
@@ -52,6 +53,7 @@ class ScoutConfig:
     min_delta: float = 3.0
     min_run_length: int = 2
     y_fov_um: float = 624.0
+    sheet_axis: Literal["x", "y"] = "y"
     x_step_um: float = 200.0
     y_pixel_um: float | None = None
 
@@ -223,7 +225,8 @@ async def run_continuous_scout(  # noqa: C901, PLR0915
             return
         arr = decode_frame(frame)
         stat = summarize_scout_frame(arr, x_um=0.0, y_um=0.0, z_um=0.0)
-        prof = np.max(arr, axis=0).astype(np.float32) if (active_mode == "xy" and arr.ndim == 2) else None
+        proj_axis = 0 if cfg.sheet_axis == "y" else 1
+        prof = np.max(arr, axis=proj_axis).astype(np.float32) if (active_mode == "xy" and arr.ndim == 2) else None
         row_items.append((time.monotonic(), stat, prof))
 
     def _cancelled() -> bool:
@@ -248,8 +251,12 @@ async def run_continuous_scout(  # noqa: C901, PLR0915
         cur_x = await stage.x.get_position() if hasattr(stage.x, "get_position") else px0
         start_x, end_x = (px0, px1) if abs(cur_x - px0) <= abs(cur_x - px1) else (px1, px0)
         await asyncio.gather(
-            stage.y.move_abs(y_um, wait=True), stage.x.move_abs(start_x, wait=True), stage.z.move_abs(z_um, wait=True)
+            move_abs_cancellable(stage.y, y_um, cancel_event),
+            move_abs_cancellable(stage.x, start_x, cancel_event),
+            move_abs_cancellable(stage.z, z_um, cancel_event),
         )
+        if _cancelled():
+            return []
         row_items.clear()
         live_idx = 0
 
@@ -268,13 +275,14 @@ async def run_continuous_scout(  # noqa: C901, PLR0915
         )
         active_mode = "xy"
         try:
-            await stage.x.move_abs(end_x, wait=True)
+            await move_abs_cancellable(stage.x, end_x, cancel_event)
         finally:
             active_mode = None
             stop_poll.set()
             await poll_task
+        final_x = float(await stage.x.get_position()) if (_cancelled() and hasattr(stage.x, "get_position")) else end_x
         enc_t.append(time.monotonic())
-        enc_x.append(end_x)
+        enc_x.append(final_x)
 
         t0, span_t = enc_t[0], max(enc_t[-1] - enc_t[0], 1e-6)
         use_enc = len(enc_t) >= 4 and (enc_t[-2] > enc_t[0])
@@ -283,7 +291,7 @@ async def run_continuous_scout(  # noqa: C901, PLR0915
             x_um = (
                 float(np.interp(tf, enc_t, enc_x))
                 if use_enc
-                else start_x + max(0.0, min(1.0, (tf - t0) / span_t)) * (end_x - start_x)
+                else start_x + max(0.0, min(1.0, (tf - t0) / span_t)) * (final_x - start_x)
             )
             if x_lo <= x_um <= x_hi:
                 row_samples.append(_sample_at(stat, x_um, y_um, z_um))
@@ -298,21 +306,26 @@ async def run_continuous_scout(  # noqa: C901, PLR0915
     async def _sweep_z_at(px: float, py: float, z_a: float, z_b: float) -> list[ScoutSample]:
         nonlocal active_mode
         await asyncio.gather(
-            stage.y.move_abs(py, wait=True), stage.x.move_abs(px, wait=True), stage.z.move_abs(z_a, wait=True)
+            move_abs_cancellable(stage.y, py, cancel_event),
+            move_abs_cancellable(stage.x, px, cancel_event),
+            move_abs_cancellable(stage.z, z_a, cancel_event),
         )
+        if _cancelled():
+            return []
         row_items.clear()
         enc_t, enc_z = [time.monotonic()], [z_a]
         stop_poll = asyncio.Event()
         poll_task = asyncio.create_task(poll_axis_trace(stage.z, stop_poll, enc_t, enc_z))
         active_mode = "z"
         try:
-            await stage.z.move_abs(z_b, wait=True)
+            await move_abs_cancellable(stage.z, z_b, cancel_event)
         finally:
             active_mode = None
             stop_poll.set()
             await poll_task
+        final_z = float(await stage.z.get_position()) if (_cancelled() and hasattr(stage.z, "get_position")) else z_b
         enc_t.append(time.monotonic())
-        enc_z.append(z_b)
+        enc_z.append(final_z)
         z_samples = [_sample_at(stat, px, py, float(np.interp(tf, enc_t, enc_z))) for tf, stat, _ in row_items]
         samples.extend(z_samples)
         return z_samples
@@ -326,12 +339,12 @@ async def run_continuous_scout(  # noqa: C901, PLR0915
 
         seed_y = await stage.y.get_position() if hasattr(stage.y, "get_position") else fine_ys[0]
         z_planes = tuple(max(lower_z, min(upper_z, float(z))) for z in (cfg.z_positions_um or (16300.0,)))
-        await stage.z.move_abs(z_planes[0], wait=True)
+        await move_abs_cancellable(stage.z, z_planes[0], cancel_event)
         total_est = len(fine_ys) * len(z_planes)
 
         if not cfg.edge_follow:
             for z_um in z_planes:
-                await stage.z.move_abs(z_um, wait=True)
+                await move_abs_cancellable(stage.z, z_um, cancel_event)
                 for y_um in fine_ys:
                     await _sweep_span(y_um, z_um, x_lo, x_hi, total_est)
         else:

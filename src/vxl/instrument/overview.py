@@ -210,6 +210,33 @@ async def clamp_axis_span(
     return lo, hi
 
 
+async def move_abs_cancellable(axis: Any, pos: float, cancel_event: asyncio.Event | None) -> None:
+    """Move ``axis`` to ``pos``, calling ``axis.halt()`` immediately if ``cancel_event`` fires mid-move."""
+    if cancel_event is None:
+        await axis.move_abs(pos, wait=True)
+        return
+    if cancel_event.is_set():
+        return
+    move_task = asyncio.create_task(axis.move_abs(pos, wait=True))
+    wait_cancel = asyncio.create_task(cancel_event.wait())
+    try:
+        await asyncio.wait({move_task, wait_cancel}, return_when=asyncio.FIRST_COMPLETED)
+        if cancel_event.is_set() and not move_task.done():
+            if hasattr(axis, "halt"):
+                with contextlib.suppress(Exception):
+                    await axis.halt()
+            move_task.cancel()
+            with contextlib.suppress(BaseException):
+                await move_task
+        else:
+            await move_task
+    finally:
+        if not wait_cancel.done():
+            wait_cancel.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await wait_cancel
+
+
 def write_ome_zarr_4d(
     grid: np.ndarray,
     *,
@@ -750,7 +777,7 @@ async def run_overview_pass(  # noqa: C901, PLR0915
         await stack.enter_async_context(active_lasers(lasers))
 
         try:
-            await stage.z.move_abs(cfg.z_um, wait=True)
+            await move_abs_cancellable(stage.z, cfg.z_um, cancel_event)
             total = len(cfg.y_positions_um)
             for idx, y_um in enumerate(cfg.y_positions_um, start=1):
                 if cancel_event is not None and cancel_event.is_set():
@@ -761,7 +788,12 @@ async def run_overview_pass(  # noqa: C901, PLR0915
                 await set_axis_motion(
                     stage.x, speed=prev_x.speed, acceleration=prev_x.acceleration, ramptime_ms=prev_x.ramptime_ms
                 )
-                await asyncio.gather(stage.y.move_abs(y_um, wait=True), stage.x.move_abs(start_x, wait=True))
+                await asyncio.gather(
+                    move_abs_cancellable(stage.y, y_um, cancel_event),
+                    move_abs_cancellable(stage.x, start_x, cancel_event),
+                )
+                if cancel_event is not None and cancel_event.is_set():
+                    break
                 await set_axis_motion(
                     stage.x, speed=cfg.speed_um_s, acceleration=cfg.acceleration_um_s2, ramptime_ms=cfg.ramptime_ms
                 )
@@ -823,13 +855,18 @@ async def run_overview_pass(  # noqa: C901, PLR0915
                 )
                 active = True
                 try:
-                    await stage.x.move_abs(end_x, wait=True)
+                    await move_abs_cancellable(stage.x, end_x, cancel_event)
                 finally:
                     active = False
                     stop_poll.set()
                     await poll_task
+                final_x = (
+                    float(await stage.x.get_position())
+                    if (cancel_event is not None and cancel_event.is_set() and hasattr(stage.x, "get_position"))
+                    else end_x
+                )
                 enc_t.append(time.monotonic())
-                enc_x.append(end_x)
+                enc_x.append(final_x)
 
                 use_enc = len(enc_t) >= 4 and (enc_t[-2] > enc_t[0])
                 _flush_ready(enc_t[-1], final=True)
@@ -946,7 +983,7 @@ async def run_daq_overview_pass(  # noqa: C901, PLR0915
         await stack.enter_async_context(active_lasers(lasers))
 
         try:
-            await stage.z.move_abs(cfg.z_um, wait=True)
+            await move_abs_cancellable(stage.z, cfg.z_um, cancel_event)
             total = len(cfg.y_positions_um)
             for idx, y_um in enumerate(cfg.y_positions_um, start=1):
                 if cancel_event is not None and cancel_event.is_set():
@@ -957,7 +994,12 @@ async def run_daq_overview_pass(  # noqa: C901, PLR0915
                 await set_axis_motion(
                     stage.x, speed=prev_x.speed, acceleration=prev_x.acceleration, ramptime_ms=prev_x.ramptime_ms
                 )
-                await asyncio.gather(stage.y.move_abs(y_um, wait=True), stage.x.move_abs(start_x, wait=True))
+                await asyncio.gather(
+                    move_abs_cancellable(stage.y, y_um, cancel_event),
+                    move_abs_cancellable(stage.x, start_x, cancel_event),
+                )
+                if cancel_event is not None and cancel_event.is_set():
+                    break
 
                 dist = abs(end_x - start_x)
                 direction: Literal[1, -1] = 1 if end_x >= start_x else -1

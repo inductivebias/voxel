@@ -414,7 +414,7 @@ export class ScoutController {
       laser_id: this.laserId || null,
       laser_power_mw: this.powerMw > 0 ? this.powerMw : null,
       z_positions_um: zList,
-      z_probe_points: this.bracket3d ? 9 : null,
+      z_probe_points: this.bracket3d ? 9 : 0,
       z_probe_span_um: this.bracket3d ? 2000.0 : null
     };
     if (this.useCustomXy) {
