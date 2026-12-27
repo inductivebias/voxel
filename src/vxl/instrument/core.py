@@ -3573,6 +3573,7 @@ class Instrument:
             resample_pass(
                 pass_dir,
                 source_dir=sensor_dir,
+                discard_source=not output.keep_sensor_stream,
                 output=pass_dir,
                 output_frame="stage" if output.deskew else "camera",
                 sheet_angle_deg=output.sheet_angle_deg,

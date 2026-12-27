@@ -18,10 +18,10 @@ from ome_zarr_writer import (
 )
 from ome_zarr_writer.array.ts import TSArrayReader, TSArrayWriter
 from ome_zarr_writer.resample import SourceGeometry
-from vxl_records.tform import ACQUISITION_RECORD, RESAMPLE_RECORD, TFORM_TRACK_RECORD
+from vxl_records.tform import ACQUISITION_RECORD, RESAMPLE_RECORD, SOURCE_ACQUISITION_RECORD, TFORM_TRACK_RECORD
 
 from vxl.cli.main import run
-from vxl.cli.resample import AcquiredImage, load_free_run_pass, read_acquired_image
+from vxl.cli.resample import AcquiredImage, load_free_run_pass, read_acquired_image, resample_pass
 
 _S1_IMAGE_ID = "img-20260305-010506-0123456789ab"
 _ACQUISITION_ID = "acq-20260305-010203-0f1e2d3c4b5a"
@@ -256,7 +256,8 @@ def test_read_acquired_image_store_without_a_record_returns_none(tmp_path: Path)
 def test_read_acquired_image_record_naming_only_an_image_returns_its_id(tmp_path: Path) -> None:
     _write_acquisition_record(tmp_path, json.dumps({"image_id": _S1_IMAGE_ID}))
 
-    assert read_acquired_image(tmp_path / "green.ome.zarr") == AcquiredImage(_S1_IMAGE_ID, None, None)
+    content = {"image_id": _S1_IMAGE_ID}
+    assert read_acquired_image(tmp_path / "green.ome.zarr") == AcquiredImage(_S1_IMAGE_ID, None, None, content)
 
 
 @pytest.mark.parametrize(
@@ -273,7 +274,9 @@ def test_read_acquired_image_names_stage_axes_only_when_all_three_are_recorded(
     content = {"image_id": _S1_IMAGE_ID, "acquisition_id": _ACQUISITION_ID, "image_axes_to_stage": written}
     _write_acquisition_record(tmp_path, json.dumps(content))
 
-    assert read_acquired_image(tmp_path / "green.ome.zarr") == AcquiredImage(_S1_IMAGE_ID, _ACQUISITION_ID, expected)
+    assert read_acquired_image(tmp_path / "green.ome.zarr") == AcquiredImage(
+        _S1_IMAGE_ID, _ACQUISITION_ID, expected, content
+    )
 
 
 @pytest.mark.parametrize("content", ['{"image_id": "img-2026', "[]", '{"schema_version": "0.1"}', '{"image_id": null}'])
@@ -282,6 +285,66 @@ def test_read_acquired_image_record_without_a_readable_image_id_raises(tmp_path:
 
     with pytest.raises(ValueError, match=r"acquisition\.json"):
         read_acquired_image(tmp_path / "green.ome.zarr")
+
+
+@pytest.mark.parametrize("discard_source", [False, True])
+def test_resample_pass_keeps_the_acquired_record_inside_c1_whether_or_not_the_frames_are_kept(
+    tmp_path: Path, discard_source: bool
+) -> None:
+    pass_dir = _make_pass(tmp_path / "pass")
+    acquired = {
+        "image_id": _S1_IMAGE_ID,
+        "acquisition_id": _ACQUISITION_ID,
+        "camera": {"id": "camera_1"},
+        "steps": [
+            {"kind": "camera_mode", "exposure_time_ms": 1.6},
+            {"kind": "frames_to_planes", "frame_count": 3, "dropped_frames_in": "../../../scan_events.npz"},
+        ],
+    }
+    _write_acquisition_record(pass_dir, json.dumps(acquired))
+    # As the instrument does before resampling in place: the acquired dataset moves one folder down, which
+    # leaves the path its own record holds pointing at nothing.
+    sensor_dir = pass_dir / "sensor-stream"
+    sensor_dir.mkdir()
+    (pass_dir / "green.ome.zarr").rename(sensor_dir / "green.ome.zarr")
+
+    resample_pass(pass_dir, source_dir=sensor_dir, output=pass_dir, discard_source=discard_source, stdout=io.StringIO())
+
+    assert (sensor_dir / "green.ome.zarr").exists() is not discard_source
+    record_dir = pass_dir / "green.ome.zarr" / RESAMPLE_RECORD.parent
+    record = json.loads((record_dir / RESAMPLE_RECORD.name).read_text())
+    assert record["input_image_id"] == _S1_IMAGE_ID
+    assert record["source"] == (None if discard_source else "../../../sensor-stream/green.ome.zarr")
+    assert json.loads((pass_dir / "green.resample.json").read_text())["source"] == (
+        None if discard_source else str(sensor_dir / "green.ome.zarr")
+    )
+    kept = json.loads((record_dir / record["source_record"]).read_text())
+    assert record_dir / record["source_record"] == pass_dir / "green.ome.zarr" / SOURCE_ACQUISITION_RECORD
+    dropped_frames_in = kept["steps"][1].pop("dropped_frames_in")
+    assert (record_dir / dropped_frames_in).resolve() == (pass_dir / "scan_events.npz").resolve()
+    del acquired["steps"][1]["dropped_frames_in"]
+    assert kept == acquired, "everything else is the acquired dataset's record, unchanged"
+
+
+def test_resample_pass_camera_that_fails_leaves_every_acquired_dataset_in_place(tmp_path: Path) -> None:
+    pass_dir = _make_pass(tmp_path / "pass", channels={"cam_a": "green", "cam_b": "red"}, pictures=False)
+    (pass_dir / "red.ome.zarr" / "zarr.json").unlink()
+
+    with pytest.raises(Exception):  # noqa: B017, PT011 - any failure of the second camera
+        resample_pass(pass_dir, discard_source=True, stdout=io.StringIO())
+
+    assert (pass_dir / "green.ome.zarr").is_dir(), "the camera resampled before the failure keeps its frames"
+    assert (pass_dir / "red.ome.zarr").is_dir()
+
+
+def test_resample_command_pass_without_an_acquisition_record_names_no_source_record(tmp_path: Path) -> None:
+    pass_dir = _make_pass(tmp_path / "pass")
+    status, _, _ = _run_cli(pass_dir)
+
+    assert status == 0
+    c1 = pass_dir / "resampled" / "green.ome.zarr"
+    assert json.loads((c1 / RESAMPLE_RECORD).read_text())["source_record"] is None
+    assert not (c1 / SOURCE_ACQUISITION_RECORD).exists()
 
 
 def test_resample_command_pass_with_an_acquisition_record_writes_c1_record_naming_its_input_and_time_model(

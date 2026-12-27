@@ -7,7 +7,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 from vxl_records.tform import ACQUISITION_RECORD
-from vxl_records.tform.acquisition import Prefilter, SensorToStore, acquisition_record
+from vxl_records.tform.acquisition import Prefilter, SensorToStore, acquisition_record, acquisition_record_copy
 
 SOFTWARE = {"name": "voxel", "version": "0.1.0", "commit": "0123abc", "dirty": False}
 # A 2000-row region of a 3200-row sensor, stored as the camera delivers it; the camera reports nothing optional.
@@ -241,3 +241,15 @@ def test_acquisition_record_any_path_is_plain_json_with_the_prefilter_step_only_
         "dtype",
         "software",
     ]
+
+
+def test_acquisition_record_copy_repoints_only_a_dropped_frames_file_the_record_names() -> None:
+    named = {"kind": "frames_to_planes", "frame_count": 3, "dropped_frames_in": "../../../scan_events.npz"}
+    unnamed = {"kind": "frames_to_planes", "frame_count": 3, "dropped_frames_in": None}
+    other = {"kind": "camera_mode", "exposure_time_ms": 1.6}
+
+    copy = acquisition_record_copy({"image_id": "img-1", "steps": [other, named]}, dropped_frames_in="../events.npz")
+
+    assert copy == {"image_id": "img-1", "steps": [other, {**named, "dropped_frames_in": "../events.npz"}]}
+    record = {"image_id": "img-1", "steps": [unnamed]}
+    assert acquisition_record_copy(record, dropped_frames_in="../events.npz") == record

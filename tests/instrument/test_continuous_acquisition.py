@@ -29,6 +29,7 @@ from vxl_records import (
     default_camera_sampling_yz,
 )
 from vxl_records.models.acquisition import YScanRows, ZScanPlanes
+from vxl_records.tform import ACQUISITION_RECORD, SOURCE_ACQUISITION_RECORD
 from vxlib.dtype import Dtype
 from vxlib.vector import UIVec3D, UVec3D
 
@@ -1879,6 +1880,9 @@ async def test_live_resample_matches_offline_and_respects_keep_sensor_stream(
     finally:
         writer.close()
     assert s1_path.is_dir()
+    acquired = {"image_id": "img-20261222-000000-0123456789ab", "steps": []}
+    (s1_path / ACQUISITION_RECORD).parent.mkdir(parents=True)
+    (s1_path / ACQUISITION_RECORD).write_text(json.dumps(acquired), encoding="utf-8")
 
     await instrument.update_output(
         WriterPatch(
@@ -1898,6 +1902,8 @@ async def test_live_resample_matches_offline_and_respects_keep_sensor_stream(
 
     assert (volume / "gfp.ome.zarr").is_dir()
     assert (volume / "gfp.resample.json").is_file()
+    kept_record = json.loads((volume / "gfp.ome.zarr" / SOURCE_ACQUISITION_RECORD).read_text())
+    assert kept_record == acquired, "the acquired dataset's record outlives its frames"
     sensor_dir = volume / "sensor-stream"
     if keep_sensor_stream:
         assert (sensor_dir / "gfp.ome.zarr").is_dir()

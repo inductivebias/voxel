@@ -3,7 +3,8 @@
 Writes per camera: ``<channel>.ome.zarr`` (C1), ``<channel>.coverage.npz``, ``<channel>.resample.json``,
 and (unless disabled) ``<channel>.2d.ome.zarr`` and ``<channel>.overview.ome.zarr``. Provenance is stored
 in ``tform/voxel/resample.json`` (C1) and ``tform/voxel/tform_track.json`` (2D pictures) using relative
-paths. Outputs are staged inside the output directory and renamed into place only when complete.
+paths. C1 also holds ``tform/voxel/source_acquisition.json``, a copy of the acquired dataset's record. Outputs
+are staged inside the output directory and renamed into place only when complete.
 """
 
 import datetime
@@ -34,7 +35,8 @@ from ome_zarr_writer.resample import (
 )
 from ome_zarr_writer.sizing import RingSizingError
 from vxl_records import new_image_id
-from vxl_records.tform import ACQUISITION_RECORD, RESAMPLE_RECORD, TFORM_TRACK_RECORD
+from vxl_records.tform import ACQUISITION_RECORD, RESAMPLE_RECORD, SOURCE_ACQUISITION_RECORD, TFORM_TRACK_RECORD
+from vxl_records.tform.acquisition import acquisition_record_copy
 from vxl_records.tform.resample import resample_record
 from vxl_records.tform.tform_track import mean_projection_record
 from vxlib.schema import check_identifier
@@ -177,11 +179,12 @@ def load_free_run_pass(directory: Path) -> FreeRunPass:
 
 @dataclass(frozen=True)
 class AcquiredImage:
-    """Metadata read from the acquired dataset's ``tform/voxel/acquisition.json``."""
+    """Metadata read from the acquired dataset's ``tform/voxel/acquisition.json``, and the whole record."""
 
     image_id: str
-    acquisition_id: str | None = None
-    image_axes_to_stage: Mapping[str, str] | None = None
+    acquisition_id: str | None
+    image_axes_to_stage: Mapping[str, str] | None
+    record: Mapping[str, Any]
 
 
 def read_acquired_image(store: Path) -> AcquiredImage | None:
@@ -202,6 +205,7 @@ def read_acquired_image(store: Path) -> AcquiredImage | None:
         image_id=image_id,
         acquisition_id=acquisition_id if isinstance(acquisition_id, str) else None,
         image_axes_to_stage=stage if len(stage) == 3 else None,
+        record=content,
     )
 
 
@@ -304,9 +308,15 @@ def _write_c1_record(
     row_timing_source: str,
     cval: float,
 ) -> None:
-    """Write ``tform/voxel/resample.json`` inside the staged C1 dataset with paths relative to ``placed``."""
+    """Write ``resample.json`` and the acquired record's copy inside the staged C1, relative to ``placed``."""
     record_dir = (placed / RESAMPLE_RECORD).parent
-    located = {key: _relative(Path(beside[key]).resolve(), record_dir) for key in ("source", "scan_json")}
+    events_file = _relative(scan.events_path.resolve(), record_dir)
+    located: dict[str, str | None] = {
+        key: _relative(Path(beside[key]).resolve(), record_dir)
+        for key in ("source", "scan_json")
+        if beside[key] is not None
+    }
+    located["source_record"] = None if acquired is None else SOURCE_ACQUISITION_RECORD.name
     # The pictures are not at their place yet either. They will sit beside this dataset.
     located |= {
         key: _relative(placed.parent / Path(beside[key]).name, record_dir)
@@ -319,7 +329,7 @@ def _write_c1_record(
         input_image_id=None if acquired is None else acquired.image_id,
         ttl_source=scan.ttl_source,
         between_ttls=scan.time_model.name,
-        events_file=_relative(scan.events_path.resolve(), record_dir),
+        events_file=events_file,
         scan_direction=scan.scan_direction,
         delta_s=timing.delta_s,
         line_time_s=timing.line_time_s,
@@ -341,6 +351,9 @@ def _write_c1_record(
         beside={**beside, **located},
     )
     write_whole(Path(result.target) / RESAMPLE_RECORD, f"{json.dumps(record, indent=2)}\n")
+    if acquired is not None:
+        source_record = acquisition_record_copy(acquired.record, dropped_frames_in=events_file)
+        write_whole(Path(result.target) / SOURCE_ACQUISITION_RECORD, f"{json.dumps(source_record, indent=2)}\n")
 
 
 def _write_picture_records(
@@ -418,6 +431,7 @@ class _Run:
     cval: float
     use_gpu: bool
     source_dir: Path | None
+    discard_source: bool
     on_plane: Callable[[str, np.ndarray], None] | None
     out_dir: Path
     staging: Path
@@ -470,7 +484,7 @@ def _resample_camera(run: _Run, camera_id: str, acquired: AcquiredImage | None, 
     short = _planes_shorter_than_exposure(scan.ttl_s, camera)
     np.savez(staging / outputs.coverage, coverage=result.coverage.astype(np.float32))
     record = {
-        "source": str(source),
+        "source": None if run.discard_source else str(source),
         "image_2d": str(out_dir / outputs.image_2d) if result.image_2d is not None else None,
         "overview": str(out_dir / outputs.overview) if result.overview is not None else None,
         "scan_json": str(scan.directory / "scan.json"),
@@ -560,11 +574,15 @@ def resample_pass(
     cval: float = 0.0,
     use_gpu: bool = False,
     source_dir: Path | None = None,
+    discard_source: bool = False,
     on_plane: Callable[[str, np.ndarray], None] | None = None,
     overwrite: bool = False,
     stdout: TextIO,
 ) -> list[Path]:
-    """Resample every (or each named) camera of a free-run pass; return the C1 dataset paths."""
+    """Resample every (or each named) camera of a free-run pass; return the C1 dataset paths.
+
+    With ``discard_source``, the acquired datasets are deleted once every camera has been resampled.
+    """
     scan = load_free_run_pass(directory)
     out_dir = output if output is not None else directory / _DEFAULT_OUTPUT
     selected = list(cameras) if cameras else list(scan.cameras)
@@ -594,13 +612,19 @@ def resample_pass(
         cval=cval,
         use_gpu=use_gpu,
         source_dir=source_dir,
+        discard_source=discard_source,
         on_plane=on_plane,
         out_dir=out_dir,
         staging=staging,
         replace=overwrite,
     )
     try:
-        return [_resample_camera(run, camera_id, acquired[camera_id], stdout) for camera_id in selected]
+        targets = [_resample_camera(run, camera_id, acquired[camera_id], stdout) for camera_id in selected]
+        if discard_source:
+            # Only after the last camera, so a failed pass still has every acquired dataset.
+            for camera_id in selected:
+                shutil.rmtree((source_dir or directory) / f"{scan.cameras[camera_id].channel}.ome.zarr")
+        return targets
     finally:
         shutil.rmtree(staging, ignore_errors=True)
         if made_out_dir:
