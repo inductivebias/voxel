@@ -21,6 +21,7 @@ from typing import Any, Literal, TextIO
 
 import numpy as np
 from ome_zarr_writer import Local
+from ome_zarr_writer.dataset import OmeZarrDataset
 from ome_zarr_writer.resample import (
     READOUT_ORDERS,
     RESAMPLING_METHOD,
@@ -36,7 +37,7 @@ from ome_zarr_writer.resample import (
 from ome_zarr_writer.sizing import RingSizingError
 from vxl_records import new_image_id
 from vxl_records.tform import ACQUISITION_RECORD, RESAMPLE_RECORD, SOURCE_ACQUISITION_RECORD, TFORM_TRACK_RECORD
-from vxl_records.tform.acquisition import acquisition_record_copy
+from vxl_records.tform.acquisition import acquisition_record_copy, stored_array
 from vxl_records.tform.resample import resample_record
 from vxl_records.tform.tform_track import mean_projection_record
 from vxlib.schema import check_identifier
@@ -301,6 +302,7 @@ def _write_c1_record(
     beside: Mapping[str, Any],
     *,
     placed: Path,
+    source: Path,
     image_id: str,
     acquired: AcquiredImage | None,
     scan: FreeRunPass,
@@ -352,7 +354,13 @@ def _write_c1_record(
     )
     write_whole(Path(result.target) / RESAMPLE_RECORD, f"{json.dumps(record, indent=2)}\n")
     if acquired is not None:
-        source_record = acquisition_record_copy(acquired.record, dropped_frames_in=events_file)
+        acquired_grid = OmeZarrDataset.read_metadata(source)
+        shape, voxel = acquired_grid.volume_shape, acquired_grid.voxel_size
+        source_record = acquisition_record_copy(
+            acquired.record,
+            dropped_frames_in=events_file,
+            stored=stored_array((shape.z, shape.y, shape.x), (voxel.z, voxel.y, voxel.x)),
+        )
         write_whole(Path(result.target) / SOURCE_ACQUISITION_RECORD, f"{json.dumps(source_record, indent=2)}\n")
 
 
@@ -521,6 +529,7 @@ def _resample_camera(run: _Run, camera_id: str, acquired: AcquiredImage | None, 
         result,
         record,
         placed=placed,
+        source=source,
         image_id=image_id,
         acquired=acquired,
         scan=scan,

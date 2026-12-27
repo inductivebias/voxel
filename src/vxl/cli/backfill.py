@@ -15,6 +15,7 @@ that exists is never changed.
 
 import datetime
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,7 +26,7 @@ from ome_zarr_writer.dataset import OmeZarrDataset
 from ome_zarr_writer.resample import RESAMPLING_METHOD
 from vxl_records import new_image_id
 from vxl_records.tform import ACQUISITION_RECORD, RESAMPLE_RECORD, SOURCE_ACQUISITION_RECORD
-from vxl_records.tform.acquisition import Prefilter, SensorToStore, acquisition_record
+from vxl_records.tform.acquisition import Prefilter, SensorToStore, acquisition_record, stored_array
 from vxl_records.tform.resample import resample_record
 
 from vxl._utils.files import write_whole
@@ -157,6 +158,7 @@ def _acquisition(
     frame_count: int,
     dtype: str,
     software: Mapping[str, str | bool | None] = _UNKNOWN_SOFTWARE,
+    resampled_as: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The acquisition record of ``camera_id``'s dataset of the pass, as it reads from a dataset in the pass folder."""
     camera, assumed = _sensor_to_store(scan, camera_id, dtype=dtype)
@@ -181,7 +183,12 @@ def _acquisition(
         dropped_frames_file=events if (scan.folder / events).exists() else None,
         software=software,
     )
-    return {**record, "rebuilt": _rebuilt(["manifest.json", "scan.json", events], assumed)}
+    sources = ["manifest.json", "scan.json", events]
+    if resampled_as is None:
+        return {**record, "rebuilt": _rebuilt(sources, assumed)}
+    # Kept inside the resampled dataset, so it also holds what the acquired dataset's own metadata did.
+    stored = _acquired_array(resampled_as, camera, frame_count)
+    return {**record, "stored": stored, "rebuilt": _rebuilt([*sources, RESAMPLE_RECORD.name], assumed)}
 
 
 def _resample(scan: _Pass, store: Path, beside: Mapping[str, Any], *, input_image_id: str) -> dict[str, Any]:
@@ -226,6 +233,36 @@ def _resample(scan: _Pass, store: Path, beside: Mapping[str, Any], *, input_imag
     }
 
 
+def _acquired_array(resample: Mapping[str, Any], camera: SensorToStore, frames: int) -> dict[str, Any] | None:
+    """The shape and voxel size of the acquired array a stage-frame dataset was resampled from.
+
+    The resampler keeps rows and columns and moves each along the scan by its distance down the tilted
+    sheet: ``pixel * cos(angle) / plane spacing`` planes per row (or column). Its matrix holds that
+    factor, so the pixel size along the sheet follows from it; across the sheet a voxel is a pixel.
+    ``None`` when the record does not hold what this needs.
+    """
+    matrix = resample.get("stage_frame_mapping") or resample.get("matrix")
+    grid = _mapping(resample.get("output_grid")).get("voxel_um")
+    spacing, angle = resample.get("plane_spacing_um"), resample.get("sheet_angle_deg")
+    if (
+        resample.get("output_frame") != "stage"
+        or not isinstance(spacing, int | float)
+        or not isinstance(angle, int | float)
+    ):
+        return None
+    if not isinstance(matrix, list) or not isinstance(grid, list) or len(grid) != 3:
+        return None
+    along = math.cos(math.radians(angle))
+    if abs(along) < 1e-9:
+        return None
+    pixel = [
+        abs(float(k)) * spacing / along if k else float(size) for k, size in zip(matrix[0][:2], grid[1:], strict=True)
+    ]
+    binned = [camera.camera_binning * factor for factor in camera.software_binning_yx]
+    rows, columns = (size // factor for size, factor in zip(camera.region_shape_yx, binned, strict=True))
+    return stored_array((frames, rows, columns), (float(spacing), *pixel))
+
+
 def _records_owed(scan: _Pass, channel: str, image_id: object) -> dict[Path, dict[str, Any]]:
     """The record files ``channel``'s dataset of the pass lacks, by path, with their content."""
     store = scan.folder / f"{channel}.ome.zarr"
@@ -253,9 +290,11 @@ def _records_owed(scan: _Pass, channel: str, image_id: object) -> dict[Path, dic
     owed: dict[Path, dict[str, Any]] = {}
     input_image_id = image_id if written is None else written.get("input_image_id") or image_id
     if written is None:
-        owed[store / RESAMPLE_RECORD] = _resample(scan, store, _load(beside_path), input_image_id=input_image_id)
+        written = owed[store / RESAMPLE_RECORD] = _resample(
+            scan, store, _load(beside_path), input_image_id=input_image_id
+        )
     # The Voxel that resampled the frames is the one that acquired them, in the same run.
-    software = _mapping(written.get("software")) if written is not None else {}
+    software = {} if (store / RESAMPLE_RECORD) in owed else _mapping(written.get("software"))
     owed[store / SOURCE_ACQUISITION_RECORD] = _acquisition(
         scan,
         camera_id,
@@ -263,6 +302,7 @@ def _records_owed(scan: _Pass, channel: str, image_id: object) -> dict[Path, dic
         frame_count=delivered,
         dtype=dtype,
         software=software or _UNKNOWN_SOFTWARE,
+        resampled_as=written,
     )
     return owed
 

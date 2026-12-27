@@ -4,7 +4,7 @@
 machine that holds the dataset writes it once, when the dataset is closed and its frame count is final.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -188,9 +188,19 @@ def acquisition_record(
     }
 
 
-def acquisition_record_copy(record: Mapping[str, Any], *, dropped_frames_in: str | None) -> dict[str, Any]:
-    """Return a copy of ``record`` whose dropped-frame path, if it has one, is ``dropped_frames_in``."""
-    copy = dict(record)
+def stored_array(shape: Sequence[int], voxel_um: Sequence[float]) -> dict[str, Any]:
+    """The ``stored`` entry of a kept acquisition record: the acquired array's ``(z, y, x)`` shape and voxel size."""
+    return {"shape": [int(size) for size in shape], "voxel_um": [float(size) for size in voxel_um]}
+
+
+def acquisition_record_copy(
+    record: Mapping[str, Any], *, dropped_frames_in: str | None, stored: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """Return a copy of ``record`` with ``stored`` set and its dropped-frame path, if any, as ``dropped_frames_in``.
+
+    ``stored`` is from :func:`stored_array`, or ``None`` when the acquired array's shape and voxel size are unknown.
+    """
+    copy = {**record, "stored": None if stored is None else dict(stored)}
     steps = record.get("steps")
     if isinstance(steps, list):
         copy["steps"] = [

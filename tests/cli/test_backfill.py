@@ -128,7 +128,10 @@ def test_backfill_run_resampled_dataset_gets_its_own_record_and_the_acquired_one
         "scan_json": "/gone/scan.json",
         "time_model": "encoder_trace",
         "output_frame": "stage",
-        "matrix": [[0.5, 0, 1, 0], [1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1]],
+        "plane_spacing_um": 1.1,
+        "sheet_angle_deg": 60.0,
+        # 0.3 um rows down a sheet at 60 degrees move 0.3 * cos(60 deg) / 1.1 planes each.
+        "matrix": [[0.15 / 1.1, 0, 1, 0], [1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1]],
         "calibration": {"delta_s": 0.0, "line_time_s": 2.0e-6, "readout_order": "top_down", "source": "nominal"},
         "cval": 0.0,
         "frames_skipped": [],
@@ -152,6 +155,9 @@ def test_backfill_run_resampled_dataset_gets_its_own_record_and_the_acquired_one
     assert (record_dir / resample["time_model"]["events_file"]).resolve() == (pass_dir / "scan_events.npz").resolve()
     assert (record_dir / resample["scan_json"]).resolve() == (pass_dir / "scan.json").resolve()
     assert not (pass_dir / "green.ome.zarr" / ACQUISITION_RECORD).exists(), "the dataset is not the acquired one"
+    # 16 x 24 sensor pixels binned 2 x 2 by the camera and 1 x 3 in software; columns are as resampled.
+    assert acquired["stored"]["shape"] == [_FRAMES, 8, 4]
+    assert acquired["stored"]["voxel_um"] == pytest.approx([1.1, 0.3, 0.9])
 
 
 def test_backfill_run_camera_frame_resample_without_a_record_is_left_alone(tmp_path: Path) -> None:

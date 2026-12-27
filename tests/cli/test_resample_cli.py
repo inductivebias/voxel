@@ -323,6 +323,8 @@ def test_resample_pass_keeps_the_acquired_record_inside_c1_whether_or_not_the_fr
     dropped_frames_in = kept["steps"][1].pop("dropped_frames_in")
     assert (record_dir / dropped_frames_in).resolve() == (pass_dir / "scan_events.npz").resolve()
     del acquired["steps"][1]["dropped_frames_in"]
+    # What the acquired dataset's own metadata said, which goes when its frames do.
+    assert kept.pop("stored") == {"shape": [3, 4, 6], "voxel_um": [1.0, 0.4, 0.4]}
     assert kept == acquired, "everything else is the acquired dataset's record, unchanged"
 
 
