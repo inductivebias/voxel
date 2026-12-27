@@ -9,7 +9,7 @@ from types import ModuleType
 from typing import Any, TextIO
 from uuid import UUID
 
-_COMMANDS = {"check", "serve", "web", "qt", "node", "station", "resample", "scout"}
+_COMMANDS = {"check", "serve", "web", "qt", "node", "station", "resample", "backfill", "scout"}
 _DEFAULT_HOST = "127.0.0.1"
 
 # Lazily imported on dispatch; module-level placeholders allow direct monkeypatching in tests.
@@ -18,6 +18,7 @@ serve_node: Any = None
 initialize_station: Any = None
 import_catalog: Any = None
 run_resample: Any = None
+run_backfill: Any = None
 run_scout: Any = None
 
 
@@ -84,6 +85,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="replace each camera's earlier outputs once its new ones are complete; a new dataset gets a new image ID",
     )
+
+    backfill = commands.add_parser(
+        "backfill", help="write the records kept inside datasets into a run made before Voxel wrote them"
+    )
+    backfill.add_argument("run_dir", type=Path, help="run directory holding manifest.json and volumes/")
+    backfill.add_argument("--dry-run", action="store_true", help="list the records that would be written; write none")
 
     scout = commands.add_parser("scout", help="run a fast continuous no-Zarr scout and plan a clipped ScanStrip ROI")
     scout.add_argument("instrument", help="instrument name (under ~/.voxel/instruments) or .voxel directory path")
@@ -199,6 +206,11 @@ def run(
             overwrite=args.overwrite,
             stdout=output,
             stderr=errors,
+        )
+
+    if args.command == "backfill":
+        return _resolve_handler("run_backfill", ".backfill", "run_backfill")(
+            args.run_dir, dry_run=args.dry_run, stdout=output, stderr=errors
         )
 
     if args.command == "scout":

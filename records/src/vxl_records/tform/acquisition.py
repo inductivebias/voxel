@@ -64,7 +64,7 @@ class SensorToStore:
     camera_id: str
     serial: str | None
     model: str | None
-    sensor_shape_yx: tuple[int, int]
+    sensor_shape_yx: tuple[int, int] | None
     region_offset_yx: tuple[int, int]
     region_shape_yx: tuple[int, int]
     camera_binning: int
@@ -179,7 +179,7 @@ def acquisition_record(
             "id": camera.camera_id,
             "serial": camera.serial,
             "model": camera.model,
-            "sensor_shape_yx": list(camera.sensor_shape_yx),
+            "sensor_shape_yx": None if camera.sensor_shape_yx is None else list(camera.sensor_shape_yx),
         },
         "image_axes_to_stage": None if image_axes_to_stage is None else dict(image_axes_to_stage),
         "steps": steps,
