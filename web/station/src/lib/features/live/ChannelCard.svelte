@@ -32,6 +32,7 @@
     measured?: Prop;
     /** Why the controls are locked. */
     note?: string;
+    scale?: 'linear' | 'log';
   };
 
   let {
@@ -131,7 +132,7 @@
 {/snippet}
 
 <!-- The row takes the height of an xs control, so the kit controls fit as they are. -->
-{#snippet setting({ name, deviceId, prop, locked, measured, note }: Setting)}
+{#snippet setting({ name, deviceId, prop, locked, measured, note, scale = 'linear' }: Setting)}
   {@const fullName = prop?.info.label ?? name}
   {@const units = prop?.info.units ?? ''}
   {@const editable = !locked && prop?.access === 'rw'}
@@ -145,7 +146,7 @@
     </span>
     <div class="min-w-0 flex-1">
       {#if prop?.model instanceof NumericModel && hasRange(prop.model)}
-        <Slider model={prop.model} disabled={!editable} aria-label={fullName} />
+        <Slider {scale} model={prop.model} disabled={!editable} aria-label={fullName} />
       {:else if prop?.model instanceof EnumeratedModel && prop.model.options.length > 4}
         <Select
           model={prop.model as EnumeratedModel<number>}
@@ -230,7 +231,8 @@
       name: 'Exposure',
       deviceId: camera.id,
       prop: camera.getProp('exposure_time_ms'),
-      locked: deviceLocked(camera, instrument)
+      locked: deviceLocked(camera, instrument),
+      scale: 'log'
     })}
     {#if rows.filters && hasFilters}
       <ChipRow

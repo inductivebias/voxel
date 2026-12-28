@@ -3,7 +3,16 @@
 
   import { cn } from '../../utils/cn';
   import { box } from '../box';
-  import { altScroll, rangeFraction, type SliderProps, stepNumber, useNumberModel } from './number.svelte';
+  import {
+    altScroll,
+    logFraction,
+    rangeFraction,
+    type SliderProps,
+    stepLogNumber,
+    stepNumber,
+    useNumberModel,
+    valueFromLogFraction
+  } from './number.svelte';
 
   type Attributes = Omit<
     HTMLInputAttributes,
@@ -17,6 +26,8 @@
   type Props = SliderProps &
     Attributes & {
       variant?: 'track' | 'bar';
+      /** `'log'` maps positive `[min, max]` ranges logarithmically across the track. */
+      scale?: 'linear' | 'log';
       size?: 'sm' | 'lg';
       disabled?: boolean;
       class?: string;
@@ -33,6 +44,7 @@
     home,
     onEditStart,
     variant = 'track',
+    scale = 'linear',
     size = 'sm',
     disabled = false,
     class: className,
@@ -52,7 +64,10 @@
     disabled
   }));
   const locked = $derived(disabled || model.disabled);
-  const fraction = $derived(rangeFraction(model));
+  const isLog = $derived(
+    scale === 'log' && model.min != null && model.max != null && model.min > 0 && model.max > model.min
+  );
+  const fraction = $derived(isLog ? logFraction(model) : rangeFraction(model));
 
   // 1 drag is 1 edit. The drag sends its values a little apart, and its end sends the last one.
   let sliding = false;
@@ -62,7 +77,8 @@
       sliding = true;
       model.beginEdit();
     }
-    model.patch(Number(event.currentTarget.value), { throttled: true });
+    const raw = Number(event.currentTarget.value);
+    model.patch(isLog ? valueFromLogFraction(model, raw) : raw, { throttled: true });
   }
 
   function end(): void {
@@ -76,10 +92,10 @@
   <input
     type="range"
     {...attributes}
-    min={model.min}
-    max={model.max}
-    step={model.step ?? 'any'}
-    value={fraction === null ? model.min : model.value}
+    min={isLog ? 0 : model.min}
+    max={isLog ? 1 : model.max}
+    step={isLog ? 0.001 : (model.step ?? 'any')}
+    value={isLog ? (fraction ?? 0) : fraction === null ? model.min : model.value}
     disabled={locked}
     oninput={slide}
     onchange={end}
@@ -90,7 +106,10 @@
       '[&::-webkit-slider-thumb]:appearance-none',
       thumb
     )}
-    {@attach !locked && altScroll((direction) => model.patch(stepNumber(model, direction), { throttled: true }))}
+    {@attach !locked &&
+      altScroll((direction) =>
+        model.patch(isLog ? stepLogNumber(model, direction) : stepNumber(model, direction), { throttled: true })
+      )}
   />
 {/snippet}
 

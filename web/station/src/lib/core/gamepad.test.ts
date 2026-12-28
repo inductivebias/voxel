@@ -44,10 +44,12 @@ test('speed presets retain previous slow as medium and add a tenfold slower sett
   assert.deepEqual(jog([0, 0, 0, -1], SIGNS, med.scale), [0, 0, 1 / 3]);
 });
 
-test('response curve is slow near center, monotonic, and bounded on diagonals', () => {
+test('response curve is slow near center, monotonic, saturates cleanly near full stick, and is bounded on diagonals', () => {
   const [, small] = jog([0.22, 0, 0, 0]);
   const [, mid] = jog([0.5, 0, 0, 0]);
+  const [, rim] = jog([0.96, 0, 0, 0]);
   assert.ok(small > 0 && small < 0.05 && mid < 0.3);
+  assert.equal(rim, 1);
   const [dx, dy] = jog([1, 1, 0, 0]);
   assert.ok(Math.hypot(dx, dy) <= 1 + 1e-12);
 });
