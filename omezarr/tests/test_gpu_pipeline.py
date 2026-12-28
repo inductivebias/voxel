@@ -462,3 +462,17 @@ def test_gpu_array_writer_falls_back_to_ts_for_gzip_and_bitshuffle(
     finally:
         w.close()
     np.testing.assert_array_equal(_read_level(target, 0), vol)
+
+
+def test_filter_and_bin_2d_reused_device_buffer_handles_shrinking_bin_and_roi() -> None:
+    """Changing gpu_bin_x / gpu_bin_y or shrinking ROI must keep reused GPU buffers C-contiguous."""
+    large = np.full((144, 288), 500, dtype=np.uint16)
+    for by, bx in ((1, 1), (3, 1), (3, 3), (8, 8), (1, 2), (2, 1)):
+        out = filter_and_bin_2d(large, bin_y=by, bin_x=bx, pre_filter="median", filter_size=3, bin_mode="sum")
+        assert out.shape == (144 // by, 288 // bx)
+        assert int(out.max()) == min(65535, 500 * by * bx)
+
+    small = np.full((48, 96), 250, dtype=np.uint16)
+    out_small = filter_and_bin_2d(small, bin_y=2, bin_x=4, pre_filter="median", filter_size=3, bin_mode="mean")
+    assert out_small.shape == (24, 24)
+    assert int(out_small.max()) == 250

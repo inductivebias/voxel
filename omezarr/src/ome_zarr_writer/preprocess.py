@@ -470,18 +470,14 @@ _d_out_cache: dict[np.dtype, Any] = {}
 
 
 def _get_cached_device_buf(cache: dict[np.dtype, Any], shape: tuple[int, int, int], dtype: np.dtype) -> Any:
-    """Return a reusable device array at least ``shape`` (avoids per-batch cuMemAlloc/cuMemFree)."""
+    """Return a C-contiguous reusable device array of exact ``shape`` (avoids per-batch cuMemAlloc/cuMemFree)."""
     dt = np.dtype(dtype)
+    size = shape[0] * shape[1] * shape[2]
     buf = cache.get(dt)
-    if buf is None or buf.shape[0] < shape[0] or buf.shape[1] < shape[1] or buf.shape[2] < shape[2]:
-        new_shape = (
-            max(shape[0], buf.shape[0] if buf is not None else 0),
-            max(shape[1], buf.shape[1] if buf is not None else 0),
-            max(shape[2], buf.shape[2] if buf is not None else 0),
-        )
-        buf = cuda.device_array(new_shape, dtype=dt)
+    if buf is None or buf.size < size:
+        buf = cuda.device_array(size, dtype=dt)
         cache[dt] = buf
-    return buf[: shape[0], : shape[1], : shape[2]]
+    return buf[:size].reshape(shape)
 
 
 def _cuda_bin_dispatch(
