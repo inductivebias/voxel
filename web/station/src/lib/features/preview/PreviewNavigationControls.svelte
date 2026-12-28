@@ -5,7 +5,7 @@
   import { prefs } from '$lib/core/prefs';
   import { clampTopLeft } from '$lib/core/utils/vec';
   import { NumberBox } from '@voxel/kit';
-  import { Activity, Camera, ChevronDown, Crosshair, Loader, RotateCw } from '@voxel/kit/icons';
+  import { Activity, Camera, ChevronDown, Crosshair, GridLines, Loader, RotateCw, Ruler } from '@voxel/kit/icons';
 
   import { isFullViewport } from './render';
   import {
@@ -45,6 +45,8 @@
   const navigatorVisible = prefs.viewer.navigatorVisible;
   const crosshairVisible = prefs.viewer.crosshairVisible;
   const crosshairIndependent = prefs.viewer.crosshairIndependent;
+  const axisTicksVisible = prefs.viewer.axisTicksVisible;
+  const axisGridVisible = prefs.viewer.axisGridVisible;
   let minimapEl = $state<HTMLDivElement | null>(null);
   let canvasEl = $state<HTMLCanvasElement | null>(null);
   let drawing = false;
@@ -190,6 +192,18 @@
     {/each}
     <button
       type="button"
+      onclick={() => axisTicksVisible.set(!axisTicksVisible.get())}
+      class="flex h-6 w-5 shrink-0 cursor-pointer items-center justify-center rounded transition-colors hover:bg-element-hover hover:text-fg {axisTicksVisible.get()
+        ? 'bg-element-selected text-fg'
+        : 'text-fg-muted'}"
+      aria-pressed={axisTicksVisible.get()}
+      aria-label="Toggle physical axis ticks"
+      title={axisTicksVisible.get() ? 'Hide physical axis ticks' : 'Show physical axis ticks'}
+    >
+      <Ruler width="14" height="14" />
+    </button>
+    <button
+      type="button"
       onclick={() => navigatorVisible.set(!navigatorVisible.get())}
       class="flex h-6 w-4 shrink-0 cursor-pointer items-center justify-center rounded text-fg-muted transition-colors hover:bg-element-hover hover:text-fg"
       aria-expanded={navigatorVisible.get()}
@@ -299,6 +313,23 @@
           {/each}
         </div>
       {/if}
+    </div>
+  {/if}
+
+  {#if axisTicksVisible.get()}
+    <div class="flex items-center justify-between gap-1 border-t border-line-muted p-1.5 text-xs">
+      <span class="text-fg-muted">Axis ticks</span>
+      <button
+        type="button"
+        onclick={() => axisGridVisible.set(!axisGridVisible.get())}
+        class="flex cursor-pointer items-center gap-1 rounded px-2 py-0.5 transition-colors {axisGridVisible.get()
+          ? 'bg-element-selected text-fg'
+          : 'bg-element text-fg-muted hover:bg-element-hover hover:text-fg'}"
+        aria-pressed={axisGridVisible.get()}
+      >
+        <GridLines width="12" height="12" />
+        <span>Grid</span>
+      </button>
     </div>
   {/if}
 
