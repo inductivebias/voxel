@@ -14,17 +14,11 @@ from vxlib.vector import UIVec3D
 
 from ome_zarr_writer.dataset import DownscaleType, Dtype, ScaleLevel
 from ome_zarr_writer.preprocess import (
-    _BINMODE_TO_CODE,
-    _PREFILTER_TO_CODE,
     _THREADS_3D,
     BinningMode,
     PreFilterType,
     PreprocessConfig,
-    _cuda_mean_bin_kernel,
-    _cuda_median3_bin_kernel,
-    _cuda_prefilter_and_bin_kernel,
-    _cuda_sum_bin_kernel,
-    _dtype_int_bounds,
+    _cuda_bin_dispatch,
     _grid_3d,
 )
 
@@ -255,7 +249,6 @@ class GpuPyramidWorkspace:
 
     def _upload_and_preprocess_l0(self, block: np.ndarray, pp: PreprocessConfig) -> Any:
         if pp.has_spatial_op:
-            is_int, max_val_f = _dtype_int_bounds(self.dtype)
             z_raw, y_raw, x_raw = block.shape
             z0, y0, x0 = z_raw, y_raw // pp.bin_y, x_raw // pp.bin_x
             if self.d_raw is None or any(self.d_raw.shape[i] < d for i, d in enumerate((z_raw, y_raw, x_raw))):
@@ -265,51 +258,20 @@ class GpuPyramidWorkspace:
             d_l0 = self.d_levels[ScaleLevel.L0][:z0, :y0, :x0]
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", NumbaPerformanceWarning)
-                if pp.pre_filter == PreFilterType.NONE and pp.bin_mode == BinningMode.MEAN:
-                    _cuda_mean_bin_kernel[_grid_3d(z0, y0, x0), _THREADS_3D](  # type: ignore[index]
-                        d_raw_view,
-                        d_l0,
-                        pp.bin_y,
-                        pp.bin_x,
-                        is_int,
-                        max_val_f,
-                    )
-                elif pp.pre_filter == PreFilterType.NONE and pp.bin_mode == BinningMode.SUM:
-                    _cuda_sum_bin_kernel[_grid_3d(z0, y0, x0), _THREADS_3D](  # type: ignore[index]
-                        d_raw_view,
-                        d_l0,
-                        pp.bin_y,
-                        pp.bin_x,
-                        is_int,
-                        max_val_f,
-                    )
-                elif (
-                    pp.pre_filter == PreFilterType.MEDIAN
-                    and pp.filter_size == 3
-                    and pp.bin_mode in (BinningMode.MEAN, BinningMode.SUM)
-                ):
-                    _cuda_median3_bin_kernel[_grid_3d(z0, y0, x0), _THREADS_3D](  # type: ignore[index]
-                        d_raw_view,
-                        d_l0,
-                        pp.bin_y,
-                        pp.bin_x,
-                        1 if pp.bin_mode == BinningMode.SUM else 0,
-                        is_int,
-                        max_val_f,
-                    )
-                else:
-                    _cuda_prefilter_and_bin_kernel[_grid_3d(z0, y0, x0), _THREADS_3D](  # type: ignore[index]
-                        d_raw_view,
-                        d_l0,
-                        pp.bin_y,
-                        pp.bin_x,
-                        _PREFILTER_TO_CODE[pp.pre_filter],
-                        pp.filter_size,
-                        _BINMODE_TO_CODE[pp.bin_mode],
-                        float(pp.highpass_add),
-                        is_int,
-                        max_val_f,
-                    )
+                _cuda_bin_dispatch(
+                    d_raw_view,
+                    d_l0,
+                    z0,
+                    y0,
+                    x0,
+                    pp.bin_y,
+                    pp.bin_x,
+                    pp.pre_filter,
+                    pp.filter_size,
+                    pp.bin_mode,
+                    float(pp.highpass_add),
+                    self.dtype,
+                )
         else:
             z0, y0, x0 = block.shape
             d_l0 = self.d_levels[ScaleLevel.L0][:z0, :y0, :x0]
@@ -392,21 +354,15 @@ def warmup_gpu_pyramid(dtype: Dtype | np.dtype, reduction: DownscaleType = Downs
     d_f32 = cuda.device_array((2, 4, 4), dtype=np.float32)
     d_cast = cuda.device_array((2, 4, 4), dtype=dt)
     _run_step_gpu(d_in, d_xy, d_f32, d_cast, reduction)
-    is_int, max_val_f = _dtype_int_bounds(dt)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", NumbaPerformanceWarning)
-        _cuda_mean_bin_kernel[_grid_3d(4, 4, 4), _THREADS_3D](  # type: ignore[index]
-            d_in, d_in[:, :4, :4], 2, 2, is_int, max_val_f
-        )
-        _cuda_sum_bin_kernel[_grid_3d(4, 4, 4), _THREADS_3D](  # type: ignore[index]
-            d_in, d_in[:, :4, :4], 2, 2, is_int, max_val_f
-        )
-        _cuda_median3_bin_kernel[_grid_3d(4, 4, 4), _THREADS_3D](  # type: ignore[index]
-            d_in, d_in[:, :4, :4], 2, 2, 1, is_int, max_val_f
-        )
-        _cuda_prefilter_and_bin_kernel[_grid_3d(4, 4, 4), _THREADS_3D](  # type: ignore[index]
-            d_in, d_in[:, :4, :4], 2, 2, 0, 3, 0, 100.0, is_int, max_val_f
-        )
+        for pf, bm in (
+            (PreFilterType.NONE, BinningMode.MEAN),
+            (PreFilterType.NONE, BinningMode.SUM),
+            (PreFilterType.MEDIAN, BinningMode.SUM),
+            (PreFilterType.MEAN, BinningMode.MEAN),
+        ):
+            _cuda_bin_dispatch(d_in, d_in[:, :4, :4], 4, 4, 4, 2, 2, pf, 3, bm, 100.0, dt)
     if dt != np.dtype(np.float32):
         _run_step_gpu(
             d_f32,

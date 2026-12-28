@@ -150,14 +150,24 @@ def _gather_inner_chunks_kernel(
     if a_idx >= d_active_coords.shape[0] or v_idx >= cz * cy * cx:
         return
     iz, iy, ix = d_active_coords[a_idx, 0], d_active_coords[a_idx, 1], d_active_coords[a_idx, 2]
-    typesize = d_slab_u8.shape[3]
+    slab_z, vy, vx, typesize = d_slab_u8.shape
+    cy_cx = cy * cx
+    dz = v_idx // cy_cx
+    rem = v_idx - dz * cy_cx
+    dy = rem // cx
+    dx = rem - dy * cx
+    gz = shard_z0 + iz * cz + dz - slab_z0
+    gy = shard_y0 + iy * cy + dy
+    gx = shard_x0 + ix * cx + dx
+    in_bounds = (0 <= gz < slab_z) and (0 <= gy < vy) and (0 <= gx < vx)
     b = v_idx // elems_per_block
     elem_in_b = v_idx - b * elems_per_block
     sub_idx = a_idx * blocks_per_chunk + b
+    shuffle = shuffle_flag == 0x01 and typesize > 1
 
     for k in range(typesize):
-        val = _read_slab_byte(d_slab_u8, slab_z0, shard_z0, shard_y0, shard_x0, iz, iy, ix, cz, cy, cx, v_idx, k)
-        dst = k * elems_per_block + elem_in_b if (shuffle_flag == 0x01 and typesize > 1) else elem_in_b * typesize + k
+        val = d_slab_u8[gz, gy, gx, k] if in_bounds else np.uint8(0)
+        dst = k * elems_per_block + elem_in_b if shuffle else elem_in_b * typesize + k
         d_sub_blocks[sub_idx, dst] = val
 
 
@@ -437,6 +447,9 @@ class _GpuShardEncoder:
         self.d_active_coords: Any = None
         self.d_comp_out: Any = None
         self.d_shard_out: Any = None
+        self.d_block_sizes: Any = None
+        self.d_chunk_offsets: Any = None
+        self.d_chunk_ctbytes: Any = None
         self._sub_flat_ptr = self._comp_flat_ptr = 0
         self.max_comp_size = self.blocksize
         self._in_slices: list[_CudaSlice1D] = []
@@ -480,10 +493,15 @@ class _GpuShardEncoder:
                     for i in range(self.max_subs)
                 ]
                 self._batch_cache.clear()
+            if self.d_block_sizes is None:
+                self.d_block_sizes = cuda.device_array((self.max_batch_chunks, self.blocks_per_chunk), dtype=np.int32)
+                self.d_chunk_offsets = cuda.device_array(self.max_batch_chunks, dtype=np.int64)
+                self.d_chunk_ctbytes = cuda.device_array(self.max_batch_chunks, dtype=np.int64)
         self.d_shard_out = _ARENA.get_device("d_shard", self.max_shard_payload)[: self.max_shard_payload]
 
     def release_device_buffers(self) -> None:
         self.d_sub_blocks = self.d_active_coords = self.d_comp_out = self.d_shard_out = None
+        self.d_block_sizes = self.d_chunk_offsets = self.d_chunk_ctbytes = None
         self._sub_flat_ptr = self._comp_flat_ptr = 0
         self._in_slices.clear()
         self._out_slices.clear()
@@ -596,12 +614,18 @@ class _GpuShardEncoder:
                 incomp = (sizes.max(axis=1) >= self.blocksize) | (comp_ct >= memcpy_ct)
                 ctbytes = np.where(incomp, memcpy_ct, comp_ct).astype(np.int64)
                 offsets_i64, cur_offset = _prefix_offsets(ctbytes, cur_offset)
+                d_sizes = self.d_block_sizes[:nb]
+                d_offsets = self.d_chunk_offsets[:nb]
+                d_ctbytes = self.d_chunk_ctbytes[:nb]
+                d_sizes.copy_to_device(sizes)
+                d_offsets.copy_to_device(offsets_i64)
+                d_ctbytes.copy_to_device(ctbytes)
                 _pack_blosc_shard_kernel[(self.blocks_per_chunk, nb), 256](  # type: ignore[index]
                     self.d_comp_out[:nb_subs].reshape(nb, self.blocks_per_chunk, self.max_comp_size),
-                    cuda.to_device(sizes),
+                    d_sizes,
                     self.d_sub_blocks[:nb_subs],
-                    cuda.to_device(offsets_i64),
-                    cuda.to_device(ctbytes),
+                    d_offsets,
+                    d_ctbytes,
                     self.spec.blosc_flag_fmt,
                     self.spec.shuffle_flag,
                     self.spec.typesize,
@@ -614,8 +638,12 @@ class _GpuShardEncoder:
                 ctbytes = sizes_1d.astype(np.int64)
                 offsets_i64, cur_offset = _prefix_offsets(ctbytes, cur_offset)
                 pack_bx = min(64, max(1, math.ceil(int(sizes_1d.max()) / 256)))
+                d_sizes_1d = self.d_block_sizes[:nb].reshape(nb)
+                d_offsets = self.d_chunk_offsets[:nb]
+                d_sizes_1d.copy_to_device(sizes_1d)
+                d_offsets.copy_to_device(offsets_i64)
                 _pack_raw_shard_kernel[(pack_bx, nb), 256](  # type: ignore[index]
-                    self.d_comp_out[:nb], cuda.to_device(sizes_1d), cuda.to_device(offsets_i64), self.d_shard_out
+                    self.d_comp_out[:nb], d_sizes_1d, d_offsets, self.d_shard_out
                 )
             all_offsets[c0 : c0 + nb], all_ctbytes[c0 : c0 + nb] = offsets_i64, ctbytes
         self.d_shard_out[:cur_offset].copy_to_host(host_buf[:cur_offset])
