@@ -314,8 +314,9 @@ class PreviewGenerator:
             return
         try:
             overview = future.result()
-        except Exception:
-            self._log.exception("Failed to generate overview frame %d", frame_idx)
+        except Exception as exc:
+            # Include error text in the message because subprocess ZMQ log forwarding omits exc_info.
+            self._log.exception("Failed to generate overview frame %d (%s: %s)", frame_idx, type(exc).__name__, exc)
             return
         gen_time = time.perf_counter() - gen_start
         self.health.record_overview(gen_time * 1000)

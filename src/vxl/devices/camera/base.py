@@ -404,11 +404,10 @@ class CameraController(DeviceController["Camera"]):
 
     async def _preview_loop(self):
         loop = asyncio.get_running_loop()
-        valid_bits = self._valid_bits()
         size = self.device.frame_size_px
         scratch = np.empty((size.y, size.x), dtype=self.device.pixel_type.dtype)
 
-        def _submit(frame: np.ndarray, idx: int) -> None:
+        def _submit(frame: np.ndarray, idx: int, valid_bits: ValidBits) -> None:
             if self._mode == CameraMode.PREVIEW:
                 self._previewer.submit_frame(frame, idx=idx, valid_bits=valid_bits)
 
@@ -424,12 +423,15 @@ class CameraController(DeviceController["Camera"]):
                 idx = self._frame_idx
                 self._frame_idx = idx + 1
                 if not self._previewer.overview_busy:
-                    frame = (
-                        self.device.apply_gpu_binning_2d(scratch.copy())
-                        if self.device.has_gpu_binning
-                        else scratch.copy()
-                    )
-                    loop.call_soon_threadsafe(_submit, frame, idx)
+                    raw = scratch.copy()
+                    if self.device.has_gpu_binning:
+                        kw = self.device.gpu_binning_kwargs
+                        frame = filter_and_bin_2d(raw, **kw)
+                        valid_bits = self._valid_bits_for(kw)
+                    else:
+                        frame = raw
+                        valid_bits = PIXEL_FMT_TO_VALID_BITS[cast("PixelFormat", str(self.device.pixel_format))]
+                    loop.call_soon_threadsafe(_submit, frame, idx, valid_bits)
                 else:
                     self._previewer.health.record_frame()
                     self._previewer.health.record_overview_drop()
@@ -451,8 +453,9 @@ class CameraController(DeviceController["Camera"]):
         except asyncio.CancelledError:
             self._mode = CameraMode.IDLE
             await asyncio.to_thread(thread.join, 2.0)
-        except Exception:
-            self.log.exception("Preview loop error")
+        except Exception as exc:
+            # Include error text in the message because subprocess ZMQ log forwarding omits exc_info.
+            self.log.exception("Preview loop error (%s: %s)", type(exc).__name__, exc)  # noqa: TRY401
             self._mode = CameraMode.IDLE
 
     def _stop_and_free(self) -> None:
@@ -473,8 +476,22 @@ class CameraController(DeviceController["Camera"]):
         self._previewer.cancel_pending()
         await self._run_sync(self._stop_and_free)
 
+    def _valid_bits_for(self, gpu_kwargs: dict[str, Any] | None) -> ValidBits:
+        bits = PIXEL_FMT_TO_VALID_BITS[cast("PixelFormat", str(self.device.pixel_format))]
+        # GPU SUM binning and HIGHPASS offset can push uint16 samples above 10/12/14-bit sensor ceilings.
+        if (
+            bits > 8
+            and gpu_kwargs is not None
+            and (
+                (gpu_kwargs["bin_mode"] is BinningMode.SUM and (gpu_kwargs["bin_y"] > 1 or gpu_kwargs["bin_x"] > 1))
+                or gpu_kwargs["pre_filter"] is PreFilterType.HIGHPASS
+            )
+        ):
+            return 16
+        return bits
+
     def _valid_bits(self) -> ValidBits:
-        return PIXEL_FMT_TO_VALID_BITS[cast("PixelFormat", str(self.device.pixel_format))]
+        return self._valid_bits_for(self.device.gpu_binning_kwargs if self.device.has_gpu_binning else None)
 
     def _gpu_meta(self) -> dict[str, Any]:
         return {
