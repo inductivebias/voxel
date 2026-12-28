@@ -142,6 +142,18 @@ test('places a channel inside the bounding box the way the renderer does', () =>
     h: 0.5
   });
   assert.equal(channelRectInBoundingBox({ rotationDeg: 0, sensorWidth: 0, sensorHeight: 512 }, box), null);
+
+  // Physical display extents override rectangularly binned sensor pixel counts (e.g. gpu_bin_y = 3).
+  const physBox = { maxW: 951.22, maxH: 951.22, physical: true };
+  const rect = channelRectInBoundingBox(
+    { rotationDeg: 0, sensorWidth: 4608, sensorHeight: 544, displayWidth: 772.68, displayHeight: 273.66 },
+    physBox
+  );
+  assert.ok(rect);
+  assertClose(rect.w, 772.68 / 951.22);
+  assertClose(rect.h, 273.66 / 951.22);
+  assertClose(rect.x, (1 - rect.w) / 2);
+  assertClose(rect.y, (1 - rect.h) / 2);
 });
 
 test('clips the visible image window to the viewport', () => {

@@ -117,18 +117,28 @@ export function computePhysicalExtent(
 
 /**
  * Where the renderer draws one channel inside the shared bounding box of all visible channels.
- * Mirrors `render.ts`: each channel is centred and scaled by its rotated sensor size relative to the box.
+ * Mirrors `render.ts`: each channel is centred and scaled by its rotated physical (or sensor) size relative to the box.
  */
 export function channelRectInBoundingBox(
-  channel: { rotationDeg: number; sensorWidth: number; sensorHeight: number; scale?: number },
-  box: { maxW: number; maxH: number }
+  channel: {
+    rotationDeg: number;
+    sensorWidth: number;
+    sensorHeight: number;
+    displayWidth?: number;
+    displayHeight?: number;
+    scale?: number;
+  },
+  box: { maxW: number; maxH: number; physical?: boolean }
 ): NormalizedRect | null {
-  if (box.maxW <= 0 || box.maxH <= 0 || channel.sensorWidth <= 0 || channel.sensorHeight <= 0) return null;
+  if (box.maxW <= 0 || box.maxH <= 0) return null;
+  const width = box.physical && (channel.displayWidth ?? 0) > 0 ? channel.displayWidth! : channel.sensorWidth;
+  const height = box.physical && (channel.displayHeight ?? 0) > 0 ? channel.displayHeight! : channel.sensorHeight;
+  if (width <= 0 || height <= 0) return null;
   const swapped = ((Math.round(channel.rotationDeg / 90) % 2) + 2) % 2 === 1;
   const scale =
     typeof channel.scale === 'number' && Number.isFinite(channel.scale) && channel.scale > 0 ? channel.scale : 1;
-  const w = ((swapped ? channel.sensorHeight : channel.sensorWidth) / box.maxW) * scale;
-  const h = ((swapped ? channel.sensorWidth : channel.sensorHeight) / box.maxH) * scale;
+  const w = ((swapped ? height : width) / box.maxW) * scale;
+  const h = ((swapped ? width : height) / box.maxH) * scale;
   return { x: (1 - w) / 2, y: (1 - h) / 2, w, h };
 }
 

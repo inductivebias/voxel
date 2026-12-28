@@ -190,6 +190,8 @@ export class PreviewChannel {
   scale = $state(1);
   sensorWidth = $state(0);
   sensorHeight = $state(0);
+  displayWidth = $state(0);
+  displayHeight = $state(0);
   /** Current overview metadata. Pixel planes live only in the shared GPU store. */
   overviewFrame: PreviewFrameMetadata | null = $state<PreviewFrameMetadata | null>(null);
   /** Current coherent detail metadata. Geometry always comes from source_rect_px. */
@@ -306,6 +308,40 @@ export class PreviewSession {
   /** Apply status after it has been ordered and reconciled by the Instrument model. */
   applyInstrumentStatus(status: InstrumentStatus, stateCursor: StreamCursor): void {
     if (!this.#disposed) this.#applyStatus(status, stateCursor);
+  }
+
+  /** Sync per-channel unrotated display extents (sample-space µm when optics are known, else unbinned sensor px). */
+  syncChannelGeometry(
+    resolve: (cameraId: string) => { width: number; height: number; rotationDeg?: number } | null
+  ): void {
+    if (this.#disposed) return;
+    let changed = false;
+    for (const channel of this.channels) {
+      if (!channel.name) {
+        if (channel.displayWidth !== 0 || channel.displayHeight !== 0) {
+          channel.displayWidth = 0;
+          channel.displayHeight = 0;
+          changed = true;
+        }
+        continue;
+      }
+      const geom = resolve(channelCameraKey(channel));
+      const width = geom && Number.isFinite(geom.width) && geom.width > 0 ? geom.width : 0;
+      const height = geom && Number.isFinite(geom.height) && geom.height > 0 ? geom.height : 0;
+      if (channel.displayWidth !== width || channel.displayHeight !== height) {
+        channel.displayWidth = width;
+        channel.displayHeight = height;
+        changed = true;
+      }
+      if (geom?.rotationDeg !== undefined && channel.baseRotationDeg !== geom.rotationDeg) {
+        channel.baseRotationDeg = geom.rotationDeg;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.zoomModel.value = 1 / this.#zoomExtent(this.viewport);
+      this.redrawGeneration++;
+    }
   }
 
   render(canvas: HTMLCanvasElement, viewport = this.viewport): Promise<void> {
@@ -763,6 +799,8 @@ export class PreviewSession {
         channel.name = names[index];
         channel.sensorWidth = 0;
         channel.sensorHeight = 0;
+        channel.displayWidth = 0;
+        channel.displayHeight = 0;
         channel.arrivals.overview.length = 0;
         channel.arrivals.viewport.length = 0;
       }

@@ -347,46 +347,13 @@
     return pxExtent ? { ...pxExtent, unit: 'px' } : null;
   }
 
-  /** Renderer dimensions for a channel, falling back to the camera's live frame size before streaming starts. */
-  function channelRenderDims(channel: PreviewChannel): {
-    rotationDeg: number;
-    sensorWidth: number;
-    sensorHeight: number;
-    scale: number;
-  } {
-    if (channel.sensorWidth > 0 && channel.sensorHeight > 0) {
-      return {
-        rotationDeg: channel.rotationDeg,
-        sensorWidth: channel.sensorWidth,
-        sensorHeight: channel.sensorHeight,
-        scale: channel.scale
-      };
-    }
-    const camera = instrument?.cameras.get(cameraKey(channel));
-    const dims = camera?.outputFrameSizePx ?? camera?.frameSizePx ?? camera?.sensorSizePx;
-    return {
-      rotationDeg: channel.rotationDeg,
-      sensorWidth: dims?.x ?? 0,
-      sensorHeight: dims?.y ?? 0,
-      scale: channel.scale
-    };
-  }
-
-  /** Shared bounding box for axis ticks: matches live rendered frames once streaming, and camera geometry when idle. */
-  const tickBox = $derived.by(() => {
-    const live = channelBoundingBox(previewer.channels);
-    if (live.maxW > 0 && live.maxH > 0) return live;
-    return channelBoundingBox(visibleChannels.map((ch) => ({ ...channelRenderDims(ch), visible: true })));
-  });
-
-  const tickBoundingAspect = $derived(
-    tickBox.maxW > 0 && tickBox.maxH > 0 ? tickBox.maxW / tickBox.maxH : previewer.boundingBoxAspect
-  );
+  /** Shared bounding box for axis ticks, mirroring the renderer's physical (or sensor) box. */
+  const tickBox = $derived(channelBoundingBox(previewer.channels));
 
   /** Where the renderer draws this channel inside the shared bounding box of all visible channels. */
   function channelImageRect(channel: PreviewChannel | undefined): NormalizedRect | null {
     if (!channel) return null;
-    return channelRectInBoundingBox(channelRenderDims(channel), tickBox);
+    return channelRectInBoundingBox(channel, tickBox);
   }
 
   function overlayTicksMatch(channels: PreviewChannel[]): boolean {
@@ -417,19 +384,29 @@
   const NICE_STEPS = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000];
 
   const scaleBar = $derived.by(() => {
-    const [fovW, fovH] = fov ?? [0, 0];
-    if (!Number.isFinite(fovW) || !Number.isFinite(fovH) || fovW <= 0 || fovH <= 0) return null;
-
     const cw = viewW;
     const ch = viewH;
     if (cw <= 0 || ch <= 0) return null;
 
+    // Horizontal physical span (µm) across the fitted bounding box. Prefer the camera's preview extent
+    // (horizontal Y) over `instrument.fov[0]`, which is the stage-X footprint and is cos(θ)-projected.
+    const primaryChannel = visibleChannels[0];
+    const primaryExtent = cameraExtent(primaryChannel);
+    const primaryRect = channelImageRect(primaryChannel);
+    let boxWidthUm: number;
+    if (primaryExtent && primaryExtent.unit !== 'px' && primaryRect && primaryRect.w > 0) {
+      boxWidthUm = primaryExtent.widthUm / primaryRect.w;
+    } else {
+      const [fovW, fovH] = fov ?? [0, 0];
+      if (!Number.isFinite(fovW) || !Number.isFinite(fovH) || fovW <= 0 || fovH <= 0) return null;
+      boxWidthUm = fovW;
+    }
+
     const vp = previewer.viewport;
-    // Use the same frame-or-FOV geometry as the navigation controls, including before streaming.
     const bounds = fittedDrawBounds(cw / ch, vp, previewer.boundingBoxAspect);
     const drawW = bounds.w * cw;
 
-    const umPerPx = (vp.w * fovW) / drawW;
+    const umPerPx = (vp.w * boxWidthUm) / drawW;
     if (!Number.isFinite(umPerPx) || umPerPx <= 0) return null;
 
     const targetUm = umPerPx * cw * 0.2;
@@ -512,7 +489,7 @@
             <PreviewAxisTicks
               {extent}
               viewport={previewer.viewport}
-              boundingAspect={tickBoundingAspect}
+              boundingAspect={previewer.boundingBoxAspect}
               imageRect={channelImageRect(channel)}
               canvasW={viewW}
               canvasH={viewH}
@@ -555,7 +532,7 @@
       <PreviewAxisTicks
         extent={primaryExtent}
         viewport={previewer.viewport}
-        boundingAspect={tickBoundingAspect}
+        boundingAspect={previewer.boundingBoxAspect}
         imageRect={channelImageRect(primaryChannel)}
         canvasW={viewW}
         canvasH={viewH}

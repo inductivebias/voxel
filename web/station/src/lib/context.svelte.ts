@@ -7,7 +7,7 @@ import { createContext, onDestroy, untrack } from 'svelte';
 
 import { type Instrument, resolveInstrumentView, Station } from '$lib/core/model';
 import { issues } from '$lib/features/issues';
-import { PreviewSession } from '$lib/features/preview/session.svelte';
+import { channelCameraKey, PreviewSession } from '$lib/features/preview/session.svelte';
 import { RegionSelection } from '$lib/features/stage/region.svelte';
 
 // Station
@@ -74,6 +74,39 @@ export function provideStationContext(): Station {
     const status = instrument.status;
     const cursor = app.stateCursor;
     untrack(() => session.applyInstrumentStatus(status, cursor));
+  });
+
+  // Keep each preview channel's physical display aspect ratio synced with live camera ROI and optics
+  // so rectangular GPU binning (gpu_bin_x != gpu_bin_y) and multi-camera overlays render at true scale.
+  $effect(() => {
+    const instrument = app.instrument;
+    const session = previews.current;
+    if (!instrument || !session) return;
+    const detection = instrument.hal.detection;
+    const activeIds = session.channels.filter((ch) => ch.name).map((ch) => channelCameraKey(ch));
+    const usePhysical =
+      activeIds.length > 0 &&
+      activeIds.every((id) => {
+        const area = instrument.cameras.get(id)?.frameAreaUm;
+        const mag = detection[id]?.magnification ?? 0;
+        return Boolean(area && area.x > 0 && area.y > 0 && mag > 0);
+      });
+    const geometries = new Map<string, { width: number; height: number; rotationDeg?: number }>();
+    for (const id of activeIds) {
+      const cam = instrument.cameras.get(id);
+      const det = detection[id];
+      if (usePhysical) {
+        const area = cam!.frameAreaUm!;
+        const mag = det!.magnification;
+        geometries.set(id, { width: area.x / mag, height: area.y / mag, rotationDeg: det?.rotation_deg });
+      } else {
+        const px = cam?.frameSizePx ?? cam?.sensorSizePx;
+        if (px && px.x > 0 && px.y > 0) {
+          geometries.set(id, { width: px.x, height: px.y, rotationDeg: det?.rotation_deg });
+        }
+      }
+    }
+    untrack(() => session.syncChannelGeometry((id) => geometries.get(id) ?? null));
   });
 
   function dispose(): void {
