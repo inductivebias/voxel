@@ -806,11 +806,15 @@ export class PreviewSession {
     if (this.#lastDeliverySequences.get(key) !== frame.delivery.seq) return;
     const metadata = { ...frame.source, position_um: frame.delivery.position_um, fov: this.#fov };
     if (frame.source.layer === 'overview') {
+      const prevValidBits = channel.overviewFrame?.valid_bits;
       channel.sensorWidth = frame.source.sensor_width;
       channel.sensorHeight = frame.source.sensor_height;
       channel.overviewFrame = metadata;
       if (frame.histogram) channel.latestHistogram = frame.histogram;
-      if (channel.levelsAppliedDeliveryStreamId !== String(this.#streamRevision)) {
+      if (
+        channel.levelsAppliedDeliveryStreamId !== String(this.#streamRevision) ||
+        (prevValidBits !== undefined && prevValidBits !== frame.source.valid_bits)
+      ) {
         if (channel.preferences.levels.mode === 'auto') this.autoLevel(frame.delivery.channel_id);
         else this.#applyFixedLevels(channel);
       }
