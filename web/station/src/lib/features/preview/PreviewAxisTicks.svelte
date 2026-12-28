@@ -117,7 +117,7 @@
           {#each topTicks.ticks as tick (`gy-${tick.valueUm}`)}
             {#if tick.tier === 'major' && !tick.isCorner}
               {@const x = left + tick.frac * drawW}
-              <line x1={x} y1={top} x2={x} y2={bottom} stroke="white" stroke-opacity="0.09" stroke-width="1" />
+              <line x1={x} y1={top} x2={x} y2={bottom} class="stroke-fg/12" stroke-width="1" />
             {/if}
           {/each}
         {/if}
@@ -125,7 +125,7 @@
           {#each leftTicks.ticks as tick (`gz-${tick.valueUm}`)}
             {#if tick.tier === 'major' && !tick.isCorner}
               {@const y = top + tick.frac * drawH}
-              <line x1={left} y1={y} x2={right} y2={y} stroke="white" stroke-opacity="0.09" stroke-width="1" />
+              <line x1={left} y1={y} x2={right} y2={y} class="stroke-fg/12" stroke-width="1" />
             {/if}
           {/each}
         {/if}
@@ -163,8 +163,7 @@
       width={drawW + 1}
       height={drawH + 1}
       fill="none"
-      stroke="white"
-      stroke-opacity="0.35"
+      class="stroke-fg/35"
       stroke-width="1"
     />
 
@@ -231,10 +230,10 @@
     {/snippet}
 
     {#if topTicks}
-      {@render axisEdge('top', topTicks, 'Y', 'fill-white/90 stroke-white', 0.7)}
+      {@render axisEdge('top', topTicks, 'Y', 'fill-fg/90 stroke-fg', 0.7)}
     {/if}
     {#if leftTicks}
-      {@render axisEdge('left', leftTicks, 'Z', 'fill-white/90 stroke-white', 0.7)}
+      {@render axisEdge('left', leftTicks, 'Z', 'fill-fg/90 stroke-fg', 0.7)}
     {/if}
     {@render axisEdge('bottom', bottomTicks, 'ΔY', 'fill-accent-fg stroke-accent-fg', 0.8)}
     {@render axisEdge('right', rightTicks, 'ΔZ', 'fill-accent-fg stroke-accent-fg', 0.8)}
