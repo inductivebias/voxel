@@ -1,7 +1,7 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
   import { getPageInstrument } from '$lib/context.svelte';
-  import { AxisHandle, buildDeviceTopology, groupDevicesByNode } from '$lib/core/model';
+  import { AxisHandle, buildDeviceTopology, compareLaserOrder, groupDevicesByNode } from '$lib/core/model';
   import { type DeviceGrouping, prefs } from '$lib/core/prefs';
   import {
     deviceReading,
@@ -48,23 +48,22 @@
   );
   const groups = $derived(topology ? groupDevicesByNode(topology) : []);
   const grouping = $derived(prefs.devices.groupBy.get());
-  function sortLaserIds(ids: string[]): string[] {
-    const wl = (id: string): number => {
-      const live = instrument?.lasers.get(id)?.wavelength?.value;
-      if (typeof live === 'number' && Number.isFinite(live)) return live;
-      const match = /\d+(?:\.\d+)?/.exec(id);
-      return match ? Number(match[0]) : Number.POSITIVE_INFINITY;
-    };
-    return [...ids].sort((a, b) => {
-      const diff = wl(a) - wl(b);
-      return diff !== 0 ? diff : a.localeCompare(b);
-    });
-  }
-
   const typeGroups = $derived(
     topology
       ? groupDevicesForNavigation(topology).map((group) =>
-          group.id === 'illumination' ? { ...group, deviceIds: sortLaserIds(group.deviceIds) } : group
+          group.id === 'illumination'
+            ? {
+                ...group,
+                deviceIds: [...group.deviceIds].sort((a, b) =>
+                  compareLaserOrder(
+                    a,
+                    instrument?.lasers.get(a)?.wavelength?.value,
+                    b,
+                    instrument?.lasers.get(b)?.wavelength?.value
+                  )
+                )
+              }
+            : group
         )
       : []
   );

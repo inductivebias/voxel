@@ -846,24 +846,16 @@ class Instrument:
             new_optics = optics.model_copy(update={"o3": o3}) if o3 is not None else optics
 
             new_detection = dict(topology.detection)
-            if tube_lenses:
-                for camera_id, tl in tube_lenses.items():
-                    if camera_id not in new_detection:
-                        raise OperationRejectedError(f"Unknown detection camera '{camera_id}'.")
-                    if tl not in new_optics.tube_lenses:
-                        raise OperationRejectedError(
-                            f"Unknown tube lens '{tl}' (available: {sorted(new_optics.tube_lenses)})."
-                        )
-                    new_detection[camera_id] = new_detection[camera_id].model_copy(
-                        update={"tube_lens": tl, "magnification": new_optics.magnification_for(tl)}
+            for camera_id, tl in (tube_lenses or {}).items():
+                if camera_id not in new_detection:
+                    raise OperationRejectedError(f"Unknown detection camera '{camera_id}'.")
+                if tl not in new_optics.tube_lenses:
+                    raise OperationRejectedError(
+                        f"Unknown tube lens '{tl}' (available: {sorted(new_optics.tube_lenses)})."
                     )
+                new_detection[camera_id] = new_detection[camera_id].model_copy(update={"tube_lens": tl})
 
-            for camera_id, assembly in list(new_detection.items()):
-                if assembly.tube_lens is not None and assembly.tube_lens in new_optics.tube_lenses:
-                    mag = new_optics.magnification_for(assembly.tube_lens)
-                    if assembly.magnification != mag:
-                        new_detection[camera_id] = assembly.model_copy(update={"magnification": mag})
-
+            # `HardwareTopology` derives `detection[cam].magnification` for every camera with a `tube_lens`.
             candidate = topology.model_copy(update={"optics": new_optics, "detection": new_detection})
             updated_hal = await self._store.update_hal(candidate)
             self._hal.update_topology(updated_hal)
@@ -3821,8 +3813,14 @@ class Instrument:
         for volume in volumes:
             if not self._uses_continuous(volume):
                 continue
-            if self._free_runs(volume) and volume.scan is not None and self._free_run_dwell_ms(volume.scan) is None:
-                found[f"Task '{volume.task}': free-run line scans need dwell_time_ms or target_frame_rate_hz"] = None
+            if (
+                self._free_runs(volume)
+                and volume.scan is not None
+                and self._free_run_dwell_ms(volume.scan) is None
+            ):
+                found[
+                    f"Task '{volume.task}': free-run line scans need dwell_time_ms or target_frame_rate_hz"
+                ] = None
                 continue
             # Camera timing must be queried after this volume's profile has been applied.
             if volume.scan is not None and self._needs_applied_timing(volume):
