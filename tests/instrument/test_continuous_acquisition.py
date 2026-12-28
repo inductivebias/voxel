@@ -313,12 +313,12 @@ async def test_stopping_a_continuous_acquisition_mid_pass_halts_and_restores_the
     assert writer.batches == [51]
 
 
-async def add_line(instrument: Instrument, *, axis: str = "x", y: float = 0) -> None:
+async def add_line(instrument: Instrument, *, axis: str = "x", y: float = 0, z: float = 0) -> None:
     await instrument.add_task(
         AcquisitionTask(
             id="line",
             xy=XYDefinition(mode=XYMode.EXPLICIT_POINTS, points=[Point2D(x=0, y=y)]),
-            z=ZRange(start=0, end=0),
+            z=ZRange(start=z, end=z),
             profiles=["single_gfp"],
             scan=LineScan.model_validate(
                 {"camera_rate_fraction": None, "axis": axis, "start": 1000, "end": 1160, "spacing": 80, "runway_s": 0.1}
@@ -1404,6 +1404,40 @@ async def test_xyz_stack_completes_y_strips_before_stepping_z(opened_instrument,
     assert manifest.status is AcquisitionStatus.COMPLETED, manifest.failure
     assert z_moves == [100]
     assert writer.batches == [2] * 4
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x"}], indirect=True)
+async def test_line_moves_z_to_hold_position_before_scanning(opened_instrument, records, writer, monkeypatch):
+    instrument = opened_instrument
+    await add_line(instrument, z=120)
+    z_moves = []
+    original_move = instrument._hal.stage.z.move_abs
+
+    async def move_z(target, **kwargs):
+        assert not await instrument._hal.lasers["laser_488"].props.get_value("is_output_enabled")
+        z_moves.append(target)
+        await original_move(target, **kwargs)
+
+    monkeypatch.setattr(instrument._hal.stage.z, "move_abs", move_z)
+    started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=10)
+    manifest = await records.acquisitions.get(started.id)
+    assert manifest.status is AcquisitionStatus.COMPLETED, manifest.failure
+    assert z_moves == [120]
+    assert await instrument._hal.stage.z.get_position() == pytest.approx(120)
+    assert writer.batches == [2]
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x"}], indirect=True)
+async def test_held_z_outside_limits_is_rejected_before_motion(opened_instrument, writer):
+    instrument = opened_instrument
+    upper = await instrument._hal.stage.z.get_upper_limit()
+    await add_line(instrument, z=upper + 1)
+    before = await instrument._hal.stage.x.get_position()
+    with pytest.raises(OperationRejectedError, match="held Z target"):
+        await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    assert await instrument._hal.stage.x.get_position() == before
+    assert not writer.batches
 
 
 @pytest.mark.parametrize("scan_options", [{"axis": "x"}], indirect=True)

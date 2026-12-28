@@ -860,10 +860,11 @@
               Each X end is exclusive. Complete all Y strips at a Z height, then advance Z by the inclusive plane step.
               Stacked axes move between strips with laser output inhibited.
             {:else if task.scan.y_stack}
-              Each X end is exclusive. Y moves between sweeps, up to the inclusive Y end in whole steps. Z must already
-              be at its hold position. Every sweep runs in positive X and is saved as a separate volume.
+              Each X end is exclusive. Z moves to its hold position before scanning, and Y moves between sweeps up to
+              the inclusive Y end in whole steps. Every sweep runs in positive X and is saved as a separate volume.
             {:else}
-              The end position is exclusive. Held axes must already be at these positions; this task does not move them.
+              The end position is exclusive. Z moves to its hold position before scanning; other held axes must already
+              be at their positions.
             {/if}
           </p>
           {#each task.profiles as profileId}

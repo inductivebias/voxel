@@ -3836,14 +3836,16 @@ class Instrument:
         return list(found)
 
     async def _position_stack_axes(self, volume: PlannedVolume, progress: "_PassProgress | None") -> None:
-        """Position explicitly stacked axes with emission inhibited by the capture workflow."""
+        """Position Z (whenever it is not the scan axis) and stacked Y axes with emission inhibited."""
         if volume.scan is None:
             return
         for name, target, stack in (
             ("z", volume.z_start, volume.scan.z_stack),
             ("y", volume.y, volume.scan.y_stack),
         ):
-            if stack is None and volume.scan.strips is None:
+            if name == volume.scan.axis:
+                continue
+            if name != "z" and stack is None and volume.scan.strips is None:
                 continue
             axis = getattr(self._hal.stage, name)
             if abs(await axis.get_position() - target) <= 1e-6:
@@ -3932,11 +3934,13 @@ class Instrument:
                 or (name == "y" and volume.scan.y_stack is not None)
                 or (name == "z" and volume.scan.z_stack is not None)
             )
-            repositioned = stacked and not positioned
-            if stacked:
+            auto_positioned = stacked or name == "z"
+            repositioned = auto_positioned and not positioned
+            if auto_positioned:
                 lower, upper = await asyncio.gather(axis.get_lower_limit(), axis.get_upper_limit())
                 if not lower <= target <= upper:
-                    violations.append(f"stacked {name.upper()} target {target:g} µm is outside [{lower:g}, {upper:g}]")
+                    kind = "stacked" if stacked else "held"
+                    violations.append(f"{kind} {name.upper()} target {target:g} µm is outside [{lower:g}, {upper:g}]")
             if await axis.is_moving() or (not repositioned and abs(position - target) > 1.0):
                 violations.append(f"held {name.upper()} must already be stationary at {target:g} µm (now {position:g})")
         return violations
