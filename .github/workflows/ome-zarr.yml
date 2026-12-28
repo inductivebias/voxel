@@ -4,16 +4,21 @@ on:
   pull_request:
     paths:
       - 'omezarr/**'
+      - 'rigup/**'
       - 'src/vxl/**'
       - 'tests/**'
       - 'pyproject.toml'
       - 'uv.lock'
       - '.github/workflows/ome-zarr.yml'
   push:
-    branches: [mobi]
+    branches: [mobi, refactor/free-run-trim]
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   writer-and-capture:
@@ -24,6 +29,8 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
-      - run: uv sync --locked
-      - name: Writer, metadata, deskew and simulated camera integration
-        run: uv run --locked pytest omezarr/tests tests/slow/test_camera_lifecycle.py -k 'not s3' -m 'not hardware' -q
+      - run: uv sync --locked --all-packages --group mobi --extra web
+      - name: Slow integration tests (writer, camera, rigup transport, CLI resample)
+        run: uv run --locked pytest -m "slow and not hardware" -k "not s3 and not gaussian_oracle" -q --durations=20
+      - name: Gaussian pyramid oracle (scipy cross-check)
+        run: uv run --with scipy pytest omezarr/tests/test_gaussian_oracle.py -m slow -q
