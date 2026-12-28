@@ -14,6 +14,7 @@ from vxl_records import StorageSpec
 from vxl.devices.camera import SensorROI
 from vxl.devices.camera.base import CameraController, _describe_sensor_to_store
 from vxl.devices.camera.simulated.simulated import SimulatedCamera
+from vxl.preview.protocol import byte_shuffle_u16
 from vxl.system import System
 
 
@@ -128,3 +129,31 @@ async def test_gpu_binning_snapshot_and_snr_pipeline(tmp_path: Path) -> None:
     finally:
         await controller.close()
         assert not controller._diag_buffers
+
+
+async def test_mono12_gpu_sum_binning_promotes_preview_valid_bits_to_16() -> None:
+    """SUM binning (or HIGHPASS) on a MONO12 camera produces uint16 values > 4095 and must encode with valid_bits=16."""
+    cam = SimulatedCamera("cam12", frame_source={"sensor_size_px": "64,64"}, start_delay_s=0.0, stop_delay_s=0.0)
+    cam.pixel_format = "MONO12"
+    controller = CameraController(cam)
+    try:
+        assert controller._valid_bits() == 12
+        cam.gpu_bin_y = 3
+        cam.gpu_bin_x = 3
+        cam.gpu_bin_mode = "mean"
+        assert controller._valid_bits() == 12
+
+        cam.gpu_bin_mode = "sum"
+        assert controller._valid_bits() == 16
+        bright_12bit = np.full((64, 64), 2000, dtype=np.uint16)
+        summed = cam.apply_gpu_binning_2d(bright_12bit)
+        assert int(summed.max()) > 4095
+        # Would previously raise ValueError("preview frame contains samples outside 12-bit range").
+        assert len(byte_shuffle_u16(summed, valid_bits=controller._valid_bits())) == summed.size * 2
+
+        cam.gpu_bin_y = 1
+        cam.gpu_bin_x = 1
+        cam.gpu_pre_filter = "highpass"
+        assert controller._valid_bits() == 16
+    finally:
+        await controller.close()
