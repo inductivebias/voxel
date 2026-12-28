@@ -4,9 +4,7 @@
   import { page } from '$app/state';
   import { getPageInstrument } from '$lib/context.svelte';
   import {
-    type CameraSamplingYZ,
     convexHull,
-    defaultCameraSamplingYZ,
     type EditContext,
     type IterationOrder,
     type LineScan,
@@ -154,19 +152,37 @@
   /** Free-run instruments set line-scan speed from the dwell time; triggered ones from camera timing. */
   const freeRun = $derived(instrument?.hal.continuous_scan?.mode === 'free_run');
 
-  function cameraSampling(cameraId: string): CameraSamplingYZ | undefined {
-    return task?.scan?.camera_sampling_yz?.[cameraId];
-  }
+  /** Live sample-space output pixel sampling (Y, Z in µm/px) derived from camera optics and binning. */
+  function derivedCameraSampling(cameraId: string): { y: number; z: number; tooltip: string } | null {
+    if (!instrument) return null;
+    const camera = instrument.cameras.get(cameraId);
+    const det = instrument.hal.detection[cameraId];
+    const px = camera?.pixelSizeUm;
+    const mag = det?.magnification;
+    if (!px || !mag || mag <= 0) return null;
 
-  function updateCameraSampling(
-    cameraId: string,
-    index: number,
-    patch: Partial<CameraSamplingYZ>,
-    context: EditContext = {}
-  ): void {
-    if (!task?.scan) return;
-    const next = { ...(cameraSampling(cameraId) ?? defaultCameraSamplingYZ(cameraId, index)), ...patch };
-    updateScan({ camera_sampling_yz: { ...task.scan.camera_sampling_yz, [cameraId]: next } }, context);
+    const firstProfile = task?.profiles[0] ? instrument.imaging.profiles[task.profiles[0]] : undefined;
+    const saved = firstProfile?.props[cameraId];
+    const positiveNum = (v: unknown): number | null =>
+      typeof v === 'number' && Number.isFinite(v) && v >= 1 ? v : null;
+
+    const binning = positiveNum(camera?.binning?.value) ?? positiveNum(saved?.binning) ?? 1;
+    const gpuBinX = positiveNum(camera?.getProp('gpu_bin_x')?.value) ?? positiveNum(saved?.gpu_bin_x) ?? 1;
+    const gpuBinY = positiveNum(camera?.getProp('gpu_bin_y')?.value) ?? positiveNum(saved?.gpu_bin_y) ?? 1;
+
+    const rawY = (px.x * binning * gpuBinX) / mag;
+    const rawZ = (px.y * binning * gpuBinY) / mag;
+    const quarterTurns = ((Math.round((det.rotation_deg ?? 0) / 90) % 2) + 2) % 2;
+    const y = quarterTurns === 1 ? rawZ : rawY;
+    const z = quarterTurns === 1 ? rawY : rawZ;
+
+    const pxText = px.x === px.y ? `${px.x} µm` : `${px.x}×${px.y} µm`;
+    const binParts = [
+      binning > 1 ? `bin ${binning}×` : null,
+      gpuBinX > 1 || gpuBinY > 1 ? `GPU bin ${gpuBinY}×${gpuBinX}` : null
+    ].filter(Boolean);
+    const detail = [`${pxText} ÷ ${mag.toFixed(2)}×`, ...binParts].join(', ');
+    return { y, z, tooltip: `Set in the Cameras panel (${detail})` };
   }
 
   const sweepCount = $derived(
@@ -650,22 +666,22 @@
             </FieldRow>
           {/if}
           {#if !task.scan.overview}
-            {#each cameraIds as cameraId, camIndex (cameraId)}
-              {@const sampling = cameraSampling(cameraId)}
-              <FieldRow label={`${displayName(cameraId)} YZ`}>
+            {#each cameraIds as cameraId (cameraId)}
+              {@const derived = derivedCameraSampling(cameraId)}
+              {@const tooltip = derived?.tooltip ?? 'Set in the Cameras panel (optics & binning)'}
+              <FieldRow label={`${displayName(cameraId)} YZ`} title={tooltip}>
                 {#each ['y', 'z'] as const as axis (axis)}
-                  <NumberBox
-                    value={sampling?.[axis]}
-                    min={0.001}
-                    step={0.001}
-                    bigStep={0.01}
-                    prefix={axis.toUpperCase()}
-                    suffix="µm"
+                  <div
+                    class="flex h-ui-sm items-center justify-between gap-2 rounded-sm border border-control-line bg-element-bg px-2 font-mono text-sm text-fg-muted tabular-nums"
+                    title={tooltip}
                     aria-label={`${displayName(cameraId)} ${axis.toUpperCase()} sampling in micrometres`}
-                    onEditStart={() => instrument.edits.hold()}
-                    onChange={(value, edit) => updateCameraSampling(cameraId, camIndex, { [axis]: value }, edit)}
-                    {disabled}
-                  />
+                  >
+                    <span class="text-fg-faint">{axis.toUpperCase()}</span>
+                    <span class="flex items-center gap-1">
+                      <span class="text-fg">{derived ? derived[axis].toFixed(3) : '—'}</span>
+                      <span class="text-fg-faint">µm</span>
+                    </span>
+                  </div>
                 {/each}
               </FieldRow>
             {/each}
