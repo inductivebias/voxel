@@ -104,6 +104,34 @@ test('always labels both corners, uses 3 decimals in mm, and generates 100/50/10
   assert.equal(rel.ticks.find((t) => t.valueUm === 10)?.tier, 'minor');
 });
 
+test('keeps absolute ticks fixed on the world grid while shifting frac as the stage moves', () => {
+  const extent = { widthUm: 400, heightZUm: 400, heightSheetUm: 400 };
+  const viewport = { x: 0, y: 0, w: 1, h: 1 };
+
+  const before = computeEdgeRanges(extent, viewport, { yUm: 200, zUm: 200 });
+  const after = computeEdgeRanges(extent, viewport, { yUm: 225, zUm: 225 });
+  assert.ok(before.absY && after.absY);
+
+  const ticksBefore = computeAxisTicks(before.absY[0], before.absY[1], 400, { anchorUm: 0 });
+  const ticksAfter = computeAxisTicks(after.absY[0], after.absY[1], 400, { anchorUm: 0 });
+
+  const majorBefore = ticksBefore.ticks.find((t) => t.valueUm === 200 && !t.isCorner);
+  const majorAfter = ticksAfter.ticks.find((t) => t.valueUm === 200 && !t.isCorner);
+  assert.ok(majorBefore && majorAfter);
+  assert.equal(majorBefore.label, '200');
+  assert.equal(majorAfter.label, '200');
+  assertClose(majorBefore.frac, 0.5);
+  assertClose(majorAfter.frac, 175 / 400);
+
+  // Moving the stage +25 µm shifts the 200 µm tick left by 25/400 of the frame.
+  assertClose(majorBefore.frac - majorAfter.frac, 25 / 400);
+
+  // All non-corner ticks remain exact multiples of 10 µm.
+  for (const tick of ticksAfter.ticks) {
+    if (!tick.isCorner) assert.equal(Math.round(tick.valueUm) % 10, 0);
+  }
+});
+
 test('labels pixel extents in px and never switches to mm', () => {
   const ticks = computeAxisTicks(0, 2048, 720, { anchorUm: 0, pixels: true });
   assert.equal(ticks.unit, 'px');

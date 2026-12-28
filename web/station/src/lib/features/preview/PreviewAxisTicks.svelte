@@ -70,8 +70,8 @@
     const pixels = extent.unit === 'px';
     const origin = pixels ? { yUm: extent.widthUm / 2, zUm: extent.heightZUm / 2 } : stagePos;
     const ranges = computeEdgeRanges(extent, win.local, origin);
-    const absYOpts = origin ? { anchorUm: pixels ? 0 : origin.yUm, minLabelSpacingPx: 54, pixels } : undefined;
-    const absZOpts = origin ? { anchorUm: pixels ? 0 : origin.zUm, minLabelSpacingPx: 22, pixels } : undefined;
+    const absYOpts = origin ? { anchorUm: 0, minLabelSpacingPx: 54, pixels } : undefined;
+    const absZOpts = origin ? { anchorUm: 0, minLabelSpacingPx: 22, pixels } : undefined;
     const topTicks = ranges.absY ? computeAxisTicks(ranges.absY[0], ranges.absY[1], drawW, absYOpts) : null;
     const leftTicks = ranges.absZ ? computeAxisTicks(ranges.absZ[0], ranges.absZ[1], drawH, absZOpts) : null;
     const bottomTicks = computeAxisTicks(ranges.relY[0], ranges.relY[1], drawW, { ...REL_Y_OPTS, pixels });
