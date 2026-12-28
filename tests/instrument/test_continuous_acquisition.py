@@ -538,7 +538,7 @@ async def test_free_run_line_without_dwell_time_is_refused_before_motion(
     assert task.scan is not None
     # Automatic camera timing is deferred until the profile is applied; a missing dwell time is not.
     await instrument.update_task(task.id, TaskPatch(scan=task.scan.model_copy(update={"camera_rate_fraction": 0.95})))
-    with pytest.raises(OperationRejectedError, match="need a dwell time"):
+    with pytest.raises(OperationRejectedError, match="need dwell_time_ms or target_frame_rate_hz"):
         await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
     assert not await records.acquisitions.list_manifests()
     assert await instrument._hal.stage.x.get_position() == 0
