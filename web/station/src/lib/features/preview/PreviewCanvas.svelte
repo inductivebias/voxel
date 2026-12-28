@@ -14,7 +14,7 @@
     AXIS_GUTTER_X,
     AXIS_GUTTER_Y,
     channelRectInBoundingBox,
-    computeImagePhysicalExtent,
+    computePhysicalExtent,
     type ImagePhysicalExtent,
     type NormalizedRect,
     resolvePhysicalStageAxis,
@@ -322,59 +322,28 @@
     const det = cameraId ? instrument?.hal.detection[cameraId] : undefined;
     const rotationDeg = channel?.rotationDeg ?? det?.rotation_deg ?? 0;
 
-    let frameSizePx: { x: number; y: number } | null = null;
-    let binning = 1;
-    let gpuBinX = 1;
-    let gpuBinY = 1;
-    if (camera) {
-      binning = Math.max(1, camera.binning?.value ?? 1);
-      const gpuBinXRaw = camera.getProp('gpu_bin_x')?.value;
-      const gpuBinYRaw = camera.getProp('gpu_bin_y')?.value;
-      gpuBinX = typeof gpuBinXRaw === 'number' && gpuBinXRaw > 0 ? gpuBinXRaw : 1;
-      gpuBinY = typeof gpuBinYRaw === 'number' && gpuBinYRaw > 0 ? gpuBinYRaw : 1;
-
-      const roi = camera.roi.value;
-      frameSizePx = roi
-        ? {
-            x: Math.floor(Math.floor(roi.w / binning) / gpuBinX),
-            y: Math.floor(Math.floor(roi.h / binning) / gpuBinY)
-          }
-        : camera.frameSizePx
-          ? { x: Math.floor(camera.frameSizePx.x / gpuBinX), y: Math.floor(camera.frameSizePx.y / gpuBinY) }
-          : channel?.overviewFrame
-            ? { x: channel.overviewFrame.width, y: channel.overviewFrame.height }
-            : camera.sensorSizePx
-              ? {
-                  x: Math.floor(Math.floor(camera.sensorSizePx.x / binning) / gpuBinX),
-                  y: Math.floor(Math.floor(camera.sensorSizePx.y / binning) / gpuBinY)
-                }
-              : null;
-    }
-    if (!frameSizePx && channel && channel.sensorWidth > 0 && channel.sensorHeight > 0) {
-      frameSizePx = { x: channel.sensorWidth, y: channel.sensorHeight };
-    }
-    if (!frameSizePx) return null;
-
-    if (camera?.pixelSizeUm && det) {
-      const extent = computeImagePhysicalExtent({
-        frameSizePx,
-        pixelSizeUm: camera.pixelSizeUm,
-        magnification: det.magnification,
-        binning,
-        gpuBinning: { x: gpuBinX, y: gpuBinY },
+    // `frameAreaUm` is the camera's physical ROI area on the sensor (binning-independent, matching backend FOV).
+    if (camera?.frameAreaUm && det) {
+      const extent = computePhysicalExtent(
+        camera.frameAreaUm,
+        det.magnification,
         rotationDeg,
-        zProjection: zProjectionFactor(det.acquisition_geometry)
-      });
+        zProjectionFactor(det.acquisition_geometry)
+      );
       if (extent) return extent;
     }
 
-    // No pixel size (or magnification): label the image in pixels rather than guessing a physical scale.
-    const pxExtent = computeImagePhysicalExtent({
-      frameSizePx,
-      pixelSizeUm: { x: 1, y: 1 },
-      magnification: 1,
-      rotationDeg
-    });
+    // No physical frame area (or magnification): label the image in output pixels rather than guessing a scale.
+    const px =
+      camera?.outputFrameSizePx ??
+      camera?.frameSizePx ??
+      (channel?.overviewFrame
+        ? { x: channel.overviewFrame.width, y: channel.overviewFrame.height }
+        : channel && channel.sensorWidth > 0 && channel.sensorHeight > 0
+          ? { x: channel.sensorWidth, y: channel.sensorHeight }
+          : null);
+    if (!px) return null;
+    const pxExtent = computePhysicalExtent(px, 1, rotationDeg);
     return pxExtent ? { ...pxExtent, unit: 'px' } : null;
   }
 

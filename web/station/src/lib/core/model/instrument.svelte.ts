@@ -31,6 +31,7 @@ import type {
   InstrumentStatus,
   JsonSchema,
   OpticalRouteConfig,
+  OpticsUpdate,
   PresetRecord,
   ProfilePatch,
   RoutingDimensionConfig,
@@ -136,8 +137,22 @@ export class Instrument {
   readonly activeProfile = $derived(this.activeProfileId ? this.imaging.profiles[this.activeProfileId] : undefined);
 
   // Devices grouped by intrinsic type — stable for the instrument's lifetime.
+  // Lasers are ordered by ascending wavelength (e.g. 488 → 561 → 594 → 660 nm).
   readonly cameras = $derived.by(() => this.#devicesOfType(CameraHandle));
-  readonly lasers = $derived.by(() => this.#devicesOfType(LaserHandle));
+  readonly lasers = $derived.by(() => {
+    const entries = [...this.#devicesOfType(LaserHandle).entries()];
+    const wavelengthKey = (id: string, laser: LaserHandle): number => {
+      const wl = laser.wavelength?.value;
+      if (typeof wl === 'number' && Number.isFinite(wl)) return wl;
+      const match = /\d+(?:\.\d+)?/.exec(id);
+      return match ? Number(match[0]) : Number.POSITIVE_INFINITY;
+    };
+    entries.sort(([idA, a], [idB, b]) => {
+      const diff = wavelengthKey(idA, a) - wavelengthKey(idB, b);
+      return diff !== 0 ? diff : idA.localeCompare(idB);
+    });
+    return new SvelteMap(entries);
+  });
   readonly axes = $derived.by(() => this.#devicesOfType(AxisHandle));
   readonly discreteAxes = $derived.by(() => this.#devicesOfType(DiscreteAxisHandle));
   readonly signalGenerators = $derived.by(() => this.#devicesOfType(SignalGeneratorHandle));
@@ -414,6 +429,11 @@ export class Instrument {
 
   selectRoute(dimension: string, route: string): Promise<void> {
     return this.#client.post(`${this.#base}/routing/${encodeURIComponent(dimension)}/select`, { route });
+  }
+
+  /** Update the persisted O3 objective and/or per-camera tube lenses in `config.yaml`. */
+  updateOptics(patch: OpticsUpdate): Promise<void> {
+    return this.edits.run(() => this.#client.patch(`${this.#base}/optics`, patch));
   }
 
   /** Choose which active-profile channels preview runs; a running preview restarts with them. */

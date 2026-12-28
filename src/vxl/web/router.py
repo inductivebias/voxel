@@ -149,6 +149,11 @@ class _DefaultScope(BaseModel):
     include: set[str] | None = None
 
 
+class _OpticsUpdate(BaseModel):
+    o3: str | None = None
+    tube_lenses: dict[str, str] | None = None
+
+
 class _SetProps(BaseModel):
     properties: dict[str, Any]
 
@@ -867,6 +872,11 @@ async def restore_default(body: _DefaultScope, instrument: InstrumentDep) -> Non
         await instrument.restore_default()
     else:
         await instrument.restore_default(body.include)
+
+
+@instrument_router.patch("/optics", status_code=204)
+async def update_optics(body: _OpticsUpdate, instrument: InstrumentDep) -> None:
+    await instrument.update_optics(o3=body.o3, tube_lenses=body.tube_lenses)
 
 
 @instrument_router.patch("/channels/{channel_id}", response_model_exclude_unset=True)

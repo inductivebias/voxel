@@ -568,6 +568,11 @@ class Instrument:
         return self._hal.topology
 
     @property
+    def hal_config(self) -> Readable[HardwareTopology]:
+        """Persisted HAL topology as a reactive view, updated by ``update_optics``."""
+        return self._store.hal_config
+
+    @property
     def state(self) -> Readable[InstrumentState]:
         """Committed acquisition state as a read-only reactive view."""
         return self._store
@@ -811,6 +816,62 @@ class Instrument:
             if laser_error is not None and not body_failed:
                 raise laser_error
 
+    def _camera_optics_metadata(self, camera_id: str) -> dict[str, Any]:
+        """Structured optics metadata (O3, tube lens, relay & total magnification) for one detection camera."""
+        det = self._hal.topology.detection.get(camera_id)
+        optics = self._hal.topology.optics
+        if optics is not None:
+            meta = optics.describe_camera(det.tube_lens if det is not None else None)
+            if det is not None:
+                meta["magnification"] = det.magnification
+            return meta
+        return {"magnification": det.magnification} if det is not None else {}
+
+    async def update_optics(
+        self,
+        *,
+        o3: str | None = None,
+        tube_lenses: Mapping[str, str] | None = None,
+    ) -> HardwareTopology:
+        """Update the installed O3 objective and/or per-camera tube lenses, persist to ``config.yaml``,
+        and recompute all magnification-dependent pixel sizes, FOVs, and planned volumes."""
+        async with self._lock:
+            self._ensure_not_busy("update optics")
+            topology = self._hal.topology
+            optics = topology.optics
+            if optics is None:
+                raise OperationRejectedError("Instrument has no hal.optics catalog configured.")
+            if o3 is not None and o3 not in optics.objectives:
+                raise OperationRejectedError(f"Unknown O3 objective '{o3}' (available: {sorted(optics.objectives)}).")
+            new_optics = optics.model_copy(update={"o3": o3}) if o3 is not None else optics
+
+            new_detection = dict(topology.detection)
+            if tube_lenses:
+                for camera_id, tl in tube_lenses.items():
+                    if camera_id not in new_detection:
+                        raise OperationRejectedError(f"Unknown detection camera '{camera_id}'.")
+                    if tl not in new_optics.tube_lenses:
+                        raise OperationRejectedError(
+                            f"Unknown tube lens '{tl}' (available: {sorted(new_optics.tube_lenses)})."
+                        )
+                    new_detection[camera_id] = new_detection[camera_id].model_copy(
+                        update={"tube_lens": tl, "magnification": new_optics.magnification_for(tl)}
+                    )
+
+            for camera_id, assembly in list(new_detection.items()):
+                if assembly.tube_lens is not None and assembly.tube_lens in new_optics.tube_lenses:
+                    mag = new_optics.magnification_for(assembly.tube_lens)
+                    if assembly.magnification != mag:
+                        new_detection[camera_id] = assembly.model_copy(update={"magnification": mag})
+
+            candidate = topology.model_copy(update={"optics": new_optics, "detection": new_detection})
+            updated_hal = await self._store.update_hal(candidate)
+            self._hal.update_topology(updated_hal)
+            await self.profile_fovs.refresh()
+            if self._hal.cameras:
+                await self.fov.get()
+            return updated_hal
+
     async def _camera_capture_info(self, cam: CameraHandle) -> tuple[tuple[float, float], float]:
         """Return the sample-space (y, x) pixel size in µm and the exposure in ms for a stationary capture.
 
@@ -866,7 +927,14 @@ class Instrument:
                     f"snapshot_{now:%Y%m%d_%H%M%S}_{profile_id}_{ch.uid}_{ch.camera.uid}"
                     f"{pos_part}_{round(exp_ms)}ms.tif"
                 )
-                meta = {**base_meta, "channel_id": ch.uid, "camera_id": ch.camera.uid, "exposure_time_ms": exp_ms}
+                meta = {
+                    **base_meta,
+                    "channel_id": ch.uid,
+                    "camera_id": ch.camera.uid,
+                    "exposure_time_ms": exp_ms,
+                    "pixel_size_um": list(px_um),
+                    "optics": self._camera_optics_metadata(ch.camera.uid),
+                }
                 info = await ch.camera.process_snapshot(
                     slot_key="snapshot",
                     save_path=str(snap_dir / fname) if save_tiff else None,
@@ -4222,6 +4290,10 @@ class Instrument:
             "axis": getattr(self._hal.topology.stage, volume.scan.axis if volume.scan else "z"),
             "line_scan": volume.scan.model_dump() if volume.scan else None,
             "camera_sampling_yz": camera_sampling_yz,
+            "optics": {
+                cam_id: self._camera_optics_metadata(cam_id)
+                for cam_id in dict.fromkeys(self._channel_config(ch_id).detection for ch_id in channels)
+            },
             "darkfield": (
                 darkfield.volume_meta(volume_index, volume.profile, list(channels)) if darkfield is not None else None
             ),
@@ -4360,6 +4432,7 @@ class Instrument:
             "profile": volume.profile,
             "axis": getattr(self._hal.topology.stage, volume.scan.axis if volume.scan else "z"),
             "line_scan": volume.scan.model_dump() if volume.scan else None,
+            "optics": {cam_id: self._camera_optics_metadata(cam_id) for cam_id in camera_ids},
             "darkfield": (
                 darkfield.volume_meta(volume_index, volume.profile, list(channels)) if darkfield is not None else None
             ),

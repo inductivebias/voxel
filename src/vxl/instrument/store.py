@@ -11,6 +11,7 @@ from vxlib.reactivity import Cell, Readable, Subscribable
 from vxlib.schema import check_identifier
 
 from vxl._utils.files import atomic_write, load_and_validate_yaml, save_yaml
+from vxl.hal import HardwareTopology
 
 from .config import InstrumentConfig, InstrumentDefaults, InstrumentPreset, InstrumentState
 from .errors import OperationRejectedError, StartupError, Violation
@@ -190,7 +191,13 @@ class InstrumentStore(Subscribable[InstrumentState]):
         self._hal = setup.config.hal
         self._value = setup.state
         self._default = Cell(setup.config.default)
+        self._hal_config = Cell(setup.config.hal)
         self._lock = asyncio.Lock()
+
+    @property
+    def hal_config(self) -> Readable[HardwareTopology]:
+        """The persisted HAL topology as a reactive read-only view."""
+        return self._hal_config
 
     @property
     def home(self) -> Path:
@@ -235,6 +242,28 @@ class InstrumentStore(Subscribable[InstrumentState]):
         """
         async with self._lock:
             await self._commit(self._value.model_copy(update=updates))
+
+    async def update_hal(self, candidate: HardwareTopology) -> HardwareTopology:
+        """Validate, persist to ``config.yaml``, and adopt an updated HAL topology."""
+        async with self._lock:
+            try:
+                new_config = InstrumentConfig.model_validate(
+                    self._config.model_copy(update={"hal": candidate}).model_dump()
+                )
+            except ValidationError as e:
+                raise OperationRejectedError("; ".join(err["msg"] for err in e.errors())) from e
+            if violations := [
+                *new_config.semantic_violations(),
+                *self._value.semantic_violations(new_config.hal),
+            ]:
+                raise OperationRejectedError("; ".join(v.msg for v in violations))
+            if new_config.hal == self._hal:
+                return self._hal
+            await asyncio.to_thread(save_yaml, self._home / "config.yaml", new_config)
+            self._config = new_config
+            self._hal = new_config.hal
+            await self._hal_config.set(new_config.hal)
+            return new_config.hal
 
     async def save_as_default(self, include: Collection[str] = PROMOTABLE_FIELDS) -> None:
         """Persist selected fields from the live state into the instrument defaults."""
