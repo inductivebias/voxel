@@ -86,6 +86,24 @@ export interface RoutingDimension {
   readonly moving: boolean;
 }
 
+/** Numeric sort key for a laser: live wavelength (nm), falling back to digits in its device id. */
+export function laserWavelengthKey(id: string, wavelength?: number | null): number {
+  if (typeof wavelength === 'number' && Number.isFinite(wavelength)) return wavelength;
+  const match = /\d+(?:\.\d+)?/.exec(id);
+  return match ? Number(match[0]) : Number.POSITIVE_INFINITY;
+}
+
+/** Compare two lasers by ascending wavelength, breaking ties alphabetically by id. */
+export function compareLaserOrder(
+  idA: string,
+  wlA: number | null | undefined,
+  idB: string,
+  wlB: number | null | undefined
+): number {
+  const diff = laserWavelengthKey(idA, wlA) - laserWavelengthKey(idB, wlB);
+  return diff !== 0 ? diff : idA.localeCompare(idB);
+}
+
 /** Compare two property values; treats floating-point near-equality as equal. */
 function propValueDiverged(saved: unknown, current: unknown): boolean {
   if (saved === undefined || saved === null) return false;
@@ -141,16 +159,7 @@ export class Instrument {
   readonly cameras = $derived.by(() => this.#devicesOfType(CameraHandle));
   readonly lasers = $derived.by(() => {
     const entries = [...this.#devicesOfType(LaserHandle).entries()];
-    const wavelengthKey = (id: string, laser: LaserHandle): number => {
-      const wl = laser.wavelength?.value;
-      if (typeof wl === 'number' && Number.isFinite(wl)) return wl;
-      const match = /\d+(?:\.\d+)?/.exec(id);
-      return match ? Number(match[0]) : Number.POSITIVE_INFINITY;
-    };
-    entries.sort(([idA, a], [idB, b]) => {
-      const diff = wavelengthKey(idA, a) - wavelengthKey(idB, b);
-      return diff !== 0 ? diff : idA.localeCompare(idB);
-    });
+    entries.sort(([idA, a], [idB, b]) => compareLaserOrder(idA, a.wavelength?.value, idB, b.wavelength?.value));
     return new SvelteMap(entries);
   });
   readonly axes = $derived.by(() => this.#devicesOfType(AxisHandle));

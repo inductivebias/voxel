@@ -3,16 +3,8 @@
 
   import { cn } from '../../utils/cn';
   import { box } from '../box';
-  import {
-    altScroll,
-    logFraction,
-    rangeFraction,
-    type SliderProps,
-    stepLogNumber,
-    stepNumber,
-    useNumberModel,
-    valueFromLogFraction
-  } from './number.svelte';
+  import { hasLogRange, logFraction, stepLogNumber, valueFromLogFraction } from './log-scale';
+  import { altScroll, rangeFraction, type SliderProps, stepNumber, useNumberModel } from './number.svelte';
 
   type Attributes = Omit<
     HTMLInputAttributes,
@@ -64,9 +56,7 @@
     disabled
   }));
   const locked = $derived(disabled || model.disabled);
-  const isLog = $derived(
-    scale === 'log' && model.min != null && model.max != null && model.min > 0 && model.max > model.min
-  );
+  const isLog = $derived(scale === 'log' && hasLogRange(model));
   const fraction = $derived(isLog ? logFraction(model) : rangeFraction(model));
 
   // 1 drag is 1 edit. The drag sends its values a little apart, and its end sends the last one.
@@ -96,6 +86,9 @@
     max={isLog ? 1 : model.max}
     step={isLog ? 0.001 : (model.step ?? 'any')}
     value={isLog ? (fraction ?? 0) : fraction === null ? model.min : model.value}
+    aria-valuemin={isLog ? (model.min ?? undefined) : undefined}
+    aria-valuemax={isLog ? (model.max ?? undefined) : undefined}
+    aria-valuenow={isLog && !Number.isNaN(model.value) ? model.value : undefined}
     disabled={locked}
     oninput={slide}
     onchange={end}
