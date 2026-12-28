@@ -9,6 +9,7 @@
   import PageHeader from '$lib/shell/PageHeader.svelte';
   import { Badge, Checkbox, NumberBox, RadioBar, Section, Select, Slider } from '@voxel/kit';
   import { cn } from '@voxel/kit/cn';
+  import { reportFailure } from '@voxel/kit/failures';
   import { displayName } from '@voxel/kit/format';
 
   type Setting = {
@@ -34,6 +35,17 @@
     !f ? '— × —' : `${f.x} × ${f.y}${o && (o.x !== f.x || o.y !== f.y) ? ` → ${o.x} × ${o.y}` : ''}`;
 
   const instrument = $derived.by(getOpenInstrument());
+  const optics = $derived(instrument.hal.optics ?? null);
+  const objectiveIds = $derived(optics ? Object.keys(optics.objectives) : []);
+  const tubeLensIds = $derived(optics ? Object.keys(optics.tube_lenses) : []);
+
+  function selectO3(o3: string): void {
+    reportFailure(instrument.updateOptics({ o3 }));
+  }
+
+  function selectTubeLens(cameraId: string, tubeLens: string): void {
+    reportFailure(instrument.updateOptics({ tube_lenses: { [cameraId]: tubeLens } }));
+  }
 
   function reading(value: unknown): string {
     return typeof value === 'number' && Number.isFinite(value) ? Number(value.toPrecision(5)).toString() : '—';
@@ -142,7 +154,38 @@
         </div>
       </Section>
     {/if}
+    {#if optics && objectiveIds.length > 0}
+      <Section variant="raised">
+        {#snippet heading()}
+          <span title="Shared detection optics persisted in config.yaml (mag = relay × f_TL / f_O3)"
+            >Detection optics</span
+          >
+        {/snippet}
+        {#snippet trailing()}
+          <span class="font-mono text-xs text-fg-muted tabular-nums" title="System magnification before O3">
+            Relay {optics.relay_magnification}×
+          </span>
+        {/snippet}
+        <div class="grid grid-cols-[minmax(--spacing(20),max-content)_minmax(0,1fr)] items-center gap-x-2 gap-y-2">
+          <span class="text-sm whitespace-nowrap text-fg-muted">O3 objective</span>
+          <Select
+            value={optics.o3}
+            options={objectiveIds}
+            formatLabel={(id) => {
+              const spec = optics.objectives[id];
+              return spec ? `${spec.label} (f=${spec.focal_length_mm} mm)` : id;
+            }}
+            onChange={selectO3}
+            disabled={instrument.busy || instrument.edits.pending}
+            aria-label="O3 objective"
+          />
+        </div>
+      </Section>
+    {/if}
     {#each instrument.cameras.values() as camera (camera.id)}
+      {@const det = instrument.hal.detection[camera.id]}
+      {@const mag = det?.magnification}
+      {@const effPxX = camera.connected && camera.pixelSizeUm && mag ? camera.pixelSizeUm.x / mag : null}
       {@const channel = instrument.activeChannels.find((channel) => channel.camera.id === camera.id)}
       {@const streaming = camera.mode === 'PREVIEW' || camera.mode === 'ACQUISITION'}
       {@const idle = deviceReady(camera) && camera.mode === 'IDLE'}
@@ -205,6 +248,20 @@
         {/snippet}
 
         <div class="grid grid-cols-[minmax(--spacing(20),max-content)_minmax(0,1fr)_auto] gap-x-1 gap-y-2">
+          {#if optics && tubeLensIds.length > 0 && det}
+            <div class="col-span-full grid h-ui-sm grid-cols-subgrid items-stretch" role="group" aria-label="Tube lens">
+              <span class="flex items-center pr-1 text-sm whitespace-nowrap text-fg-muted">Tube lens</span>
+              <Select
+                class="col-span-2"
+                value={det.tube_lens ?? undefined}
+                options={tubeLensIds}
+                formatLabel={(id) => optics.tube_lenses[id]?.label ?? id}
+                onChange={(tl) => selectTubeLens(camera.id, tl)}
+                disabled={instrument.busy || instrument.edits.pending}
+                aria-label="Tube lens"
+              />
+            </div>
+          {/if}
           {@render setting({
             name: 'Exposure',
             deviceId: camera.id,
@@ -238,11 +295,20 @@
 
         <div class="space-y-2">
           <div
-            class="grid min-w-0 grid-cols-[minmax(0,1fr)_--spacing(24)] overflow-hidden rounded-sm border border-control-line bg-element-bg font-mono text-[10px] tabular-nums"
+            class="grid min-w-0 grid-cols-[minmax(0,1fr)_auto_--spacing(20)] overflow-hidden rounded-sm border border-control-line bg-element-bg font-mono text-[10px] tabular-nums"
           >
             <span class="flex h-6 min-w-0 items-center gap-1 px-1.5" title="Frame dimensions (sensor → output)">
               <span class="truncate">{fmtDims(frame, outFrame)}</span>
               <span class="text-fg-muted">px</span>
+            </span>
+            <span
+              class="flex h-6 items-center justify-end gap-1 border-l border-control-line px-1.5"
+              title="Effective detection magnification and sensor pixel size in sample space"
+            >
+              <span>{fixed(mag, 2)}×</span>
+              {#if effPxX != null}
+                <span class="text-fg-muted">· {fixed(effPxX, 3)} µm/px</span>
+              {/if}
             </span>
             <span
               class="flex h-6 items-center justify-end gap-1 border-l border-control-line px-1.5"

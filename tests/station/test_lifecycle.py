@@ -33,6 +33,7 @@ class FakeInstrument:
         self.open_release: asyncio.Event | None = None
         self.state = Cell(InstrumentState(**config.default.model_dump()))
         self.default = Cell(config.default)
+        self.hal_config = Cell(config.hal)
         self.activity = Cell[Activity](IdleActivity())
         self.preview_channels = Cell[tuple[str, ...]](())
         self.active_profile_id = Cell(next(iter(self.state.value.imaging.profiles)))

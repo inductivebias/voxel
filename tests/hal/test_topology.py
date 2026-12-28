@@ -281,3 +281,73 @@ def test_continuous_scan_rejects_removed_camera_1_leads_sync_mode(mode: str) -> 
         {"generator": "laser", "recorder": "camera", "mode": mode, "camera_sync": "independent"}
     )
     assert scan.camera_sync == "independent"
+
+
+def test_detection_optics_derives_magnification_from_relay_o3_and_tube_lens() -> None:
+    base = _hal_config().model_dump(mode="python")
+    base["optics"] = {
+        "relay_magnification": 0.984,
+        "o3": "olympus_20x",
+        "objectives": {
+            "olympus_20x": {
+                "label": "Olympus 20x 1.0NA",
+                "focal_length_mm": 9.0,
+                "na": 1.0,
+                "nominal_magnification": 20.0,
+            },
+            "nikon_25x": {
+                "label": "Nikon 25x 1.1NA",
+                "focal_length_mm": 8.0,
+                "na": 1.1,
+                "nominal_magnification": 25.0,
+            },
+        },
+        "tube_lenses": {
+            "mamiya_300": {"label": "Mamiya 300mm f2.8", "focal_length_mm": 300.0},
+            "mamiya_200": {"label": "Mamiya 200mm f2.8", "focal_length_mm": 200.0},
+            "hasselblad_250": {"label": "Hasselblad 250mm f4 Tele-Tessar", "focal_length_mm": 250.0},
+            "nikon_105": {"label": "Nikon 105mm f1.4", "focal_length_mm": 105.0},
+        },
+    }
+    # Omit magnification — HardwareTopology derives it automatically from optics + tube_lens.
+    base["detection"]["camera"] = {"filter_wheels": ["selector"], "tube_lens": "mamiya_300", "rotation_deg": 0}
+    hal = HardwareTopology.model_validate(base)
+    assert hal.semantic_violations() == []
+    assert hal.detection["camera"].magnification == pytest.approx(0.984 * 300.0 / 9.0)
+
+    # Swapping O3 recomputes magnification automatically.
+    base["optics"]["o3"] = "nikon_25x"
+    base["detection"]["camera"]["tube_lens"] = "hasselblad_250"
+    hal_nikon = HardwareTopology.model_validate(base)
+    assert hal_nikon.detection["camera"].magnification == pytest.approx(0.984 * 250.0 / 8.0)
+
+    # Metadata description carries full lens info.
+    assert hal_nikon.optics is not None
+    meta = hal_nikon.optics.describe_camera("hasselblad_250")
+    assert meta["tube_lens"] == "hasselblad_250"
+    assert meta["tube_lens_label"] == "Hasselblad 250mm f4 Tele-Tessar"
+    assert meta["o3_label"] == "Nikon 25x 1.1NA"
+    assert meta["magnification"] == pytest.approx(0.984 * 250.0 / 8.0)
+
+
+def test_detection_optics_reports_unknown_or_unconfigured_tube_lens() -> None:
+    hal_no_optics = _hal_config()
+    bad_no_optics = hal_no_optics.model_copy(
+        update={
+            "detection": {
+                "camera": hal_no_optics.detection["camera"].model_copy(update={"tube_lens": "mamiya_300"}),
+            }
+        }
+    )
+    assert [v.code for v in bad_no_optics.semantic_violations()] == ["hal.detection.optics_missing"]
+
+    base = _hal_config().model_dump(mode="python")
+    base["optics"] = {
+        "relay_magnification": 0.984,
+        "o3": "olympus_20x",
+        "objectives": {"olympus_20x": {"label": "Olympus 20x", "focal_length_mm": 9.0}},
+        "tube_lenses": {"mamiya_300": {"label": "Mamiya 300mm", "focal_length_mm": 300.0}},
+    }
+    base["detection"]["camera"]["tube_lens"] = "unknown_tl"
+    hal_unknown = HardwareTopology.model_validate(base)
+    assert [v.code for v in hal_unknown.semantic_violations()] == ["hal.detection.tube_lens_missing"]

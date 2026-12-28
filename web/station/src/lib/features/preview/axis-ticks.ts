@@ -54,25 +54,8 @@ export interface ImagePhysicalExtent {
   heightZUm: number;
   /** Vertical physical extent along the tilted sheet Z' (µm). */
   heightSheetUm: number;
-  /** `'px'` when the extent counts image pixels because the camera has no pixel size (default `'µm'`). */
+  /** `'px'` when the extent counts image pixels because the camera has no physical frame area (default `'µm'`). */
   unit?: 'µm' | 'px';
-}
-
-export interface ImageExtentParams {
-  /** Post-binning frame dimensions in pixels. */
-  frameSizePx: { x: number; y: number };
-  /** Physical sensor pixel pitch in µm (pre-binning). */
-  pixelSizeUm: { x: number; y: number };
-  /** Detection optical magnification (> 0). */
-  magnification: number;
-  /** Hardware camera binning factor (default 1). */
-  binning?: number;
-  /** Software/GPU binning factor: isotropic number or rectangular `{ x, y }` (`gpu_bin_x` / `gpu_bin_y`, default 1). */
-  gpuBinning?: number | { x: number; y: number };
-  /** Preview rotation in degrees (multiple of 90). */
-  rotationDeg?: number;
-  /** Projection factor from sheet Z' to stage Z (sin(sheetAngle), default 1). */
-  zProjection?: number;
 }
 
 const LOGICAL_AXES: readonly StageAxis[] = ['x', 'y', 'z'];
@@ -106,44 +89,29 @@ export function zProjectionFactor(geometry?: AcquisitionGeometryConfig | null): 
   return Math.sqrt(1 - shear * shear);
 }
 
-/** Compute the physical width (along Y) and height (along stage Z and sheet Z') in µm. */
-export function computeImagePhysicalExtent(params: ImageExtentParams): ImagePhysicalExtent | null {
-  const { frameSizePx, pixelSizeUm, magnification } = params;
+/** Compute sample-space physical width (Y) and height (stage Z and sheet Z') from sensor frame area (µm). */
+export function computePhysicalExtent(
+  areaUm: { x: number; y: number },
+  magnification: number,
+  rotationDeg = 0,
+  zProjection = 1
+): ImagePhysicalExtent | null {
   if (
-    !Number.isFinite(frameSizePx.x) ||
-    !Number.isFinite(frameSizePx.y) ||
-    frameSizePx.x <= 0 ||
-    frameSizePx.y <= 0 ||
-    !Number.isFinite(pixelSizeUm.x) ||
-    !Number.isFinite(pixelSizeUm.y) ||
-    pixelSizeUm.x <= 0 ||
-    pixelSizeUm.y <= 0 ||
+    !Number.isFinite(areaUm.x) ||
+    !Number.isFinite(areaUm.y) ||
+    areaUm.x <= 0 ||
+    areaUm.y <= 0 ||
     !Number.isFinite(magnification) ||
     magnification <= 0
   ) {
     return null;
   }
-
-  const binning = Math.max(1, Number.isFinite(params.binning) ? (params.binning as number) : 1);
-  const rawGpuX = typeof params.gpuBinning === 'number' ? params.gpuBinning : params.gpuBinning?.x;
-  const rawGpuY = typeof params.gpuBinning === 'number' ? params.gpuBinning : params.gpuBinning?.y;
-  const gpuBinX = Math.max(1, Number.isFinite(rawGpuX) ? (rawGpuX as number) : 1);
-  const gpuBinY = Math.max(1, Number.isFinite(rawGpuY) ? (rawGpuY as number) : 1);
-
-  const effPxX = (pixelSizeUm.x * binning * gpuBinX) / magnification;
-  const effPxY = (pixelSizeUm.y * binning * gpuBinY) / magnification;
-
-  const rawW = frameSizePx.x * effPxX;
-  const rawH = frameSizePx.y * effPxY;
-
-  const quarterTurns = ((Math.round((params.rotationDeg ?? 0) / 90) % 2) + 2) % 2;
+  const rawW = areaUm.x / magnification;
+  const rawH = areaUm.y / magnification;
+  const quarterTurns = ((Math.round(rotationDeg / 90) % 2) + 2) % 2;
   const widthUm = quarterTurns === 1 ? rawH : rawW;
   const heightSheetUm = quarterTurns === 1 ? rawW : rawH;
-  const zProj =
-    params.zProjection != null && Number.isFinite(params.zProjection) && params.zProjection > 0
-      ? params.zProjection
-      : 1;
-
+  const zProj = Number.isFinite(zProjection) && zProjection > 0 ? zProjection : 1;
   return { widthUm, heightSheetUm, heightZUm: heightSheetUm * zProj };
 }
 

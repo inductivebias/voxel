@@ -48,7 +48,26 @@
   );
   const groups = $derived(topology ? groupDevicesByNode(topology) : []);
   const grouping = $derived(prefs.devices.groupBy.get());
-  const typeGroups = $derived(topology ? groupDevicesForNavigation(topology) : []);
+  function sortLaserIds(ids: string[]): string[] {
+    const wl = (id: string): number => {
+      const live = instrument?.lasers.get(id)?.wavelength?.value;
+      if (typeof live === 'number' && Number.isFinite(live)) return live;
+      const match = /\d+(?:\.\d+)?/.exec(id);
+      return match ? Number(match[0]) : Number.POSITIVE_INFINITY;
+    };
+    return [...ids].sort((a, b) => {
+      const diff = wl(a) - wl(b);
+      return diff !== 0 ? diff : a.localeCompare(b);
+    });
+  }
+
+  const typeGroups = $derived(
+    topology
+      ? groupDevicesForNavigation(topology).map((group) =>
+          group.id === 'illumination' ? { ...group, deviceIds: sortLaserIds(group.deviceIds) } : group
+        )
+      : []
+  );
   const pageLinks = $derived({
     cameras: resolve('/stations/[stationId]/instruments/[instrumentId]/(open)/cameras', selected.params),
     lasers: resolve('/stations/[stationId]/instruments/[instrumentId]/(open)/lasers', selected.params),

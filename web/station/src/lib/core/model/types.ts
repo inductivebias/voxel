@@ -39,10 +39,33 @@ export interface AcquisitionGeometryConfig {
   shear_yz: number;
 }
 
+/** A physical lens (objective or tube lens) with its focal length. */
+export interface LensSpecConfig {
+  label: string;
+  focal_length_mm: number;
+  na?: number | null;
+  nominal_magnification?: number | null;
+}
+
+/** Shared detection-arm optics before per-camera tube lenses. */
+export interface DetectionOpticsConfig {
+  relay_magnification: number;
+  o3: string;
+  objectives: Record<string, LensSpecConfig>;
+  tube_lenses: Record<string, LensSpecConfig>;
+}
+
+/** Partial update to the persisted detection optics (O3 objective and/or per-camera tube lenses). */
+export interface OpticsUpdate {
+  o3?: string;
+  tube_lenses?: Record<string, string>;
+}
+
 /** A detection assembly: filter wheels + optics on top of a camera device. */
 export interface DetectionAssemblyConfig extends OpticalAssemblyConfig {
   filter_wheels: string[];
   magnification: number;
+  tube_lens?: string | null;
   rotation_deg: number;
   acquisition_geometry?: AcquisitionGeometryConfig | null;
 }
@@ -92,6 +115,7 @@ export interface HALConfig {
   devices: Record<string, DeviceConfig>;
   nodes: Record<string, NodeConfig>;
   stage: StageConfig;
+  optics?: DetectionOpticsConfig | null;
   continuous_scan?: {
     axis: 'x' | 'y' | 'z';
     generator: string;

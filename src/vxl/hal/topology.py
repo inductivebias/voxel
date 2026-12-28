@@ -3,7 +3,7 @@
 import logging
 import math
 from collections.abc import Mapping
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import ConfigDict, Field, RootModel, StringConstraints, field_validator, model_validator
 from vxlib.schema import FrozenModel, identifier
@@ -86,9 +86,80 @@ class AcquisitionGeometry(FrozenModel):
         return Vec3D(z=z, y=y - self.shear_yz * z, x=x - self.shear_xz * z)
 
 
+class LensSpec(FrozenModel):
+    """A physical lens (objective or tube lens) with its focal length."""
+
+    label: str = Field(min_length=1, description="Human-readable lens name (e.g. 'Mamiya 300mm f2.8')")
+    focal_length_mm: float = Field(..., gt=0, allow_inf_nan=False, description="Effective focal length in millimetres")
+    na: float | None = Field(default=None, gt=0, allow_inf_nan=False, description="Optional numerical aperture")
+    nominal_magnification: float | None = Field(
+        default=None, gt=0, allow_inf_nan=False, description="Optional nominal magnification"
+    )
+
+
+class DetectionOptics(FrozenModel):
+    """Shared detection-arm optics before per-camera tube lenses.
+
+    Total magnification to camera pixel space is:
+        ``relay_magnification * (tube_lens.focal_length_mm / o3.focal_length_mm)``
+    """
+
+    relay_magnification: float = Field(
+        default=1.0,
+        gt=0,
+        allow_inf_nan=False,
+        description="System magnification before O3 (e.g. 0.984 for the O1/O2 relay)",
+    )
+    o3: str = Field(min_length=1, description="Identifier of the installed O3 objective in ``objectives``")
+    objectives: dict[str, LensSpec] = Field(min_length=1, description="Available O3 objectives keyed by identifier")
+    tube_lenses: dict[str, LensSpec] = Field(
+        default_factory=dict, description="Available per-camera tube lenses keyed by identifier"
+    )
+
+    @model_validator(mode="after")
+    def _validate_o3(self) -> Self:
+        if self.o3 not in self.objectives:
+            raise ValueError(f"Selected O3 objective '{self.o3}' is not defined in objectives")
+        return self
+
+    @property
+    def o3_spec(self) -> LensSpec:
+        return self.objectives[self.o3]
+
+    def magnification_for(self, tube_lens: str) -> float:
+        tl = self.tube_lenses.get(tube_lens)
+        if tl is None:
+            raise ValueError(f"Tube lens '{tube_lens}' is not defined in optics.tube_lenses")
+        return self.relay_magnification * (tl.focal_length_mm / self.o3_spec.focal_length_mm)
+
+    def describe_camera(self, tube_lens: str | None) -> dict[str, Any]:
+        """Structured optical-train metadata for one detection camera."""
+        o3 = self.o3_spec
+        meta: dict[str, Any] = {
+            "relay_magnification": self.relay_magnification,
+            "o3": self.o3,
+            "o3_label": o3.label,
+            "o3_focal_length_mm": o3.focal_length_mm,
+        }
+        if o3.na is not None:
+            meta["o3_na"] = o3.na
+        if o3.nominal_magnification is not None:
+            meta["o3_nominal_magnification"] = o3.nominal_magnification
+        if tube_lens is not None and (tl := self.tube_lenses.get(tube_lens)) is not None:
+            meta["tube_lens"] = tube_lens
+            meta["tube_lens_label"] = tl.label
+            meta["tube_lens_focal_length_mm"] = tl.focal_length_mm
+            meta["magnification"] = self.magnification_for(tube_lens)
+        return meta
+
+
 class DetectionAssembly(OpticalAssembly):
     filter_wheels: list[str]
     magnification: float = Field(..., gt=0, description="Optical magnification of the detection path")
+    tube_lens: str | None = Field(
+        default=None,
+        description="Installed tube lens key in ``hal.optics.tube_lenses``; derives ``magnification`` when set",
+    )
     rotation_deg: int = Field(0, description="Camera rotation relative to stage axes (multiple of 90)")
     acquisition_geometry: AcquisitionGeometry | None = Field(
         default=None, description="Calibrated stage/image mapping; absent means image-local origin and no shear"
@@ -205,13 +276,63 @@ class ContinuousScan(FrozenModel):
 
 class HardwareTopology(RigConfig, frozen=True):
     """The hardware blueprint: a rig (``devices`` + ``nodes``, inherited) plus the microscope wiring
-    (stage axes, optical assemblies, and routing). Immutable — loaded once, never edited at runtime."""
+    (stage axes, optical assemblies, optics catalog, and routing)."""
 
     stage: StageAxes
+    optics: DetectionOptics | None = None
     detection: dict[str, DetectionAssembly]
     illumination: dict[str, IlluminationAssembly]
     optical_routing: OpticalRouting = Field(default_factory=lambda: OpticalRouting({}))
     continuous_scan: ContinuousScan | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _seed_detection_magnification(cls, data: Any) -> Any:
+        """Allow configs to omit ``magnification`` on a detection path when ``optics`` + ``tube_lens`` define it."""
+        if not isinstance(data, Mapping):
+            return data
+        raw_optics = data.get("optics")
+        raw_detection = data.get("detection")
+        if not raw_optics or not isinstance(raw_detection, Mapping):
+            return data
+        try:
+            optics = (
+                raw_optics if isinstance(raw_optics, DetectionOptics) else DetectionOptics.model_validate(raw_optics)
+            )
+        except Exception:
+            return data
+        updated_detection: dict[str, Any] = {}
+        changed = False
+        for cam_id, assembly in raw_detection.items():
+            if isinstance(assembly, Mapping):
+                tl = assembly.get("tube_lens")
+                if isinstance(tl, str) and tl in optics.tube_lenses:
+                    mag = optics.magnification_for(tl)
+                    if assembly.get("magnification") != mag:
+                        updated_detection[cam_id] = {**assembly, "magnification": mag}
+                        changed = True
+                        continue
+            updated_detection[cam_id] = assembly
+        return {**data, "detection": updated_detection} if changed else data
+
+    @model_validator(mode="after")
+    def _sync_detection_magnification(self) -> Self:
+        """Keep ``detection[cam].magnification`` derived from ``optics`` whenever ``tube_lens`` is set."""
+        if self.optics is None:
+            return self
+        synced: dict[str, DetectionAssembly] = {}
+        changed = False
+        for cam_id, assembly in self.detection.items():
+            if assembly.tube_lens is not None and assembly.tube_lens in self.optics.tube_lenses:
+                mag = self.optics.magnification_for(assembly.tube_lens)
+                if assembly.magnification != mag:
+                    synced[cam_id] = assembly.model_copy(update={"magnification": mag})
+                    changed = True
+                    continue
+            synced[cam_id] = assembly
+        if changed:
+            object.__setattr__(self, "detection", synced)
+        return self
 
     @property
     def device_uids(self) -> set[str]:
@@ -283,9 +404,39 @@ class HardwareTopology(RigConfig, frozen=True):
         return [
             *self._stage_violations(loc),
             *self._assembly_violations(loc),
+            *self._optics_violations(loc),
             *self._optical_routing_violations(loc),
             *self._continuous_scan_violations(loc),
         ]
+
+    def _optics_violations(self, loc: ViolationLoc) -> list[Violation]:
+        violations: list[Violation] = []
+        for assembly_id, assembly in self.detection.items():
+            if assembly.tube_lens is None:
+                continue
+            if self.optics is None:
+                violations.append(
+                    Violation(
+                        code="hal.detection.optics_missing",
+                        msg=(
+                            f"Detection assembly '{assembly_id}' specifies tube_lens '{assembly.tube_lens}', "
+                            "but hal.optics is not configured."
+                        ),
+                        loc=(*loc, "detection", assembly_id, "tube_lens"),
+                    )
+                )
+            elif assembly.tube_lens not in self.optics.tube_lenses:
+                violations.append(
+                    Violation(
+                        code="hal.detection.tube_lens_missing",
+                        msg=(
+                            f"Tube lens '{assembly.tube_lens}' is not defined in hal.optics.tube_lenses "
+                            f"(available: {sorted(self.optics.tube_lenses)})."
+                        ),
+                        loc=(*loc, "detection", assembly_id, "tube_lens"),
+                    )
+                )
+        return violations
 
     def _continuous_scan_violations(self, loc: ViolationLoc) -> list[Violation]:
         if (scan := self.continuous_scan) is None:

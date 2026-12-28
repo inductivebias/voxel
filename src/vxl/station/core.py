@@ -196,6 +196,7 @@ class Station:
             self._session_teardowns.append(instrument.profile_fovs.subscribe(self._refresh_session_view))
             self._session_teardowns.append(instrument.planned_volumes.subscribe(self._refresh_session_view))
             self._session_teardowns.append(instrument.default.subscribe(self._refresh_session_view))
+            self._session_teardowns.append(instrument.hal_config.subscribe(self._refresh_session_view))
             self._session_teardowns.append(instrument.device_props_updates.subscribe(self._refresh_device_view))
             self._session_teardowns.append(instrument.preview.subscribe(self._feed.publish_preview))
             session_view = self._build_session_view(instrument)

@@ -3,8 +3,10 @@ import re
 import pytest
 from pydantic import ValidationError
 
+from vxl.hal import DetectionOptics, LensSpec
 from vxl.instrument import Instrument
 from vxl.instrument.config import ImagingProtocol, InstrumentConfig
+from vxl.instrument.store import InstrumentStore
 
 
 @pytest.mark.parametrize(("section", "kind"), [("channels", "Channel id"), ("profiles", "Profile id")])
@@ -85,3 +87,62 @@ async def test_telemetry_does_not_recompute_profile_geometry(
     assert value is not None
     await prop._notify(value)
     assert calls
+
+
+async def test_update_optics_persists_to_config_yaml_and_resamples_fov(
+    opened_instrument: Instrument,
+) -> None:
+    instrument = opened_instrument
+    optics = DetectionOptics(
+        relay_magnification=0.984,
+        o3="olympus_20x",
+        objectives={
+            "olympus_20x": LensSpec(label="Olympus 20x 1.0NA", focal_length_mm=9.0, na=1.0, nominal_magnification=20.0),
+            "nikon_25x": LensSpec(label="Nikon 25x 1.1NA", focal_length_mm=8.0, na=1.1, nominal_magnification=25.0),
+        },
+        tube_lenses={
+            "mamiya_300": LensSpec(label="Mamiya 300mm f2.8", focal_length_mm=300.0),
+            "mamiya_200": LensSpec(label="Mamiya 200mm f2.8", focal_length_mm=200.0),
+        },
+    )
+    seeded = instrument.hardware_config.model_copy(
+        update={
+            "optics": optics,
+            "detection": {
+                cam_id: det.model_copy(update={"tube_lens": "mamiya_300"})
+                for cam_id, det in instrument.hardware_config.detection.items()
+            },
+        }
+    )
+    updated_seed = await instrument._store.update_hal(seeded)
+    instrument._hal.update_topology(updated_seed)
+    await instrument.profile_fovs.refresh()
+    await instrument.fov.get()
+
+    fov_300 = instrument.fov.cache
+    assert fov_300 is not None
+    assert instrument.hardware_config.detection["camera_1"].magnification == pytest.approx(0.984 * 300.0 / 9.0)
+
+    # Switch camera_1 to 200mm tube lens -> magnification scales by 2/3, FOV scales by 3/2.
+    await instrument.update_optics(tube_lenses={"camera_1": "mamiya_200"})
+    assert instrument.hardware_config.detection["camera_1"].tube_lens == "mamiya_200"
+    assert instrument.hardware_config.detection["camera_1"].magnification == pytest.approx(0.984 * 200.0 / 9.0)
+    fov_200 = instrument.fov.cache
+    assert fov_200 is not None
+    assert fov_200[0] == pytest.approx(fov_300[0] * 1.5, rel=1e-4)
+    assert fov_200[1] == pytest.approx(fov_300[1] * 1.5, rel=1e-4)
+
+    # Switch O3 objective -> recalculates magnification for all cameras with tube_lens.
+    await instrument.update_optics(o3="nikon_25x")
+    assert instrument.hardware_config.detection["camera_1"].magnification == pytest.approx(0.984 * 200.0 / 8.0)
+    meta = instrument._camera_optics_metadata("camera_1")
+    assert meta["tube_lens"] == "mamiya_200"
+    assert meta["o3"] == "nikon_25x"
+    assert meta["magnification"] == pytest.approx(0.984 * 200.0 / 8.0)
+
+    # Persisted to config.yaml and survives reload.
+    reloaded = InstrumentStore.load(instrument.path)
+    assert reloaded.config.hal.optics is not None
+    assert reloaded.config.hal.optics.o3 == "nikon_25x"
+    assert reloaded.config.hal.detection["camera_1"].tube_lens == "mamiya_200"
+    assert reloaded.config.hal.detection["camera_1"].magnification == pytest.approx(0.984 * 200.0 / 8.0)

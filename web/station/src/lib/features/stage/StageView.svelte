@@ -279,7 +279,7 @@
     return { barPx: barUm * scale, label: barUm >= 1000 ? `${barUm / 1000} mm` : `${barUm} µm` };
   }
 
-  const instrumentLasers = $derived(instrument ? Object.keys(instrument.hal.illumination) : []);
+  const instrumentLasers = $derived(instrument ? [...instrument.lasers.keys()] : []);
   const scout = new ScoutController(() =>
     instrument
       ? {

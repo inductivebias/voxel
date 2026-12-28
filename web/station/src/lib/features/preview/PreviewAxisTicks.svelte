@@ -5,6 +5,7 @@
   import {
     AXIS_GUTTER_X,
     AXIS_GUTTER_Y,
+    type AxisTickSet,
     computeAxisTicks,
     computeEdgeRanges,
     type ImagePhysicalExtent,
@@ -167,102 +168,75 @@
       stroke-width="1"
     />
 
-    <!-- Top edge: absolute Y stage position (white) -->
+    {#snippet axisEdge(
+      side: 'top' | 'bottom' | 'left' | 'right',
+      tickSet: AxisTickSet,
+      axisLabel: string,
+      colorClass: string,
+      titleOpacity: number
+    )}
+      {@const horizontal = side === 'top' || side === 'bottom'}
+      {@const dir = side === 'top' || side === 'left' ? -1 : 1}
+      {@const edgePos = side === 'top' ? top : side === 'bottom' ? bottom : side === 'left' ? left : right}
+      <g class={colorClass}>
+        {#each tickSet.ticks as tick (`${side}-${tick.frac}-${tick.valueUm}`)}
+          {@const tickLen = TICK_LEN[tick.tier]}
+          {#if horizontal}
+            {@const x = left + tick.frac * drawW}
+            <line
+              x1={x}
+              y1={edgePos}
+              x2={x}
+              y2={edgePos + dir * tickLen}
+              stroke-width={tick.tier === 'major' ? 1.2 : 1}
+              stroke-opacity={TICK_OPACITY[tick.tier]}
+            />
+            {#if tick.label !== null}
+              <text {x} y={edgePos + (dir < 0 ? -12 : 19)} text-anchor="middle" stroke="none">{tick.label}</text>
+            {/if}
+          {:else}
+            {@const y = top + tick.frac * drawH}
+            <line
+              x1={edgePos}
+              y1={y}
+              x2={edgePos + dir * tickLen}
+              y2={y}
+              stroke-width={tick.tier === 'major' ? 1.2 : 1}
+              stroke-opacity={TICK_OPACITY[tick.tier]}
+            />
+            {#if tick.label !== null}
+              <text x={edgePos + dir * 11} y={y + 3.5} text-anchor={dir < 0 ? 'end' : 'start'} stroke="none"
+                >{tick.label}</text
+              >
+            {/if}
+          {/if}
+        {/each}
+        {#if horizontal}
+          <g class="font-sans font-medium" font-size="11" stroke="none">
+            <text x={midX} y={edgePos + (dir < 0 ? -28 : 34)} text-anchor="middle" opacity={titleOpacity}>
+              {axisLabel} [{tickSet.unit}]
+            </text>
+          </g>
+        {:else}
+          <g
+            transform="translate({edgePos + dir * 56} {midY}) rotate({dir * 90})"
+            class="font-sans font-medium"
+            font-size="11"
+            stroke="none"
+          >
+            <text text-anchor="middle" opacity={titleOpacity}>{axisLabel} [{tickSet.unit}]</text>
+          </g>
+        {/if}
+      </g>
+    {/snippet}
+
     {#if topTicks}
-      <g class="fill-white/90 stroke-white">
-        {#each topTicks.ticks as tick (`t-${tick.frac}-${tick.valueUm}`)}
-          {@const x = left + tick.frac * drawW}
-          <line
-            x1={x}
-            y1={top}
-            x2={x}
-            y2={top - TICK_LEN[tick.tier]}
-            stroke-width={tick.tier === 'major' ? 1.2 : 1}
-            stroke-opacity={TICK_OPACITY[tick.tier]}
-          />
-          {#if tick.label !== null}
-            <text {x} y={top - 12} text-anchor="middle" stroke="none">{tick.label}</text>
-          {/if}
-        {/each}
-        <g class="font-sans font-medium" font-size="11" stroke="none">
-          <text x={midX} y={top - 28} text-anchor="middle" opacity="0.7">Y [{topTicks.unit}]</text>
-        </g>
-      </g>
+      {@render axisEdge('top', topTicks, 'Y', 'fill-white/90 stroke-white', 0.7)}
     {/if}
-
-    <!-- Left edge: absolute Z stage position (white) -->
     {#if leftTicks}
-      <g class="fill-white/90 stroke-white">
-        {#each leftTicks.ticks as tick (`l-${tick.frac}-${tick.valueUm}`)}
-          {@const y = top + tick.frac * drawH}
-          <line
-            x1={left}
-            y1={y}
-            x2={left - TICK_LEN[tick.tier]}
-            y2={y}
-            stroke-width={tick.tier === 'major' ? 1.2 : 1}
-            stroke-opacity={TICK_OPACITY[tick.tier]}
-          />
-          {#if tick.label !== null}
-            <text x={left - 11} y={y + 3.5} text-anchor="end" stroke="none">{tick.label}</text>
-          {/if}
-        {/each}
-        <g
-          transform="translate({left - 56} {midY}) rotate(-90)"
-          class="font-sans font-medium"
-          font-size="11"
-          stroke="none"
-        >
-          <text text-anchor="middle" opacity="0.7">Z [{leftTicks.unit}]</text>
-        </g>
-      </g>
+      {@render axisEdge('left', leftTicks, 'Z', 'fill-white/90 stroke-white', 0.7)}
     {/if}
-
-    <!-- Bottom edge: relative ΔY (0 at center, follows Voxel theme accent colorscheme) -->
-    <g class="fill-accent-fg stroke-accent-fg">
-      {#each bottomTicks.ticks as tick (`b-${tick.frac}-${tick.valueUm}`)}
-        {@const x = left + tick.frac * drawW}
-        <line
-          x1={x}
-          y1={bottom}
-          x2={x}
-          y2={bottom + TICK_LEN[tick.tier]}
-          stroke-width={tick.tier === 'major' ? 1.2 : 1}
-          stroke-opacity={TICK_OPACITY[tick.tier]}
-        />
-        {#if tick.label !== null}
-          <text {x} y={bottom + 19} text-anchor="middle" stroke="none">{tick.label}</text>
-        {/if}
-      {/each}
-      <g class="font-sans font-medium" font-size="11" stroke="none">
-        <text x={midX} y={bottom + 34} text-anchor="middle" opacity="0.8">ΔY [{bottomTicks.unit}]</text>
-      </g>
-    </g>
-
-    <!-- Right edge: relative ΔZ (0 at center, follows Voxel theme accent colorscheme) -->
-    <g class="fill-accent-fg stroke-accent-fg">
-      {#each rightTicks.ticks as tick (`r-${tick.frac}-${tick.valueUm}`)}
-        {@const y = top + tick.frac * drawH}
-        <line
-          x1={right}
-          y1={y}
-          x2={right + TICK_LEN[tick.tier]}
-          y2={y}
-          stroke-width={tick.tier === 'major' ? 1.2 : 1}
-          stroke-opacity={TICK_OPACITY[tick.tier]}
-        />
-        {#if tick.label !== null}
-          <text x={right + 11} y={y + 3.5} text-anchor="start" stroke="none">{tick.label}</text>
-        {/if}
-      {/each}
-      <g
-        transform="translate({right + 56} {midY}) rotate(90)"
-        class="font-sans font-medium"
-        font-size="11"
-        stroke="none"
-      >
-        <text text-anchor="middle" opacity="0.8">ΔZ [{rightTicks.unit}]</text>
-      </g>
-    </g>
+    {@render axisEdge('bottom', bottomTicks, 'ΔY', 'fill-accent-fg stroke-accent-fg', 0.8)}
+    {@render axisEdge('right', rightTicks, 'ΔZ', 'fill-accent-fg stroke-accent-fg', 0.8)}
   </svg>
 {/if}

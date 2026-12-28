@@ -248,6 +248,10 @@ class HAL:
     def topology(self) -> HardwareTopology:
         return self._topology
 
+    def update_topology(self, topology: HardwareTopology) -> None:
+        """Adopt a validated topology update (e.g. detection tube-lens / O3 selection)."""
+        self._topology = topology
+
     @property
     def rig(self) -> Rig:
         return self._rig

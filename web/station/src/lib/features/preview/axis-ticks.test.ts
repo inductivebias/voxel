@@ -5,7 +5,7 @@ import {
   channelRectInBoundingBox,
   computeAxisTicks,
   computeEdgeRanges,
-  computeImagePhysicalExtent,
+  computePhysicalExtent,
   resolvePhysicalStageAxis,
   visibleImageWindow,
   zProjectionFactor
@@ -40,34 +40,20 @@ test('computes z projection factor from oblique shear', () => {
   );
 });
 
-test('computes physical image extent respecting magnification, hardware binning, rectangular GPU binning, rotation, and z projection', () => {
-  const extent = computeImagePhysicalExtent({
-    frameSizePx: { x: 1600, y: 400 },
-    pixelSizeUm: { x: 6.5, y: 6.5 },
-    magnification: 20,
-    binning: 2,
-    gpuBinning: { x: 2, y: 4 },
-    rotationDeg: 0,
-    zProjection: Math.SQRT1_2
-  });
-  // Effective pixel size: X = 6.5 * 2 * 2 / 20 = 1.3 µm, Y = 6.5 * 2 * 4 / 20 = 2.6 µm
+test('computes physical image extent from sensor frame area, magnification, rotation, and z projection', () => {
+  const extent = computePhysicalExtent({ x: 4608 * 5.5, y: 1632 * 5.5 }, 32.8, 0, Math.SQRT1_2);
   assert.ok(extent);
-  assertClose(extent.widthUm, 1600 * 1.3);
-  assertClose(extent.heightSheetUm, 400 * 2.6);
-  assertClose(extent.heightZUm, 400 * 2.6 * Math.SQRT1_2);
+  assertClose(extent.widthUm, (4608 * 5.5) / 32.8);
+  assertClose(extent.heightSheetUm, (1632 * 5.5) / 32.8);
+  assertClose(extent.heightZUm, ((1632 * 5.5) / 32.8) * Math.SQRT1_2);
 
-  const rotated = computeImagePhysicalExtent({
-    frameSizePx: { x: 1600, y: 800 },
-    pixelSizeUm: { x: 6.5, y: 6.5 },
-    magnification: 20,
-    binning: 2,
-    gpuBinning: 2,
-    rotationDeg: 90,
-    zProjection: 1
-  });
+  const rotated = computePhysicalExtent({ x: 4160, y: 2080 }, 20, 90, 1);
   assert.ok(rotated);
-  assertClose(rotated.widthUm, 800 * 1.3);
-  assertClose(rotated.heightZUm, 1600 * 1.3);
+  assertClose(rotated.widthUm, 104);
+  assertClose(rotated.heightZUm, 208);
+
+  assert.equal(computePhysicalExtent({ x: 0, y: 100 }, 20), null);
+  assert.equal(computePhysicalExtent({ x: 100, y: 100 }, 0), null);
 });
 
 test('computes centered absolute top/left and relative bottom/right ranges across zoom/pan', () => {
