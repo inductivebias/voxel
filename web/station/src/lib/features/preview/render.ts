@@ -170,6 +170,10 @@ export interface PreviewRenderChannel {
   scale?: number;
   sensorWidth: number;
   sensorHeight: number;
+  /** Unrotated physical display width (e.g. sample-space µm); falls back to `sensorWidth` when unset. */
+  displayWidth?: number;
+  /** Unrotated physical display height (e.g. sample-space µm); falls back to `sensorHeight` when unset. */
+  displayHeight?: number;
   levelsMin: number;
   levelsMax: number;
   resolvedColormap: string | null;
@@ -322,7 +326,7 @@ export class PreviewGpuRenderer {
   ): PreviewPixelSample[] {
     if (!Number.isFinite(canvasAspect) || canvasAspect <= 0) return [];
     const visible = channels.filter((channel) => channel.visible && channel.name && this.#channels.has(channel.name));
-    const { maxW, maxH } = channelBoundingBox(visible);
+    const { maxW, maxH, physical } = channelBoundingBox(visible);
     if (maxW <= 0 || maxH <= 0) return [];
 
     const bounds = fittedDrawBounds(canvasAspect, viewport, maxW / maxH);
@@ -342,8 +346,9 @@ export class PreviewGpuRenderer {
       const rotation = normalizedQuarterTurns(channel.rotationDeg);
       const swapped = rotation % 2 !== 0;
       const scale = normalizeChannelScale(channel.scale);
-      const scaleX = ((swapped ? channel.sensorHeight : channel.sensorWidth) / maxW) * scale;
-      const scaleY = ((swapped ? channel.sensorWidth : channel.sensorHeight) / maxH) * scale;
+      const { width, height } = channelBoxSize(channel, physical);
+      const scaleX = ((swapped ? height : width) / maxW) * scale;
+      const scaleY = ((swapped ? width : height) / maxH) * scale;
       const channelX = (boundingX - (1 - scaleX) / 2) / scaleX;
       const channelY = (boundingY - (1 - scaleY) / 2) / scaleY;
       if (channelX < 0 || channelX >= 1 || channelY < 0 || channelY >= 1) continue;
@@ -394,7 +399,7 @@ export class PreviewGpuRenderer {
     });
     pass.setPipeline(resources.pipeline);
 
-    const { maxW, maxH } = channelBoundingBox(visible);
+    const { maxW, maxH, physical } = channelBoundingBox(visible);
     if (maxW > 0 && maxH > 0) {
       const bounds = fittedDrawBounds(canvas.width / canvas.height, viewport, maxW / maxH);
       const drawWidth = bounds.w * canvas.width;
@@ -411,8 +416,9 @@ export class PreviewGpuRenderer {
         const rotation = normalizedQuarterTurns(channel.rotationDeg);
         const swapped = rotation % 2 !== 0;
         const scale = normalizeChannelScale(channel.scale);
-        const scaleX = ((swapped ? channel.sensorHeight : channel.sensorWidth) / maxW) * scale;
-        const scaleY = ((swapped ? channel.sensorWidth : channel.sensorHeight) / maxH) * scale;
+        const { width, height } = channelBoxSize(channel, physical);
+        const scaleX = ((swapped ? height : width) / maxW) * scale;
+        const scaleY = ((swapped ? width : height) / maxH) * scale;
         const overview = stored.overview;
         const detail = viewportFrameCovers(stored.viewport?.header, viewport, channel.rotationDeg, scaleX, scaleY)
           ? stored.viewport
@@ -619,19 +625,55 @@ function normalizedRect(header?: PreviewSourceHeader): [number, number, number, 
   ];
 }
 
+/** Whether every active visible channel provides physical display dimensions for consistent box sizing. */
+function useDisplayDimensions(
+  channels: readonly Pick<
+    PreviewRenderChannel,
+    'visible' | 'sensorWidth' | 'sensorHeight' | 'displayWidth' | 'displayHeight'
+  >[]
+): boolean {
+  let hasAny = false;
+  for (const ch of channels) {
+    if (!ch.visible) continue;
+    const hasDisplay = (ch.displayWidth ?? 0) > 0 && (ch.displayHeight ?? 0) > 0;
+    const hasSensor = ch.sensorWidth > 0 && ch.sensorHeight > 0;
+    if (!hasDisplay && !hasSensor) continue;
+    if (!hasDisplay) return false;
+    hasAny = true;
+  }
+  return hasAny;
+}
+
+/** Unrotated width/height used to place a channel inside the shared bounding box. */
+export function channelBoxSize(
+  channel: Pick<PreviewRenderChannel, 'sensorWidth' | 'sensorHeight' | 'displayWidth' | 'displayHeight'>,
+  useDisplay: boolean
+): { width: number; height: number } {
+  if (useDisplay && (channel.displayWidth ?? 0) > 0 && (channel.displayHeight ?? 0) > 0) {
+    return { width: channel.displayWidth!, height: channel.displayHeight! };
+  }
+  return { width: channel.sensorWidth, height: channel.sensorHeight };
+}
+
 /** Bounding-box extents across visible channels in stage orientation. */
 export function channelBoundingBox(
-  channels: readonly Pick<PreviewRenderChannel, 'visible' | 'rotationDeg' | 'sensorWidth' | 'sensorHeight'>[]
-): { maxW: number; maxH: number } {
+  channels: readonly Pick<
+    PreviewRenderChannel,
+    'visible' | 'rotationDeg' | 'sensorWidth' | 'sensorHeight' | 'displayWidth' | 'displayHeight'
+  >[]
+): { maxW: number; maxH: number; physical: boolean } {
+  const physical = useDisplayDimensions(channels);
   let maxW = 0;
   let maxH = 0;
   for (const channel of channels) {
-    if (!channel.visible || channel.sensorWidth <= 0 || channel.sensorHeight <= 0) continue;
+    if (!channel.visible) continue;
+    const { width, height } = channelBoxSize(channel, physical);
+    if (width <= 0 || height <= 0) continue;
     const swapped = normalizedQuarterTurns(channel.rotationDeg) % 2 !== 0;
-    maxW = Math.max(maxW, swapped ? channel.sensorHeight : channel.sensorWidth);
-    maxH = Math.max(maxH, swapped ? channel.sensorWidth : channel.sensorHeight);
+    maxW = Math.max(maxW, swapped ? height : width);
+    maxH = Math.max(maxH, swapped ? width : height);
   }
-  return { maxW, maxH };
+  return { maxW, maxH, physical };
 }
 
 function createLutTexture(device: GPUDevice, stops: string[]): GPUTexture {
