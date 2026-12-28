@@ -20,6 +20,7 @@
     type PlannedVolume,
     planningFov,
     freeRunTiming,
+    recommendedFreeRunDwellMs,
     scanTimingWarnings,
     type ScaleLevel,
     type VolumeStatus,
@@ -601,9 +602,27 @@
       };
     }
     if (task.scan) {
-      const sync = target.imaging.profiles[currentProfile]?.sync[target.hal.continuous_scan?.generator ?? ''];
+      const wiring = target.hal.continuous_scan;
+      const profile = target.imaging.profiles[currentProfile];
+      const sync = profile?.sync[wiring?.generator ?? ''];
       task.scan.target_frame_rate_hz ??= sync ? 1 / (sync.duration + sync.rest_time) : 100;
       task.scan.camera_rate_fraction = null;
+      if (wiring?.mode === 'free_run') {
+        const scanAxis = target.stage[task.scan.axis];
+        const scanInfo = scanAxis?.getProp('continuous_scan_info')?.value as { max_speed?: number } | undefined;
+        task.scan.dwell_time_ms ??= recommendedFreeRunDwellMs(
+          profileCameraIds(target, currentProfile).map((id) => {
+            const propExp = profile?.props[id]?.exposure_time_ms;
+            const liveExp = target.devices.get(id)?.getProp('exposure_time_ms')?.value;
+            return {
+              rateLimitHz: cameraRateLimit(target, currentProfile, id),
+              exposureMs: typeof propExp === 'number' ? propExp : typeof liveExp === 'number' ? liveExp : null
+            };
+          }),
+          wiring.speed_tolerance,
+          { spacingUm: task.scan.spacing, maxSpeedUmS: scanInfo?.max_speed }
+        );
+      }
       if (array) {
         task.scan.y_stack = { start: currentPosition.y, end: currentPosition.y + 500, step: 500 };
       }

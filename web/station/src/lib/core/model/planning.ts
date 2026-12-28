@@ -186,6 +186,44 @@ export interface FreeRunTiming {
   warnings: string[];
 }
 
+export const DEFAULT_FREE_RUN_DWELL_MS = 2.5;
+
+/**
+ * Pick a clean, stable free-run dwell time (ms/plane) that guarantees >= 2 raw frames per plane
+ * under `speedTolerance` (zero `freeRunTiming` warnings) while staying within stage max speed.
+ */
+export function recommendedFreeRunDwellMs(
+  cameras: readonly { rateLimitHz?: number | null; exposureMs?: number | null }[],
+  speedTolerance = 0.05,
+  options?: { spacingUm?: number; maxSpeedUmS?: number | null }
+): number {
+  const margin = 1 + (Number.isFinite(speedTolerance) && speedTolerance >= 0 ? speedTolerance : 0.05);
+  let slowestFrameMs = 0;
+  for (const { rateLimitHz, exposureMs } of cameras) {
+    if (typeof rateLimitHz === 'number' && Number.isFinite(rateLimitHz) && rateLimitHz > 0) {
+      slowestFrameMs = Math.max(slowestFrameMs, 1000 / rateLimitHz);
+    } else if (typeof exposureMs === 'number' && Number.isFinite(exposureMs) && exposureMs > 0) {
+      slowestFrameMs = Math.max(slowestFrameMs, exposureMs);
+    }
+  }
+  let targetMs = slowestFrameMs > 0 ? slowestFrameMs * 2 * margin : DEFAULT_FREE_RUN_DWELL_MS;
+  const spacingUm = options?.spacingUm;
+  const maxSpeedUmS = options?.maxSpeedUmS;
+  if (
+    typeof spacingUm === 'number' &&
+    Number.isFinite(spacingUm) &&
+    spacingUm > 0 &&
+    typeof maxSpeedUmS === 'number' &&
+    Number.isFinite(maxSpeedUmS) &&
+    maxSpeedUmS > 0
+  ) {
+    targetMs = Math.max(targetMs, ((spacingUm * margin) / maxSpeedUmS) * 1000);
+  }
+  // Round upward to a clean, human-readable step so it always clears the 2-frames/plane threshold.
+  const step = targetMs < 10 ? 0.5 : targetMs < 100 ? 1 : 5;
+  return Number((Math.ceil(targetMs / step - 1e-9) * step).toFixed(3));
+}
+
 /**
  * Free-run X-Scan timing, mirroring the instrument's free-run planner: the dwell time sets the stage
  * speed, and each camera's acquisition rate limit sets its frame period. Warns when a plane would draw

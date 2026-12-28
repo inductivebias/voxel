@@ -15,7 +15,13 @@
     type TileOrder,
     type XYMode
   } from '$lib/core/model';
-  import { type FreeRunTiming, freeRunTiming, roundScanEnd, scanTimingWarnings } from '$lib/core/model/planning';
+  import {
+    type FreeRunTiming,
+    freeRunTiming,
+    recommendedFreeRunDwellMs,
+    roundScanEnd,
+    scanTimingWarnings
+  } from '$lib/core/model/planning';
   import { prefs } from '$lib/core/prefs';
   import { getSpatialUnit } from '$lib/core/spatial-units';
   import FieldRow from '$lib/features/run/FieldRow.svelte';
@@ -319,6 +325,29 @@
     const value = instrument.devices.get(cameraId)?.getProp('acquisition_rate_limit_hz')?.value;
     return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
   }
+
+  const recommendedDwellMs = $derived.by(() => {
+    const wiring = instrument?.hal.continuous_scan;
+    if (!instrument || !task?.scan || !freeRun || task.scan.overview || !wiring) return null;
+    const cameras = task.profiles.flatMap((profileId) => {
+      const profile = instrument.imaging.profiles[profileId];
+      return profileCameraIds(profileId).map((id) => {
+        const propExp = profile?.props[id]?.exposure_time_ms;
+        const liveExp = instrument.devices.get(id)?.getProp('exposure_time_ms')?.value;
+        return {
+          rateLimitHz: cameraRateLimit(profileId, id),
+          exposureMs: typeof propExp === 'number' ? propExp : typeof liveExp === 'number' ? liveExp : null
+        };
+      });
+    });
+    const scanInfo = instrument.stage[task.scan.axis]?.getProp('continuous_scan_info')?.value as
+      | { max_speed?: number }
+      | undefined;
+    return recommendedFreeRunDwellMs(cameras, wiring.speed_tolerance, {
+      spacingUm: task.scan.spacing,
+      maxSpeedUmS: scanInfo?.max_speed
+    });
+  });
 
   function profileFreeRunTiming(profileId: string): FreeRunTiming | null {
     const wiring = instrument?.hal.continuous_scan;
@@ -691,22 +720,19 @@
               ? (task.scan.overview_pixel_x_um ?? task.scan.overview_pixel_um ?? 10)
               : task.scan.spacing}
             {@const speedMmS = task.scan.dwell_time_ms ? stepUm / task.scan.dwell_time_ms : null}
-            {@const dwellDisabled = disabled || (!task.scan.overview && !instrument.state.output.live_resample)}
             <FieldRow label="Dwell time">
               <div class="grid grid-cols-2 items-center gap-2">
-                <div class={dwellDisabled ? 'opacity-50' : ''}>
-                  <NumberBox
-                    value={task.scan.dwell_time_ms ?? undefined}
-                    min={0.001}
-                    step={0.001}
-                    bigStep={1}
-                    suffix="ms"
-                    aria-label="Dwell time per plane in milliseconds"
-                    onEditStart={() => instrument.edits.hold()}
-                    onChange={(dwell_time_ms, edit) => updateScan({ dwell_time_ms }, edit)}
-                    disabled={dwellDisabled}
-                  />
-                </div>
+                <NumberBox
+                  value={task.scan.dwell_time_ms ?? undefined}
+                  min={0.001}
+                  step={0.001}
+                  bigStep={1}
+                  suffix="ms"
+                  aria-label="Dwell time per plane in milliseconds"
+                  onEditStart={() => instrument.edits.hold()}
+                  onChange={(dwell_time_ms, edit) => updateScan({ dwell_time_ms }, edit)}
+                  {disabled}
+                />
                 <NumberBox
                   value={speedMmS ?? undefined}
                   min={0.001}
@@ -740,6 +766,16 @@
               {:else}
                 Time to cross one sampling step; longer dwell gives each plane more light. Stage speed = sampling ÷
                 dwell.
+              {/if}
+              {#if recommendedDwellMs != null && task.scan.dwell_time_ms !== recommendedDwellMs}
+                <button
+                  type="button"
+                  class="ml-1.5 font-mono text-accent-fg hover:underline disabled:opacity-50"
+                  onclick={() => updateScan({ dwell_time_ms: recommendedDwellMs })}
+                  {disabled}
+                >
+                  Use recommended ({recommendedDwellMs} ms)
+                </button>
               {/if}
             </p>
           {:else}
