@@ -575,26 +575,34 @@
   }
 
   function scanTaskKind(candidate: {
-    scan?: { axis?: string; overview?: boolean; strips?: unknown[] | null; y_stack?: unknown } | null;
-  }): 'overview' | 'scout_roi' | 'xy_array' | 'line' | null {
+    scan?: {
+      axis?: string;
+      overview?: boolean;
+      strips?: unknown[] | null;
+      y_stack?: unknown;
+      z_stack?: unknown;
+    } | null;
+  }): 'overview' | 'scout_roi' | 'xyz_array' | 'xy_array' | 'line' | null {
     const scan = candidate.scan;
     if (!scan || scan.axis !== 'x') return null;
     if (scan.overview) return 'overview';
     if (scan.strips?.length) return 'scout_roi';
+    if (scan.z_stack) return 'xyz_array';
     return scan.y_stack ? 'xy_array' : 'line';
   }
 
-  async function addLine(array = false): Promise<void> {
+  async function addLine(kind: 'line' | 'xy_array' | 'xyz_array' = 'line'): Promise<void> {
     const target = instrument;
     const z = target?.stage.z.position?.value;
     if (!target || !currentPosition || z == null || !currentProfile || locked) return;
     const task = createLineTask({ ...currentPosition, z }, currentProfile, target.hal.continuous_scan?.axis ?? 'x');
-    const wantedKind = array ? 'xy_array' : 'line';
-    const previous = [...target.plan].reverse().find((candidate) => scanTaskKind(candidate) === wantedKind);
-    if (array && previous?.scan) {
+    const isArray = kind !== 'line';
+    const previous = [...target.plan].reverse().find((candidate) => scanTaskKind(candidate) === kind);
+    if (isArray && previous?.scan) {
       task.scan = {
         ...previous.scan,
         strips: null,
+        z_stack: null,
         overview: false,
         overview_pixel_um: undefined,
         overview_pixel_x_um: undefined,
@@ -623,8 +631,13 @@
           { spacingUm: task.scan.spacing, maxSpeedUmS: scanInfo?.max_speed }
         );
       }
-      if (array) {
-        task.scan.y_stack = { start: currentPosition.y, end: currentPosition.y + 500, step: 500 };
+      if (isArray) {
+        const yStep = previous?.scan?.y_stack?.step ?? 500;
+        task.scan.y_stack = { start: currentPosition.y, end: currentPosition.y + yStep, step: yStep };
+      }
+      if (kind === 'xyz_array') {
+        const zStep = previous?.scan?.z_stack?.step ?? 200;
+        task.scan.z_stack = { start: z, end: z + zStep, step: zStep };
       }
     }
     await target.addTask(task);
@@ -645,6 +658,7 @@
           start: currentPosition.x,
           end: currentPosition.x + 1000,
           strips: null,
+          z_stack: null,
           overview: true,
           y_stack: {
             start: currentPosition.y,
@@ -749,10 +763,20 @@
       disabled={!canAddPosition ||
         instrument?.stage.z.position?.value == null ||
         instrument?.hal.continuous_scan?.axis !== 'x'}
-      onclick={() => reportFailure(addLine(true))}
+      onclick={() => reportFailure(addLine('xy_array'))}
       title="Repeat X sweeps at successive Y positions, holding Z fixed"
     >
       <Plus class="size-3.5" /> XY-Scan
+    </Button>
+    <Button
+      variant="outline"
+      disabled={!canAddPosition ||
+        instrument?.stage.z.position?.value == null ||
+        instrument?.hal.continuous_scan?.axis !== 'x'}
+      onclick={() => reportFailure(addLine('xyz_array'))}
+      title="Repeat XY sweeps across stepped Z planes"
+    >
+      <Plus class="size-3.5" /> XYZ-Scan
     </Button>
     <Button
       variant="outline"
@@ -841,11 +865,13 @@
                       ? '2D overview'
                       : task.scan?.strips?.length
                         ? 'Scout ROI'
-                        : task.scan?.y_stack
-                          ? 'XY-Scan'
-                          : task.scan
-                            ? 'X-Scan'
-                            : TASK_TYPES[task.xy.mode]}
+                        : task.scan?.z_stack
+                          ? 'XYZ-Scan'
+                          : task.scan?.y_stack
+                            ? 'XY-Scan'
+                            : task.scan
+                              ? 'X-Scan'
+                              : TASK_TYPES[task.xy.mode]}
                   </Badge>
                   {#if instrument}
                     <span class="text-sm text-fg-muted tabular-nums">{plural(taskVolumes(task.id), 'volume')}</span>

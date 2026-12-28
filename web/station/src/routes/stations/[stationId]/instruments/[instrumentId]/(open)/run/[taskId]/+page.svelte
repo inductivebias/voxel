@@ -487,7 +487,7 @@
         {/if}
         <li>{scan.axis.toUpperCase()} stage speed: {speed.toFixed(3)} µm/s</li>
         <li>{free ? 'Planes' : 'Frames per camera'}: {planes.toLocaleString()}</li>
-        <li>Scan duration{scan.y_stack ? ' per sweep' : ''}: {duration.toFixed(1)} s</li>
+        <li>Scan duration{scan.y_stack || scan.z_stack ? ' per sweep' : ''}: {duration.toFixed(1)} s</li>
         {#if scan.y_stack || scan.z_stack}
           <li>Z planes: {planeCount.toLocaleString()}</li>
           {#if scan.y_stack}<li>
