@@ -620,7 +620,9 @@ function normalizedRect(header?: PreviewSourceHeader): [number, number, number, 
 }
 
 /** Bounding-box extents across visible channels in stage orientation. */
-export function channelBoundingBox(channels: readonly PreviewRenderChannel[]): { maxW: number; maxH: number } {
+export function channelBoundingBox(
+  channels: readonly Pick<PreviewRenderChannel, 'visible' | 'rotationDeg' | 'sensorWidth' | 'sensorHeight'>[]
+): { maxW: number; maxH: number } {
   let maxW = 0;
   let maxH = 0;
   for (const channel of channels) {
