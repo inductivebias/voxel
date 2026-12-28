@@ -257,3 +257,36 @@ export function rangeFraction({ value, min, max }: NumericModel): number | null 
   if (Number.isNaN(value) || min == null || max == null || max <= min) return null;
   return Math.min(1, Math.max(0, (value - min) / (max - min)));
 }
+
+/** Normalized [0, 1] position of `value` along a logarithmic `[min, max]` scale (`min > 0`). */
+export function logFraction({ value, min, max }: NumericModel): number | null {
+  if (Number.isNaN(value) || min == null || max == null || min <= 0 || max <= min) return null;
+  const clamped = Math.min(max, Math.max(min, value));
+  return Math.min(1, Math.max(0, Math.log(clamped / min) / Math.log(max / min)));
+}
+
+/** Round a log-slider value cleanly (3 significant digits, respecting `step` and `[min, max]`). */
+function roundLogValue(raw: number, min: number, max: number, step: number | null): number {
+  const sig = Number(raw.toPrecision(3));
+  const snapped = step != null && step > 0 ? Math.round(sig / step) * step : sig;
+  const clamped = Math.min(max, Math.max(min, snapped));
+  return Number(clamped.toPrecision(6));
+}
+
+/** Convert a normalized [0, 1] log-slider position back into `[min, max]`. */
+export function valueFromLogFraction({ min, max, step }: NumericModel, fraction: number): number {
+  if (min == null || max == null || min <= 0 || max <= min) return NaN;
+  const f = Math.min(1, Math.max(0, fraction));
+  if (f === 0) return min;
+  if (f === 1) return max;
+  return roundLogValue(min * (max / min) ** f, min, max, step);
+}
+
+/** Multiplicative step (~12% per wheel notch) for Alt+scroll on a logarithmic slider. */
+export function stepLogNumber(model: NumericModel, direction: 1 | -1): number {
+  const { value, min, max, step } = model;
+  if (min == null || max == null || min <= 0 || max <= min) return stepNumber(model, direction);
+  if (Number.isNaN(value)) return direction > 0 ? min : max;
+  const next = value * 10 ** (direction / 20);
+  return roundLogValue(next, min, max, step);
+}

@@ -40,9 +40,17 @@ async def test_scaling_units_deadband_and_zero_stop() -> None:
     jog, axes, _busy = make_jog(z_units="mm")
     await jog.command((0.5, -2.0, 1.0))
     await jog.command((0.505, -2.0, 1.0))  # Within deadband; ignored.
+    await jog.command((0.5, -0.95, 1.0))  # Within 8% relative deadband at full speed; avoids Zaber ramp thrashing.
     assert axes["x"].calls == [("jog", 0.5 * MAX_JOG_SPEED_UM_S)]
     assert axes["y"].calls == [("jog", -MAX_JOG_SPEED_UM_S)]
     assert axes["z"].calls == [("jog", MAX_JOG_SPEED_UM_S / 1000)]
+
+    # Snapping up to full speed always issues a command, and direction reversal always issues a command.
+    await jog.command((0.95, -1.0, 1.0))
+    await jog.command((1.0, -1.0, 1.0))
+    assert axes["x"].calls[-2:] == [("jog", 0.95 * MAX_JOG_SPEED_UM_S), ("jog", MAX_JOG_SPEED_UM_S)]
+    await jog.command((-0.01, -1.0, 1.0))
+    assert axes["x"].calls[-1] == ("jog", -0.01 * MAX_JOG_SPEED_UM_S)
 
     await jog.command((0.0, 0.0, 0.0))
     assert [axis.calls[-1] for axis in axes.values()] == [("jog", 0.0)] * 3

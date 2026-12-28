@@ -14,6 +14,7 @@ export const JOG_SPEEDS: readonly { id: JogSpeed; label: string; scale: number }
 ];
 
 const DEAD_ZONE = 0.12;
+const SATURATION_ZONE = 0.95;
 const LINEAR_SHARE = 0.25;
 const SEND_INTERVAL_MS = 50;
 const BUTTON_B = 1;
@@ -23,7 +24,7 @@ const LOGICAL_AXES = ['x', 'y', 'z'] as const;
 type LogicalIdx = 0 | 1 | 2;
 
 function curve(mag: number): number {
-  const m = Math.min(1, Math.max(0, (mag - DEAD_ZONE) / (1 - DEAD_ZONE)));
+  const m = Math.min(1, Math.max(0, (mag - DEAD_ZONE) / (SATURATION_ZONE - DEAD_ZONE)));
   return LINEAR_SHARE * m + (1 - LINEAR_SHARE) * m ** 3;
 }
 

@@ -14,6 +14,8 @@ JOG_AXES = ("x", "y", "z")
 MAX_JOG_SPEED_UM_S = 2000.0
 JOG_WATCHDOG_S = 0.3
 _RECOMMAND_FRACTION = 0.02
+_RECOMMAND_RELATIVE = 0.08
+_FULL_SPEED_SNAP = 0.99
 _UM_PER_UNIT = {"nm": 1e-3, "um": 1.0, "mm": 1e3}
 
 
@@ -70,7 +72,13 @@ class StageJog:
     def _needs_command(self, current: float, target: float) -> bool:
         if target == 0 or current == 0:
             return target != current
-        return abs(target - current) > _RECOMMAND_FRACTION * self._max_speed
+        if (target > 0) != (current > 0):
+            return True
+        full = _FULL_SPEED_SNAP * self._max_speed
+        if abs(target) >= full > abs(current):
+            return True
+        threshold = max(_RECOMMAND_FRACTION * self._max_speed, _RECOMMAND_RELATIVE * abs(current))
+        return abs(target - current) > threshold
 
     def _reset_watchdog(self, moving: bool) -> None:
         if self._watchdog is not None and self._watchdog is not asyncio.current_task():

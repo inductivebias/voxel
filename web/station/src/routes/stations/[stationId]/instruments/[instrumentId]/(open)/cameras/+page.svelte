@@ -19,6 +19,7 @@
     locked: boolean;
     format?: (value: unknown) => string;
     select?: boolean;
+    scale?: 'linear' | 'log';
   };
 
   const fmtX = (v: unknown) => `${v}×`;
@@ -65,7 +66,7 @@
   }
 </script>
 
-{#snippet setting({ name, deviceId, prop, locked, format = valueText, select = false }: Setting)}
+{#snippet setting({ name, deviceId, prop, locked, format = valueText, select = false, scale = 'linear' }: Setting)}
   {#if prop}
     {@const fullName = prop.info.label ?? name}
     {@const units = prop.info.units ?? ''}
@@ -104,7 +105,7 @@
       {:else if prop.model instanceof NumericModel}
         <div class="min-w-0">
           {#if hasRange(prop.model)}
-            <Slider variant="bar" model={prop.model} disabled={!editable} aria-label={fullName} />
+            <Slider variant="bar" {scale} model={prop.model} disabled={!editable} aria-label={fullName} />
           {/if}
         </div>
         <NumberBox
@@ -266,7 +267,8 @@
             name: 'Exposure',
             deviceId: camera.id,
             prop: camera.getProp('exposure_time_ms'),
-            locked
+            locked,
+            scale: 'log'
           })}
           {@render setting({
             name: 'Frame rate',
