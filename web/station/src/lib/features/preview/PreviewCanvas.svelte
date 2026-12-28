@@ -487,14 +487,14 @@
   {/if}
 {/snippet}
 
-<div class="relative size-full {showOverlayTicks ? 'bg-black' : ''}">
+<div class="relative size-full bg-canvas">
   {#if showSeparate}
     {@const gutterX = axisTicksVisible.get() ? AXIS_GUTTER_X : 0}
     {@const gutterY = axisTicksVisible.get() ? AXIS_GUTTER_Y : 0}
     <div class="grid size-full grid-cols-2 gap-2 p-2">
       {#each visibleChannels as channel (channel.idx)}
         {@const extent = cameraExtent(channel)}
-        <div class="relative min-h-0 min-w-0 overflow-hidden rounded-md bg-black">
+        <div class="relative min-h-0 min-w-0 overflow-hidden rounded-md border border-line-faint bg-canvas">
           <div
             class="absolute"
             style:top="{gutterY}px"
