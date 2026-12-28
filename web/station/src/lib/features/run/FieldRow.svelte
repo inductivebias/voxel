@@ -5,16 +5,17 @@
 
   interface Props {
     label: string;
+    title?: string;
     trailing?: Snippet;
     children: Snippet;
     fieldsClass?: string;
   }
 
-  let { label, trailing, children, fieldsClass }: Props = $props();
+  let { label, title, trailing, children, fieldsClass }: Props = $props();
 </script>
 
 <div class="grid min-w-0 grid-cols-[6rem_minmax(0,1fr)] items-start gap-x-3" role="group" aria-label={label}>
-  <div class="flex h-ui-sm items-center gap-1.5 text-base text-fg-muted">
+  <div class="flex h-ui-sm items-center gap-1.5 text-base text-fg-muted" {title}>
     <span>{label}</span>
     {@render trailing?.()}
   </div>
