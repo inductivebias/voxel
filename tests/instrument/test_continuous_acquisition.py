@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
-from ome_zarr_writer import OMEZarrWriter, ScaleLevel, WriterConfig
+from ome_zarr_writer import Compression, OMEZarrWriter, ScaleLevel, WriterConfig
 from ome_zarr_writer.array.ts import TSArrayReader
 from ome_zarr_writer.storage import Local
 from vxl_records import (
@@ -1926,3 +1926,49 @@ async def test_live_resample_matches_offline_and_respects_keep_sensor_stream(
         assert np.array_equal(live_arr, offline_arr)
     else:
         assert not sensor_dir.exists()
+
+
+@pytest.mark.parametrize("keep_sensor_stream", [False, True])
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "free_run": {}}], indirect=True)
+async def test_live_resample_writes_raw_l0_s1_when_sensor_stream_not_kept(
+    opened_instrument: Instrument,
+    free_running_camera: "_FreeRunningCamera",
+    monkeypatch: pytest.MonkeyPatch,
+    keep_sensor_stream: bool,
+) -> None:
+    instrument = opened_instrument
+    await instrument.update_output(
+        WriterPatch(
+            live_resample=True,
+            keep_sensor_stream=keep_sensor_stream,
+            max_level=ScaleLevel.L3,
+            compression=Compression.BLOSC_ZSTD,
+            skip_empty_chunks=True,
+            use_gpu=True,
+        )
+    )
+    await add_free_run_line(instrument, dwell_time_ms=100.0)
+    monkeypatch.setattr(instrument, "_finalize_live_resample", lambda *_args, **_kwargs: None)
+    captured_settings: list[Any] = []
+    original_open = free_running_camera.open_stack
+
+    async def spy_open(*args: Any, **kwargs: Any) -> LocalLocation:
+        captured_settings.append(kwargs["settings"])
+        return await original_open(*args, **kwargs)
+
+    monkeypatch.setattr(instrument._hal.cameras["camera_1"], "open_stack", spy_open)
+    await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=30)
+
+    assert len(captured_settings) == 1
+    s1_settings = captured_settings[0]
+    if keep_sensor_stream:
+        assert s1_settings.max_level == ScaleLevel.L3
+        assert s1_settings.compression == Compression.BLOSC_ZSTD
+        assert s1_settings.skip_empty_chunks is True
+        assert s1_settings.use_gpu is True
+    else:
+        assert s1_settings.max_level == ScaleLevel.L0
+        assert s1_settings.compression == Compression.NONE
+        assert s1_settings.skip_empty_chunks is False
+        assert s1_settings.use_gpu is False

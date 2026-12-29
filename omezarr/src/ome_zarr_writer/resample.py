@@ -40,7 +40,7 @@ from ome_zarr_writer.dataset import DownscaleType, OmeZarrDataset, ScaleLevel
 from ome_zarr_writer.deskew import l0_physical_matrix, shear_xz_from_angle, two_tap
 from ome_zarr_writer.sizing import MIN_SLOTS
 from ome_zarr_writer.storage import Local, S3Store, Storage
-from ome_zarr_writer.writer import OMEZarrWriter, WriterConfig, _as_ome_zarr
+from ome_zarr_writer.writer import OMEZarrWriter, WriterConfig, WriterSettings, _as_ome_zarr
 
 if TYPE_CHECKING:
     from ome_zarr_writer.resample_gpu import CudaPlaneAccumulator
@@ -1294,6 +1294,7 @@ def resample_dataset(  # noqa: C901
     overview_drop_axis: ProjectionAxis = "z",
     on_plane: Callable[[np.ndarray], None] | None = None,
     reverse_pass: bool = False,
+    output_settings: WriterSettings | None = None,
 ) -> ResampleResult:
     """Stream S1 frames from `source` onto the TTL planes and write C1 to `storage`.
 
@@ -1352,23 +1353,47 @@ def resample_dataset(  # noqa: C901
     multiscales = meta.group.attributes.ome.multiscales
     omero = meta.group.attributes.ome.omero
     n_out, out_h, out_w = mapping.out_shape
-    config = WriterConfig(
-        volume_shape=UIVec3D(z=n_out, y=out_h, x=out_w),
-        voxel_size=voxel,
-        voxel_unit=meta.voxel_unit,
-        dtype=meta.dtype,
-        max_level=meta.max_level,
-        downscale_type=multiscales[0].type if multiscales and multiscales[0].type else DownscaleType.GAUSSIAN,
-        origin=origin,
-        shear_xz=shear_xz,
-        shear_yz=shear_yz,
-        channel_label=omero.channels[0].label if omero and omero.channels else "channel 0",
-        channel_color=omero.channels[0].color if omero and omero.channels else "FFFFFF",
-        darkfield=meta.group.attributes.darkfield,
-    )
+    if output_settings is not None:
+        config = WriterConfig(
+            volume_shape=UIVec3D(z=n_out, y=out_h, x=out_w),
+            voxel_size=voxel,
+            voxel_unit=meta.voxel_unit,
+            dtype=meta.dtype,
+            max_level=output_settings.max_level,
+            downscale_type=output_settings.downscale_type,
+            compression=output_settings.compression,
+            compression_level=output_settings.compression_level,
+            compression_shuffle=output_settings.compression_shuffle,
+            skip_empty_chunks=output_settings.skip_empty_chunks,
+            shard_z_chunks=output_settings.shard_z_chunks,
+            batch_z_shards=output_settings.batch_z_shards,
+            target_shard_gb=output_settings.target_shard_gb,
+            use_gpu=output_settings.use_gpu,
+            origin=origin,
+            shear_xz=shear_xz,
+            shear_yz=shear_yz,
+            channel_label=omero.channels[0].label if omero and omero.channels else "channel 0",
+            channel_color=omero.channels[0].color if omero and omero.channels else "FFFFFF",
+            darkfield=meta.group.attributes.darkfield,
+        )
+    else:
+        config = WriterConfig(
+            volume_shape=UIVec3D(z=n_out, y=out_h, x=out_w),
+            voxel_size=voxel,
+            voxel_unit=meta.voxel_unit,
+            dtype=meta.dtype,
+            max_level=meta.max_level,
+            downscale_type=multiscales[0].type if multiscales and multiscales[0].type else DownscaleType.GAUSSIAN,
+            origin=origin,
+            shear_xz=shear_xz,
+            shear_yz=shear_yz,
+            channel_label=omero.channels[0].label if omero and omero.channels else "channel 0",
+            channel_color=omero.channels[0].color if omero and omero.channels else "FFFFFF",
+            darkfield=meta.group.attributes.darkfield,
+        )
 
     reader = TSArrayReader(source / "0", store=source_store)
-    writer = OMEZarrWriter(backend=backend, slots=slots)
+    writer = OMEZarrWriter(backend=None if output_settings is not None else backend, slots=slots)
 
     want_2d = image_2d_storage is not None or overview_storage is not None
     overview = _OverviewAccumulator(overview_drop_axis, mapping.out_shape) if want_2d else None

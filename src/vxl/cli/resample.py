@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Literal, TextIO
 
 import numpy as np
-from ome_zarr_writer import Local
+from ome_zarr_writer import Local, WriterSettings
 from ome_zarr_writer.dataset import OmeZarrDataset
 from ome_zarr_writer.resample import (
     READOUT_ORDERS,
@@ -440,6 +440,7 @@ class _Run:
     use_gpu: bool
     source_dir: Path | None
     discard_source: bool
+    output_settings: WriterSettings | None
     on_plane: Callable[[str, np.ndarray], None] | None
     out_dir: Path
     staging: Path
@@ -486,6 +487,7 @@ def _resample_camera(run: _Run, camera_id: str, acquired: AcquiredImage | None, 
             (lambda plane, _cb=cb, _ch=camera.channel: _cb(_ch, plane)) if (cb := run.on_plane) is not None else None
         ),
         reverse_pass=in_stage_coordinates and scan.scan_direction == -1,
+        output_settings=run.output_settings,
     )
     target = out_dir / outputs.c1
     gaps = _planes_with_gaps(result.coverage)
@@ -584,6 +586,7 @@ def resample_pass(
     use_gpu: bool = False,
     source_dir: Path | None = None,
     discard_source: bool = False,
+    output_settings: WriterSettings | None = None,
     on_plane: Callable[[str, np.ndarray], None] | None = None,
     overwrite: bool = False,
     stdout: TextIO,
@@ -622,6 +625,7 @@ def resample_pass(
         use_gpu=use_gpu,
         source_dir=source_dir,
         discard_source=discard_source,
+        output_settings=output_settings,
         on_plane=on_plane,
         out_dir=out_dir,
         staging=staging,

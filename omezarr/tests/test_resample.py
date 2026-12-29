@@ -7,14 +7,17 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from ome_zarr_writer import (
+    Compression,
     DownscaleType,
     Dtype,
     Local,
+    OmeZarrDataset,
     ScaleLevel,
     UIVec3D,
     UVec3D,
     Vec3D,
     WriterConfig,
+    WriterSettings,
 )
 from ome_zarr_writer.array.ts import TSArrayReader, TSArrayWriter
 from ome_zarr_writer.deskew import deskew_slice, deskew_volume
@@ -650,3 +653,43 @@ def test_resample_dataset_writes_single_level_2d_outputs_when_source_has_l3(tmp_
         data = TSArrayReader(target / "0").read_3d(0, 1)
         assert data.shape == expected_shape
         np.testing.assert_array_equal(data, 1234)
+
+
+def test_resample_dataset_forwards_output_settings_from_raw_l0_source(tmp_path: Path) -> None:
+    """When S1 is a temporary uncompressed L0 dataset, output_settings configures C1's pyramid and codec."""
+    grid = WriterConfig(
+        volume_shape=UIVec3D(z=8, y=16, x=16),
+        voxel_size=UVec3D(z=2.0, y=1.0, x=1.0),
+        dtype=Dtype.UINT16,
+        max_level=ScaleLevel.L0,
+        compression=Compression.NONE,
+        origin=Vec3D(z=0.0, y=0.0, x=0.0),
+        channel_label="green",
+    )
+    frames = np.arange(8 * 16 * 16, dtype=np.uint16).reshape((8, 16, 16))
+    source = _write_dataset(tmp_path / "s1", grid, frames)
+    ttl = 0.003 * np.arange(9)
+    desired = WriterSettings(
+        max_level=ScaleLevel.L2,
+        downscale_type=DownscaleType.MAX,
+        compression=Compression.BLOSC_ZSTD,
+    )
+
+    result = resample_dataset(
+        source,
+        Local(target=tmp_path / "c1"),
+        ttl_s=ttl,
+        timing=FrameTiming(frame_start_s=ttl[:-1], frame_end_s=ttl[1:]),
+        plane_spacing=2.0,
+        output_frame="camera",
+        output_settings=desired,
+    )
+
+    meta = OmeZarrDataset.read_metadata(Path(result.target))
+    assert meta.max_level == ScaleLevel.L2
+    multiscales = meta.group.attributes.ome.multiscales
+    assert multiscales is not None
+    assert multiscales[0].type == DownscaleType.MAX
+    zarr_meta = (Path(result.target) / "0" / "zarr.json").read_text(encoding="utf-8")
+    assert '"cname":"zstd"' in zarr_meta or '"cname": "zstd"' in zarr_meta
+    assert (Path(result.target) / "2" / "zarr.json").is_file()

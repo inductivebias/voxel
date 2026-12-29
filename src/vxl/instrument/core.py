@@ -18,6 +18,7 @@ from typing import Annotated, Any, Literal, Self
 
 import numpy as np
 from cloudpathlib import S3Path
+from ome_zarr_writer import Compression, ScaleLevel
 from pydantic import BaseModel, Field, ValidationError
 from vxl_records import (
     AcquisitionManifest,
@@ -3579,6 +3580,7 @@ class Instrument:
                 sheet_angle_deg=output.sheet_angle_deg,
                 sheet_axis=output.sheet_axis,
                 use_gpu=output.use_gpu,
+                output_settings=output,
                 on_plane=_on_plane if loop is not None else None,
                 stdout=io.StringIO(),
             )
@@ -3659,6 +3661,16 @@ class Instrument:
         """
         volume = manifest.volumes[volume_index]
         settings = self._store.value.output
+        if frames is not None and settings.live_resample and not settings.keep_sensor_stream:
+            # S1 is only a temporary L0 input for resampling; skip its pyramid, compression, and GPU pass.
+            settings = settings.model_copy(
+                update={
+                    "max_level": ScaleLevel.L0,
+                    "compression": Compression.NONE,
+                    "skip_empty_chunks": False,
+                    "use_gpu": False,
+                }
+            )
         if manifest.tracker is None or (acquisition_id := manifest.tracker.acquisition_id) is None:
             raise RuntimeError("the running acquisition has no acq- ID to record its datasets under")
         opened_at = datetime.datetime.now(tz=datetime.UTC)
