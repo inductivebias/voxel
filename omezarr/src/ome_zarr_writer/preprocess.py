@@ -272,7 +272,7 @@ def _cuda_sum_bin_kernel(
             for dx in range(bin_x):
                 acc_u += numba.uint64(vol_in[z, y0 + dy, x0 + dx])
         max_u = numba.uint64(max_val)
-        vol_out[z, yo, xo] = max_u if acc_u > max_u else acc_u
+        vol_out[z, yo, xo] = max_u if acc_u > max_u else acc_u  # noqa: FURB136
     else:
         acc_f = numba.float32(0.0)
         for dy in range(bin_y):
@@ -282,17 +282,17 @@ def _cuda_sum_bin_kernel(
 
 
 @cuda.jit(device=True, inline=True)
-def _cuda_median9_f32(
-    p0: numba.float32,
-    p1: numba.float32,
-    p2: numba.float32,
-    p3: numba.float32,
-    p4: numba.float32,
-    p5: numba.float32,
-    p6: numba.float32,
-    p7: numba.float32,
-    p8: numba.float32,
-) -> numba.float32:
+def _cuda_median9_f32(  # noqa: C901 - optimal 19-CAS median-of-9 sorting network
+    p0: float,
+    p1: float,
+    p2: float,
+    p3: float,
+    p4: float,
+    p5: float,
+    p6: float,
+    p7: float,
+    p8: float,
+) -> Any:
     """Register-only optimal 19-CAS median-of-9 network (zero local memory)."""
     if p1 > p2:
         p1, p2 = p2, p1
@@ -572,7 +572,18 @@ def filter_and_bin_volume(
             d_out = _get_cached_device_buf(_d_out_cache, (z, y_out, x_out), vol_c.dtype)
             d_in.copy_to_device(vol_c)
             _cuda_bin_dispatch(
-                d_in, d_out, z, y_out, x_out, int(bin_y), int(bin_x), pf, int(filter_size), bm, float(highpass_add), vol_c.dtype
+                d_in,
+                d_out,
+                z,
+                y_out,
+                x_out,
+                int(bin_y),
+                int(bin_x),
+                pf,
+                int(filter_size),
+                bm,
+                float(highpass_add),
+                vol_c.dtype,
             )
             d_out.copy_to_host(out)
         return out

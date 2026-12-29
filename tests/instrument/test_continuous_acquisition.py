@@ -84,7 +84,12 @@ def instrument_config(instrument_config: InstrumentConfig, scan_options: dict[st
     devices = config["hal"]["devices"]
     devices["daq"]["init"]["edge_source"] = "pfi1"
     axis = options.get("axis", "z")
+    for axis_name in ("x_axis", "y_axis", "z_axis"):
+        if axis_name in devices:
+            # Fast non-scan moves (pre-move/return/Y/Z positioning); prepare() still applies the planned scan speed.
+            devices[axis_name]["init"]["speed"] = 100_000.0
     devices[f"{axis}_axis"]["init"]["scan_edge_spacing"] = 20.0
+    devices[f"{axis}_axis"]["init"].setdefault("scan_max_speed", 5000.0)
     devices["scan_recorder"] = {
         "target": "vxl.devices.daq.SimulatedPositionRecorder",
         "init": {
@@ -538,7 +543,7 @@ async def test_free_run_line_without_dwell_time_is_refused_before_motion(
     assert task.scan is not None
     # Automatic camera timing is deferred until the profile is applied; a missing dwell time is not.
     await instrument.update_task(task.id, TaskPatch(scan=task.scan.model_copy(update={"camera_rate_fraction": 0.95})))
-    with pytest.raises(OperationRejectedError, match="need a dwell time"):
+    with pytest.raises(OperationRejectedError, match="need dwell_time_ms or target_frame_rate_hz"):
         await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
     assert not await records.acquisitions.list_manifests()
     assert await instrument._hal.stage.x.get_position() == 0

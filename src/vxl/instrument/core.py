@@ -3740,14 +3740,8 @@ class Instrument:
         for volume in volumes:
             if not self._uses_continuous(volume):
                 continue
-            if (
-                self._free_runs(volume)
-                and volume.scan is not None
-                and self._free_run_dwell_ms(volume.scan) is None
-            ):
-                found[
-                    f"Task '{volume.task}': free-run line scans need dwell_time_ms or target_frame_rate_hz"
-                ] = None
+            if self._free_runs(volume) and volume.scan is not None and self._free_run_dwell_ms(volume.scan) is None:
+                found[f"Task '{volume.task}': free-run line scans need dwell_time_ms or target_frame_rate_hz"] = None
                 continue
             # Camera timing must be queried after this volume's profile has been applied.
             if volume.scan is not None and self._needs_applied_timing(volume):
