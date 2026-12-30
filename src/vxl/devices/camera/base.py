@@ -424,13 +424,13 @@ class CameraController(DeviceController["Camera"]):
                 self._frame_idx = idx + 1
                 if not self._previewer.overview_busy:
                     raw = scratch.copy()
-                    if self.device.has_gpu_binning:
-                        kw = self.device.gpu_binning_kwargs
+                    kw = self.device.gpu_binning_kwargs
+                    if kw["bin_y"] > 1 or kw["bin_x"] > 1 or kw["pre_filter"] is not PreFilterType.NONE:
                         frame = filter_and_bin_2d(raw, **kw)
                         valid_bits = self._valid_bits_for(kw)
                     else:
                         frame = raw
-                        valid_bits = PIXEL_FMT_TO_VALID_BITS[cast("PixelFormat", str(self.device.pixel_format))]
+                        valid_bits = self._valid_bits_for(None)
                     loop.call_soon_threadsafe(_submit, frame, idx, valid_bits)
                 else:
                     self._previewer.health.record_frame()
@@ -491,7 +491,7 @@ class CameraController(DeviceController["Camera"]):
         return bits
 
     def _valid_bits(self) -> ValidBits:
-        return self._valid_bits_for(self.device.gpu_binning_kwargs if self.device.has_gpu_binning else None)
+        return self._valid_bits_for(self.device.gpu_binning_kwargs)
 
     def _gpu_meta(self) -> dict[str, Any]:
         return {

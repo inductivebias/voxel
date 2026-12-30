@@ -140,6 +140,12 @@ async def test_update_optics_persists_to_config_yaml_and_resamples_fov(
     assert meta["o3"] == "nikon_25x"
     assert meta["magnification"] == pytest.approx(0.984 * 200.0 / 8.0)
 
+    # Hardware snapshot written into AcquisitionManifest reflects updated optics & derived magnification.
+    hw_snapshot = instrument._hal.topology.model_dump(mode="json")
+    assert hw_snapshot["optics"]["o3"] == "nikon_25x"
+    assert hw_snapshot["detection"]["camera_1"]["tube_lens"] == "mamiya_200"
+    assert hw_snapshot["detection"]["camera_1"]["magnification"] == pytest.approx(0.984 * 200.0 / 8.0)
+
     # Persisted to config.yaml and survives reload.
     reloaded = InstrumentStore.load(instrument.path)
     assert reloaded.config.hal.optics is not None

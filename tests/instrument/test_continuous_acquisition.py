@@ -1441,6 +1441,28 @@ async def test_held_z_outside_limits_is_rejected_before_motion(opened_instrument
 
 
 @pytest.mark.parametrize("scan_options", [{"axis": "x"}], indirect=True)
+async def test_cancel_during_held_z_positioning_halts_z(opened_instrument, records, writer, monkeypatch):
+    instrument = opened_instrument
+    await add_line(instrument, z=120)
+    positioning = asyncio.Event()
+
+    async def moving(*_args, **_kwargs):
+        positioning.set()
+        await asyncio.Event().wait()
+
+    halt = AsyncMock()
+    monkeypatch.setattr(instrument._hal.stage.z, "move_abs", moving)
+    monkeypatch.setattr(instrument._hal.stage.z, "halt", halt)
+    started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(positioning.wait(), 5)
+    await instrument.stop_acquisition()
+    manifest = await records.acquisitions.get(started.id)
+    assert manifest.status is AcquisitionStatus.CANCELLED
+    halt.assert_awaited_once()
+    assert not writer.batches
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x"}], indirect=True)
 async def test_z_stack_outside_limits_is_rejected_before_motion(opened_instrument, writer):
     instrument = opened_instrument
     await add_line(instrument)
