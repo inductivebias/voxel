@@ -183,7 +183,21 @@ _WORKER_STATE: dict[str, OutputSetup] = {}  # holds the current "setup"; a dict 
 _LAYER_WARNED: list[bool] = []  # one-shot latch for the threading-layer warning (list mutated in place, no `global`)
 _WORKER_GPU_WS: dict[str, Any] = {}
 _WORKER_PINNED_L0: list[np.ndarray] = []
+_PIN_FAIL_WARNED: list[bool] = []
 _GPU_FALLBACK_WARNED: list[bool] = []
+
+
+def _ensure_pinned_l0(arr: np.ndarray, register_fn: Any) -> None:
+    if _WORKER_PINNED_L0:
+        return
+    if register_fn(arr):
+        _WORKER_PINNED_L0.append(arr)
+    elif not _PIN_FAIL_WARNED:
+        _PIN_FAIL_WARNED.append(True)
+        log.warning(
+            "cudaHostRegister failed for %.1f MiB L0 buffer; H2D uploads will use unpinned staging",
+            arr.nbytes / (1024 * 1024),
+        )
 
 
 def _worker_init(shm_layout: list[tuple[int, str, tuple[int, int, int]]], dtype_str: str) -> None:
@@ -237,8 +251,8 @@ def _worker_bind_output(setup: OutputSetup) -> None:
 
         if is_gpu_available():
             src_full = _WORKER_RAW.get("raw", _WORKER_ARRAYS.get(ScaleLevel.L0))
-            if src_full is not None and not _WORKER_PINNED_L0 and register_pinned_host_memory(src_full):
-                _WORKER_PINNED_L0.append(src_full)
+            if src_full is not None:
+                _ensure_pinned_l0(src_full, register_pinned_host_memory)
             with _gpu_worker_slot():
                 if src_full is not None:
                     warmup_gpu_pyramid(src_full.dtype, setup.reduction)
@@ -403,8 +417,7 @@ def _worker_process_and_write_gpu(max_level_value: int, filled_l0: int, batch_id
     l0_full = _WORKER_ARRAYS[ScaleLevel.L0]
     raw_full = _WORKER_RAW.get("raw")
     src_full = raw_full if raw_full is not None else l0_full
-    if not _WORKER_PINNED_L0 and register_pinned_host_memory(src_full):
-        _WORKER_PINNED_L0.append(src_full)
+    _ensure_pinned_l0(src_full, register_pinned_host_memory)
 
     all_gpu_writers = all(_is_gpu_writer(_WORKER_WRITERS[lvl]) for lvl in setup.levels)
     z_start = batch_idx * setup.batch_z

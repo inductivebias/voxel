@@ -13,6 +13,9 @@ from ome_zarr_writer.resample import _accumulate_coverage, _int_bounds
 gpu_resample_available = is_gpu_available
 
 
+_MIN_PLANE_OVERLAP = 1e-5  # ignore zero-measure float rounding slivers on exact plane boundaries
+
+
 @cuda.jit(device=True)
 def _searchsorted_right(arr: Any, val: float, lo: int, hi: int) -> int:
     while lo < hi:
@@ -54,10 +57,37 @@ def _plane_time(
 
 
 @cuda.jit(device=True)
-def _two_tap(coord: float) -> tuple[int, float, float]:
+def _plane_coord(
+    t: float,
+    knots: Any,
+    n_knots: int,
+    t_first: float,
+    t_last: float,
+    first_span: float,
+    last_span: float,
+) -> float:
+    times = knots[0]
+    zs = knots[1]
+    if t < t_first:
+        return (t - t_first) / first_span
+    if t >= t_last:
+        return zs[n_knots - 1] + (t - t_last) / last_span
+    i = _searchsorted_right(times, t, 0, n_knots) - 1
+    if i < 0:
+        i = 0
+    elif i >= n_knots - 1:
+        i = n_knots - 2
+    dt = times[i + 1] - times[i]
+    if dt <= 0.0:
+        return zs[i]
+    return zs[i] + (t - times[i]) / dt * (zs[i + 1] - zs[i])
+
+
+@cuda.jit(device=True)
+def _two_tap(coord: float) -> tuple[int, Any, Any]:
     i = int(math.floor(coord))  # noqa: RUF046 - Numba CUDA floor returns float unless cast
-    f = coord - i
-    return i, 1.0 - f, f
+    f = coord - float32(i)
+    return i, float32(1.0) - f, f
 
 
 @cuda.jit(device=True)
@@ -70,10 +100,6 @@ def _cuda_splat_pixels(
     frame: Any,
     t0: Any,
     t1: Any,
-    z0_arr: Any,
-    z1_arr: Any,
-    row_j_lo: Any,
-    row_j_hi: Any,
     knots: Any,
     n_planes: float,
     t_first: float,
@@ -95,27 +121,41 @@ def _cuda_splat_pixels(
         return
 
     n_slots, out_h, out_w = total.shape
+    n_knots = knots.shape[1]
     g0, g1, g2 = g[0], g[1], g[2]
 
-    z0 = z0_arr[y]
-    z1 = z1_arr[y]
+    z0 = _plane_coord(t_start, knots, n_knots, t_first, t_last, first_span, last_span)
+    z1 = _plane_coord(t_end, knots, n_knots, t_first, t_last, first_span, last_span)
     lo_z = z0 if z0 >= 0.0 else 0.0  # noqa: FURB136 - avoid Numba CUDA ol_max overload bug
     hi_z = z1 if z1 <= n_planes else n_planes  # noqa: FURB136
     if hi_z <= lo_z:
         return
-    j_lo = row_j_lo[y]
-    j_hi = row_j_hi[y]
+    zs = knots[1]
+    j_lo = _searchsorted_right(zs, lo_z, 0, n_knots) - 1
+    if j_lo < 0:  # noqa: PLR1730 - avoid Numba CUDA overload issues
+        j_lo = 0
+    j_hi = _searchsorted_right(zs, hi_z, j_lo, n_knots) + 1
+    if j_hi > n_knots:  # noqa: PLR1730
+        j_hi = n_knots
+    if j_hi < j_lo + 2:
+        j_hi = j_lo + 2 if j_lo + 2 <= n_knots else n_knots  # noqa: FURB136
     inv_duration = 1.0 / (t_end - t_start)
 
-    val = float(frame[y, x])
-    offset = m[0, 0] * y + m[0, 1] * x + m[0, 3]
-    k = int(math.floor(lo_z + offset))  # noqa: RUF046
-    while k < hi_z + offset:
-        k_lo = k - offset
-        k_hi = k + 1.0 - offset
+    val = float32(frame[y, x])
+    yf = float32(y)
+    xf = float32(x)
+    offset = float32(m[0, 0] * yf + m[0, 1] * xf + m[0, 3])
+    m1_base = float32(m[1, 0] * yf + m[1, 1] * xf + m[1, 3])
+    m2_base = float32(m[2, 0] * yf + m[2, 1] * xf + m[2, 3])
+    m12 = float32(m[1, 2])
+    m22 = float32(m[2, 2])
+    k = int(math.floor(lo_z + float(offset)))  # noqa: RUF046
+    while k < hi_z + float(offset):
+        k_lo = k - float(offset)
+        k_hi = k + 1.0 - float(offset)
         lo = lo_z if lo_z >= k_lo else k_lo  # noqa: FURB136
         hi = hi_z if hi_z <= k_hi else k_hi  # noqa: FURB136
-        if hi > lo:
+        if hi - lo > _MIN_PLANE_OVERLAP:
             t_lo = (
                 t_start
                 if lo == z0
@@ -126,19 +166,19 @@ def _cuda_splat_pixels(
                 if hi == z1
                 else _plane_time(hi, knots, j_lo, j_hi, n_planes, t_first, t_last, first_span, last_span)
             )
-            w = (t_hi - t_lo) * inv_duration
-            d = 0.5 * (lo + hi) + offset - (k + 0.5)
-            iu, wu0, wu1 = _two_tap(m[1, 0] * y + m[1, 1] * x + m[1, 2] * d + m[1, 3])
-            iv, wv0, wv1 = _two_tap(m[2, 0] * y + m[2, 1] * x + m[2, 2] * d + m[2, 3])
+            w = float32((t_hi - t_lo) * inv_duration)
+            d = float32(0.5 * (lo + hi) + float(offset) - (k + 0.5))
+            iu, wu0, wu1 = _two_tap(float32(m1_base + m12 * d))
+            iv, wv0, wv1 = _two_tap(float32(m2_base + m22 * d))
             for du in range(2):
                 uu = iu + du
                 wu = (wu0 if du == 0 else wu1) * w
-                if wu <= 0.0 or uu < 0 or uu >= out_h:
+                if wu <= float32(0.0) or uu < 0 or uu >= out_h:
                     continue
                 for dv in range(2):
                     vv = iv + dv
                     wv = wu * (wv0 if dv == 0 else wv1)
-                    if wv <= 0.0 or vv < 0 or vv >= out_w:
+                    if wv <= float32(0.0) or vv < 0 or vv >= out_w:
                         continue
                     slot = (k - _skew_shift(g0, g1, g2, uu, vv)) % n_slots
                     cuda.atomic.add(total, (slot, uu, vv), float32(wv * val))  # type: ignore[attr-defined]
@@ -253,7 +293,7 @@ class CudaPlaneAccumulator:
         self._last_span = float(k[0, -1] - k[0, np.searchsorted(k[1], k[1, -1] - 1.0, side="left")])
 
         self._d_knots: Any = cuda.to_device(k)
-        self._d_m: Any = cuda.to_device(m)
+        self._d_m: Any = cuda.to_device(np.ascontiguousarray(m, dtype=np.float32))
         self._d_g: Any = cuda.to_device(g)
         self._d_total: Any = _device_array((slot_cap, out_h, out_w), dtype=np.float32)
         self._d_weight: Any = _device_array((slot_cap, out_h, out_w), dtype=np.float32)
@@ -266,10 +306,6 @@ class CudaPlaneAccumulator:
         self._d_frame: Any = _device_array((h, w), dtype=self.dtype)
         self._d_t0: Any = _device_array(h, dtype=np.float64)
         self._d_t1: Any = _device_array(h, dtype=np.float64)
-        self._d_z0: Any = _device_array(h, dtype=np.float64)
-        self._d_z1: Any = _device_array(h, dtype=np.float64)
-        self._d_row_j_lo: Any = _device_array(h, dtype=np.int32)
-        self._d_row_j_hi: Any = _device_array(h, dtype=np.int32)
         self._host_staging: tuple[Any, ...] = ()
 
         self._stream = cuda.stream()
@@ -299,10 +335,6 @@ class CudaPlaneAccumulator:
             "_d_frame",
             "_d_t0",
             "_d_t1",
-            "_d_z0",
-            "_d_z1",
-            "_d_row_j_lo",
-            "_d_row_j_hi",
         ):
             setattr(self, attr, None)
         flush_gpu_deallocations()
@@ -384,42 +416,24 @@ class CudaPlaneAccumulator:
             self._d_frame = _device_array(self._in_shape, dtype=frame_c.dtype)
         t0_c = np.ascontiguousarray(t0, dtype=np.float64)
         t1_c = np.ascontiguousarray(t1, dtype=np.float64)
-        z0_c = self._plane_coords_host(t0_c)
-        z1_c = self._plane_coords_host(t1_c)
-        first, last = self._slot_range(np.array(float(np.min(z0_c))), np.array(float(np.max(z1_c))))
+        z_bounds = self._plane_coords_host(np.array([float(np.min(t0_c)), float(np.max(t1_c))], dtype=np.float64))
+        first, last = self._slot_range(np.array(float(z_bounds[0])), np.array(float(z_bounds[1])))
         if first < self._next_close_j or last >= self._next_close_j + self._slot_cap:
             raise ValueError(
                 f"Frame reaches slots {first:.0f}..{last:.0f}, outside the open slots "
                 f"{self._next_close_j}..{self._next_close_j + self._slot_cap - 1}; frames must arrive in time order"
             )
 
-        zs_all = self._knots_host[1]
-        n_knots = zs_all.shape[0]
-        lo_z = np.clip(z0_c, 0.0, self._n_planes)
-        hi_z = np.clip(z1_c, 0.0, self._n_planes)
-        j_lo = np.maximum(0, np.searchsorted(zs_all, lo_z, side="right") - 1).astype(np.int32)
-        j_hi = np.minimum(n_knots, np.maximum(j_lo + 2, np.searchsorted(zs_all, hi_z, side="left") + 1)).astype(
-            np.int32
-        )
-
         # Keep host staging buffers alive until the next frame upload/sync so async H2D copies never read freed memory.
-        self._host_staging = (frame_c, t0_c, t1_c, z0_c, z1_c, j_lo, j_hi)
+        self._host_staging = (frame_c, t0_c, t1_c)
         self._d_frame.copy_to_device(frame_c, stream=self._stream)
         self._d_t0.copy_to_device(t0_c, stream=self._stream)
         self._d_t1.copy_to_device(t1_c, stream=self._stream)
-        self._d_z0.copy_to_device(z0_c, stream=self._stream)
-        self._d_z1.copy_to_device(z1_c, stream=self._stream)
-        self._d_row_j_lo.copy_to_device(j_lo, stream=self._stream)
-        self._d_row_j_hi.copy_to_device(j_hi, stream=self._stream)
 
         _cuda_splat_pixels[self._splat_grid, self._splat_block, self._stream](  # type: ignore[index]
             self._d_frame,
             self._d_t0,
             self._d_t1,
-            self._d_z0,
-            self._d_z1,
-            self._d_row_j_lo,
-            self._d_row_j_hi,
             self._d_knots,
             self._n_planes,
             self._t_first,
