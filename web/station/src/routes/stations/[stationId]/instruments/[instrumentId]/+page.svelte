@@ -244,6 +244,7 @@
 
   // The calibration a finished run solved: undefined when it held no calibration task, null when none was written.
   let calibration = $state<StageCameraCalibration | null | undefined>(undefined);
+  let openedCalibrationRunId: string | null = null;
   watch(
     () => result?.id,
     (id) => {
@@ -257,7 +258,13 @@
       if (!finishedRun.volumes.some((item) => calibrationTasks.has(item.task))) return;
       reportFailure(
         target.stageCameraCalibrations().then((found) => {
-          if (result?.id === id) calibration = found.find((item) => item.run_id === id) ?? null;
+          if (result?.id !== id) return;
+          const matched = found.find((item) => item.run_id === id) ?? null;
+          calibration = matched;
+          if (matched?.report_url && openedCalibrationRunId !== id) {
+            openedCalibrationRunId = id;
+            window.open(matched.report_url, '_blank', 'noopener');
+          }
         })
       );
     }
@@ -1220,10 +1227,7 @@
             )}
           <div class="flex flex-wrap items-center justify-between gap-2">
             <a href={calibration.report_url} target="_blank" rel="noopener" class={cn(LINK, 'text-sm')}
-              >Stage-to-camera calibration report ({calibration.calibration_id})<ArrowRight
-                class="size-3"
-                aria-hidden="true"
-              /></a
+              >Open calibration report ({calibration.calibration_id})<ArrowRight class="size-3" aria-hidden="true" /></a
             >
             {#if instrument}
               {#if calAccepted}
@@ -1242,11 +1246,6 @@
               {/if}
             {/if}
           </div>
-          <iframe
-            src={calibration.report_url}
-            title="Stage-to-camera calibration report"
-            class="h-[60vh] w-full rounded-lg border border-line"
-          ></iframe>
         {:else if calibration === null}
           <p class="text-sm text-warning-fg">
             The stage-to-camera calibration could not be solved from this run; the log says why. Run
