@@ -186,3 +186,17 @@ def acquisition_record(
         "dtype": camera.dtype,
         "software": dict(software),
     }
+
+
+def acquisition_record_copy(record: Mapping[str, Any], *, dropped_frames_in: str | None) -> dict[str, Any]:
+    """Return a copy of ``record`` whose dropped-frame path, if it has one, is ``dropped_frames_in``."""
+    copy = dict(record)
+    steps = record.get("steps")
+    if isinstance(steps, list):
+        copy["steps"] = [
+            {**step, "dropped_frames_in": dropped_frames_in}
+            if isinstance(step, dict) and step.get("dropped_frames_in") is not None
+            else step
+            for step in steps
+        ]
+    return copy
