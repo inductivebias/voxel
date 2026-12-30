@@ -7,6 +7,7 @@ import { createContext, onDestroy, untrack } from 'svelte';
 
 import { type Instrument, resolveInstrumentView, Station } from '$lib/core/model';
 import { issues } from '$lib/features/issues';
+import { gpuBinSignalScale } from '$lib/features/preview/levels';
 import { channelCameraKey, PreviewSession } from '$lib/features/preview/session.svelte';
 import { RegionSelection } from '$lib/features/stage/region.svelte';
 
@@ -91,19 +92,27 @@ export function provideStationContext(): Station {
         const mag = detection[id]?.magnification ?? 0;
         return Boolean(area && area.x > 0 && area.y > 0 && mag > 0);
       });
-    const geometries = new Map<string, { width: number; height: number; rotationDeg?: number }>();
+    const geometries = new Map<string, { width: number; height: number; rotationDeg?: number; signalScale: number }>();
     for (const id of activeIds) {
       const cam = instrument.cameras.get(id);
       const det = detection[id];
+      const signalScale = gpuBinSignalScale(
+        cam?.getProp('gpu_bin_mode')?.value,
+        cam?.getProp('gpu_bin_x')?.value,
+        cam?.getProp('gpu_bin_y')?.value
+      );
       if (usePhysical) {
         const area = cam!.frameAreaUm!;
         const mag = det!.magnification;
-        geometries.set(id, { width: area.x / mag, height: area.y / mag, rotationDeg: det?.rotation_deg });
+        geometries.set(id, { width: area.x / mag, height: area.y / mag, rotationDeg: det?.rotation_deg, signalScale });
       } else {
         const px = cam?.frameSizePx ?? cam?.sensorSizePx;
-        if (px && px.x > 0 && px.y > 0) {
-          geometries.set(id, { width: px.x, height: px.y, rotationDeg: det?.rotation_deg });
-        }
+        geometries.set(id, {
+          width: px && px.x > 0 ? px.x : 0,
+          height: px && px.y > 0 ? px.y : 0,
+          rotationDeg: det?.rotation_deg,
+          signalScale
+        });
       }
     }
     untrack(() => session.syncChannelGeometry((id) => geometries.get(id) ?? null));

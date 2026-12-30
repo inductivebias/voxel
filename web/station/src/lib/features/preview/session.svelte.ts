@@ -17,6 +17,7 @@ import { NumericModel } from '@voxel/kit/models';
 import { pref } from '@voxel/kit/pref';
 
 import { FRAME_HISTORY_MS } from './arrivals';
+import { scaleFixedLevels } from './levels';
 import type { DecodedPreviewFrame, PreviewLayer, PreviewSourceHeader, StagePosition } from './protocol';
 import { channelBoundingBox, PreviewGpuRenderer, type PreviewPixelSample } from './render';
 import { PreviewStream } from './stream';
@@ -192,6 +193,7 @@ export class PreviewChannel {
   sensorHeight = $state(0);
   displayWidth = $state(0);
   displayHeight = $state(0);
+  signalScale: number | null = null;
   /** Current overview metadata. Pixel planes live only in the shared GPU store. */
   overviewFrame: PreviewFrameMetadata | null = $state<PreviewFrameMetadata | null>(null);
   /** Current coherent detail metadata. Geometry always comes from source_rect_px. */
@@ -310,17 +312,18 @@ export class PreviewSession {
     if (!this.#disposed) this.#applyStatus(status, stateCursor);
   }
 
-  /** Sync per-channel unrotated display extents (sample-space µm when optics are known, else unbinned sensor px). */
+  /** Sync per-channel display extents and GPU binning signal multiplier (e.g. sum-binning scale factor). */
   syncChannelGeometry(
-    resolve: (cameraId: string) => { width: number; height: number; rotationDeg?: number } | null
+    resolve: (cameraId: string) => { width: number; height: number; rotationDeg?: number; signalScale?: number } | null
   ): void {
     if (this.#disposed) return;
     let changed = false;
     for (const channel of this.channels) {
       if (!channel.name) {
-        if (channel.displayWidth !== 0 || channel.displayHeight !== 0) {
+        if (channel.displayWidth !== 0 || channel.displayHeight !== 0 || channel.signalScale !== null) {
           channel.displayWidth = 0;
           channel.displayHeight = 0;
+          channel.signalScale = null;
           changed = true;
         }
         continue;
@@ -336,6 +339,26 @@ export class PreviewSession {
       if (geom?.rotationDeg !== undefined && channel.baseRotationDeg !== geom.rotationDeg) {
         channel.baseRotationDeg = geom.rotationDeg;
         changed = true;
+      }
+      const nextScale =
+        geom?.signalScale !== undefined && Number.isFinite(geom.signalScale) && geom.signalScale > 0
+          ? geom.signalScale
+          : 1;
+      const prevScale = channel.signalScale;
+      channel.signalScale = nextScale;
+      if (prevScale !== null && prevScale !== nextScale) {
+        if (channel.preferences.levels.mode === 'fixed') {
+          const scaled = scaleFixedLevels(channel.preferences.levels.fixed, prevScale, nextScale);
+          channel.preferences = {
+            ...channel.preferences,
+            levels: { ...channel.preferences.levels, fixed: scaled }
+          };
+          this.#saveChannelPreferences(channel.name, channel.preferences);
+          this.#applyFixedLevels(channel);
+        } else {
+          // Re-auto-level on the next overview frame (even when valid_bits stays 16, e.g. 3x1 -> 3x3 sum or MONO16).
+          channel.levelsAppliedDeliveryStreamId = null;
+        }
       }
     }
     if (changed) {
@@ -807,6 +830,7 @@ export class PreviewSession {
       channel.config = channel.name ? imaging.channels[channel.name] : undefined;
       channel.baseRotationDeg = this.#detection[channel.config?.detection ?? '']?.rotation_deg ?? 0;
       if (profileChanged || nameChanged) {
+        channel.signalScale = null;
         channel.preferences = channel.name ? this.#loadChannelPreferences(channel.name) : defaultChannelPreferences();
         const cameraPrefs = channel.name
           ? this.#loadCameraPreferences(channelCameraKey(channel))
