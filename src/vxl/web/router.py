@@ -42,7 +42,7 @@ from vxl.instrument.config import (
     TaskPatch,
     WriterPatch,
 )
-from vxl.instrument.core import ScoutJobStatus, StageCameraCalibrationInfo
+from vxl.instrument.core import CalibrationFamily, CalibrationInfo, ScoutJobStatus
 from vxl.instrument.metadata import discover_metadata_schema, resolve_metadata_class
 from vxl.instrument.roi_planner import plan_roi_task
 from vxl.instrument.scout import ScoutConfig
@@ -182,6 +182,13 @@ class _SnapshotRequest(BaseModel):
 class _StageCameraTaskRequest(BaseModel):
     volume_um: float = Field(default=500.0, gt=0, allow_inf_nan=False)
     shift_um: float = Field(default=100.0, gt=0, allow_inf_nan=False)
+    spacing_um: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    dwell_time_ms: float = Field(default=20.0, gt=0, allow_inf_nan=False)
+    camera_offsets: bool = False
+
+
+class _CameraOffsetTaskRequest(BaseModel):
+    volume_um: float = Field(default=500.0, gt=0, allow_inf_nan=False)
     spacing_um: float = Field(default=1.0, gt=0, allow_inf_nan=False)
     dwell_time_ms: float = Field(default=20.0, gt=0, allow_inf_nan=False)
 
@@ -984,25 +991,39 @@ async def add_stage_camera_task(
     return await instrument.add_stage_camera_task(**(body or _StageCameraTaskRequest()).model_dump())
 
 
-@instrument_router.get("/calibrations/stage-camera")
-async def list_stage_camera_calibrations(
-    station_id: UUID, session_id: UUID, request: Request, instrument: InstrumentDep
-) -> list[StageCameraCalibrationInfo]:
+@instrument_router.post("/calibrations/camera-offset/task")
+async def add_camera_offset_task(
+    instrument: InstrumentDep, body: _CameraOffsetTaskRequest | None = None
+) -> AcquisitionTask:
+    return await instrument.add_camera_offset_task(**(body or _CameraOffsetTaskRequest()).model_dump())
+
+
+@instrument_router.get("/calibrations/{family}")
+async def list_calibrations(
+    family: CalibrationFamily, station_id: UUID, session_id: UUID, request: Request, instrument: InstrumentDep
+) -> list[CalibrationInfo]:
     def report_url(calibration_id: str) -> str:
         return request.url_for(
-            "get_stage_camera_report_html", station_id=station_id, session_id=session_id, calibration_id=calibration_id
+            "get_calibration_report_html",
+            station_id=station_id,
+            session_id=session_id,
+            family=family,
+            calibration_id=calibration_id,
         ).path
 
-    found = await asyncio.to_thread(instrument.stage_camera_calibrations)
+    found = await asyncio.to_thread(instrument.calibrations, family)
     return [info.model_copy(update={"report_url": report_url(info.calibration_id)}) for info in found]
 
 
-@instrument_router.get("/calibrations/stage-camera/{calibration_id}/report", response_class=HTMLResponse)
-async def get_stage_camera_report_html(calibration_id: str, instrument: InstrumentDep) -> HTMLResponse:
+@instrument_router.get("/calibrations/{family}/{calibration_id}/report", response_class=HTMLResponse)
+async def get_calibration_report_html(
+    family: CalibrationFamily, calibration_id: str, instrument: InstrumentDep
+) -> HTMLResponse:
     try:
-        return HTMLResponse(content=await asyncio.to_thread(instrument.get_stage_camera_report_html, calibration_id))
+        content = await asyncio.to_thread(instrument.get_calibration_report_html, family, calibration_id)
     except FileNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+    return HTMLResponse(content=content)
 
 
 @instrument_router.get("/devices/{device_id}/properties")

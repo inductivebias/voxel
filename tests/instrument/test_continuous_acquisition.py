@@ -2054,6 +2054,22 @@ async def test_add_stage_camera_task_plans_five_strips_around_where_the_stage_is
     assert {v.scan.end - v.scan.start for v in volumes if v.scan is not None} == {480}
 
 
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "free_run": {}}], indirect=True)
+async def test_add_camera_offset_task_plans_one_strip_centred_where_the_stage_is(opened_instrument: Instrument) -> None:
+    instrument = opened_instrument
+    await instrument._hal.stage.x.move_abs(5000, wait=True)
+
+    offsets = await instrument.add_camera_offset_task(volume_um=480, spacing_um=80, dwell_time_ms=100)
+    both = await instrument.add_stage_camera_task(volume_um=480, shift_um=160, spacing_um=80, camera_offsets=True)
+
+    assert (offsets.kind, offsets.camera_offsets) == (TaskKind.CAMERA_OFFSET_CALIBRATION, False)
+    assert (both.kind, both.camera_offsets) == (TaskKind.STAGE_CAMERA_CALIBRATION, True)
+    volumes = [volume for volume in instrument.planned_volumes.value if volume.task == offsets.id]
+    assert [(v.x, v.y, v.z_start) for v in volumes] == [(4760, 0, 0)]
+    with pytest.raises(ValueError, match="option of a stage-to-camera calibration"):
+        AcquisitionTask.model_validate({**offsets.model_dump(), "camera_offsets": True})
+
+
 async def test_add_stage_camera_task_instrument_that_does_not_scan_x_is_refused(opened_instrument: Instrument) -> None:
     with pytest.raises(OperationRejectedError, match="continuous X scans"):
         await opened_instrument.add_stage_camera_task()
@@ -2106,13 +2122,45 @@ async def test_stage_camera_run_keeps_the_acquired_frames_and_stays_complete_whe
     # The simulated camera's picture does not follow the stage, so there is nothing to solve.
     assert f"Could not solve the stage-to-camera calibration of task {task.id}" in caplog.text
     assert "did not shift with the stage" in caplog.text
-    assert instrument.stage_camera_calibrations() == []
+    assert instrument.calibrations("stage-camera") == []
 
 
-async def test_stage_camera_calibrations_lists_newest_first_and_reads_only_its_own_reports(
+@pytest.mark.parametrize(
+    "scan_options",
+    [{"axis": "x", "free_run": {}, "camera": {"sensor_size_px": "64,64", "roi": {"x": 0, "y": 0, "w": 64, "h": 64}}}],
+    indirect=True,
+)
+async def test_camera_offset_run_of_one_camera_keeps_its_frames_and_stays_complete(
+    opened_instrument: Instrument,
+    records: SQLiteRecords,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    instrument = opened_instrument
+    plan_free_run(instrument, monkeypatch)
+    await instrument.update_output(WriterPatch(live_resample=True, keep_sensor_stream=False))
+    await instrument._hal.stage.x.move_abs(5000, wait=True)
+    task = await instrument.add_camera_offset_task(volume_um=480, spacing_um=80, dwell_time_ms=100)
+    assert task.scan is not None
+    await instrument.update_task(task.id, TaskPatch(scan=task.scan.model_copy(update={"runway_s": 0.3})))
+
+    started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=60)
+
+    manifest = await records.acquisitions.get(started.id)
+    assert manifest.status is AcquisitionStatus.COMPLETED, manifest.failure
+    (folder,) = (path.parent for path in (tmp_path / "data/run").rglob("scan.json"))
+    assert (folder / "gfp.ome.zarr" / ACQUISITION_RECORD).exists(), "the frames as acquired"
+    assert f"Could not solve the camera offsets of task {task.id}" in caplog.text
+    assert "offsets need two or more" in caplog.text, "this instrument has one camera"
+    assert instrument.calibrations("camera-offset") == []
+
+
+async def test_calibrations_lists_a_family_newest_first_and_reads_only_its_own_reports(
     instrument: Instrument, tmp_path: Path
 ) -> None:
-    folder = instrument._stage_camera_dir
+    folder = instrument._calibration_dir("stage-camera")
     folder.mkdir(parents=True)
     for stamp, run_id in (("20261229-101500", "run-a"), ("20261230-153012", "run-b")):
         record = {"acquired_at": f"at {stamp}", "run_id": run_id, "task": "stage-camera-1"}
@@ -2120,13 +2168,14 @@ async def test_stage_camera_calibrations_lists_newest_first_and_reads_only_its_o
         (folder / f"stage-camera-{stamp}.html").write_text(f"<p>{run_id}</p>")
     (tmp_path / "outside.html").write_text("not a report")
 
-    listed = instrument.stage_camera_calibrations()
+    listed = instrument.calibrations("stage-camera")
 
     assert [(info.calibration_id, info.run_id) for info in listed] == [
         ("stage-camera-20261230-153012", "run-b"),
         ("stage-camera-20261229-101500", "run-a"),
     ]
-    assert instrument.get_stage_camera_report_html("stage-camera-20261229-101500") == "<p>run-a</p>"
+    assert instrument.get_calibration_report_html("stage-camera", "stage-camera-20261229-101500") == "<p>run-a</p>"
+    assert instrument.calibrations("camera-offset") == []
     for unknown in ("stage-camera-20250101-000000", f"../{'../' * 6}{tmp_path.name}/outside"):
         with pytest.raises(FileNotFoundError):
-            instrument.get_stage_camera_report_html(unknown)
+            instrument.get_calibration_report_html("stage-camera", unknown)

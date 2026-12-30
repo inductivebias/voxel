@@ -9,7 +9,19 @@ from types import ModuleType
 from typing import Any, TextIO
 from uuid import UUID
 
-_COMMANDS = {"check", "serve", "web", "qt", "node", "station", "resample", "backfill", "calibrate-stage", "scout"}
+_COMMANDS = {
+    "check",
+    "serve",
+    "web",
+    "qt",
+    "node",
+    "station",
+    "resample",
+    "backfill",
+    "calibrate-stage",
+    "calibrate-cameras",
+    "scout",
+}
 _DEFAULT_HOST = "127.0.0.1"
 
 # Lazily imported on dispatch; module-level placeholders allow direct monkeypatching in tests.
@@ -20,6 +32,7 @@ import_catalog: Any = None
 run_resample: Any = None
 run_backfill: Any = None
 run_calibrate_stage: Any = None
+run_calibrate_cameras: Any = None
 run_scout: Any = None
 
 
@@ -114,6 +127,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     calibrate.add_argument("--max-blocks", type=int, default=12, help="most blocks used per pair of strips")
 
+    cameras = commands.add_parser(
+        "calibrate-cameras", help="solve the offsets between cameras from one strip that every camera saw"
+    )
+    cameras.add_argument("run_dir", type=Path, help="run directory holding manifest.json and volumes/")
+    cameras.add_argument("--task", help="task whose strips hold the target (default: the run's only task)")
+    cameras.add_argument(
+        "--stage-calibration", type=Path, help="stage-to-camera calibration file, for offsets in stage space"
+    )
+    cameras.add_argument(
+        "--output",
+        "-o",
+        type=Path,
+        help="folder for the calibration file and report (default: <run_dir>/camera_offset)",
+    )
+    cameras.add_argument(
+        "--coarse-size", type=int, default=96, help="largest side, in voxels, of the binned strips fitted first"
+    )
+    cameras.add_argument(
+        "--block",
+        type=int,
+        nargs=3,
+        default=[32, 128, 128],
+        metavar=("FRAMES", "ROWS", "COLUMNS"),
+        help="shape, in the reference camera's stored voxels, of the full-resolution blocks",
+    )
+    cameras.add_argument("--max-blocks", type=int, default=24, help="most blocks matched per camera")
+
     scout = commands.add_parser("scout", help="run a fast continuous no-Zarr scout and plan a clipped ScanStrip ROI")
     scout.add_argument("instrument", help="instrument name (under ~/.voxel/instruments) or .voxel directory path")
     scout.add_argument("--profile", dest="profile_id", help="imaging profile id (default: first profile)")
@@ -172,6 +212,23 @@ def _resolve_handler(name: str, module: str, attr: str) -> Any:
     if handler is not None:
         return handler
     return getattr(import_module(module, package=__package__), attr)
+
+
+def _run_calibration(args: argparse.Namespace, output: TextIO, errors: TextIO) -> int:
+    settings = {
+        "output": args.output,
+        "task": args.task,
+        "coarse_size": args.coarse_size,
+        "block_shape": (args.block[0], args.block[1], args.block[2]),
+        "max_blocks": args.max_blocks,
+        "stdout": output,
+        "stderr": errors,
+    }
+    if args.command == "calibrate-stage":
+        return _resolve_handler("run_calibrate_stage", ".calibrate", "run_calibrate_stage")(args.run_dir, **settings)
+    return _resolve_handler("run_calibrate_cameras", ".camera_offset", "run_calibrate_cameras")(
+        args.run_dir, stage_calibration=args.stage_calibration, **settings
+    )
 
 
 def run(
@@ -235,17 +292,8 @@ def run(
             args.run_dir, dry_run=args.dry_run, stdout=output, stderr=errors
         )
 
-    if args.command == "calibrate-stage":
-        return _resolve_handler("run_calibrate_stage", ".calibrate", "run_calibrate_stage")(
-            args.run_dir,
-            output=args.output,
-            task=args.task,
-            coarse_size=args.coarse_size,
-            block_shape=(args.block[0], args.block[1], args.block[2]),
-            max_blocks=args.max_blocks,
-            stdout=output,
-            stderr=errors,
-        )
+    if args.command in {"calibrate-stage", "calibrate-cameras"}:
+        return _run_calibration(args, output, errors)
 
     if args.command == "scout":
         return _resolve_handler("run_scout", ".scout", "run_scout")(

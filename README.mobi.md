@@ -530,7 +530,7 @@ that later places camera pixels in stage space.
 
 1. Point the microscope at a bright target that looks different from every side at the scale of tens of
    micrometres.
-2. On the Run page, open **Stage calibration**, set the strip length along X (default 500 µm), the shift
+2. On the Run page, open **Calibration**, set the strip length along X (default 500 µm), the shift
    (default 100 µm), the plane spacing and the dwell time, and add the task. It holds five short X strips
    around where the stage is: `origin`, one shifted along each of `y`, `z` and `x` from the origin, and
    `origin_repeat`. All are scanned in one direction.
@@ -566,6 +566,42 @@ sample position (stage um) = strip start position + camera_to_stage @ (frame, se
   the full-resolution blocks that measured it, and what the solved matrices leave unexplained. `repeat_um` is
   what the image saw between `origin` and `origin_repeat` that the reported positions do not hold: drift of
   the sample plus the stage's repeatability.
+
+### Camera offsets
+
+Moving the stage moves every camera's picture alike, so the stage-to-camera calibration cannot say where one
+camera looks relative to another. A camera-offset calibration does, from one strip of a target that is bright
+in every channel. There are two ways to take it, both in the Run page's **Calibration** section:
+
+- tick **Solve camera offsets with the stage calibration**, which solves them from that task's first strip, or
+- add a **Camera offset task**, one strip at the stage's position, at any time.
+
+`vxl calibrate-cameras <run_dir> [--stage-calibration <file>]` solves a run again.
+
+Each camera's strip is fitted to the reference camera's, the first camera of the profile, by an affine map
+found from the pictures alone: the binned strips pick how the cameras' rows and columns lie on each other and
+the shift between them, then full-resolution blocks refine the whole map. `camera-offset-<UTC date>-<time>.json`
+and `.html` go in `<store>/<instrument>/camera_offset/`. For each camera the file gives:
+
+- `to_reference`: the matrix and translation that take its (frame, sensor row, sensor column) to the
+  reference camera's. Sensor rows and columns count from the whole sensor's first pixel, so the map does not
+  depend on the sensor region or binning of the strip. `fit` says how the rows and columns were found to lie,
+  how many blocks fitted the map and how well.
+- `offset_um`: its offset in stage space, which completes the model
+
+  ```
+  sample position (stage um) = strip start position + camera_to_stage @ (frame, sensor_row, sensor_column) + offset_um
+  ```
+
+  The reference camera's offset is zero. Offsets need the reference camera's `camera_to_stage`: from the
+  calibration solved in the same run, or for a camera offset task the instrument's newest
+  (`stage_camera_calibration` names it). Without one the fit is written alone and `offset_um` is `null`.
+- `camera_to_stage_difference`: its own `camera_to_stage`, where the stage calibration has one, less the matrix
+  the fit gives it through the reference camera. The offset is exact at the middle of its strip, and this
+  difference is how far the two disagree away from there.
+
+Cameras in one profile are compared within one pass. A task with several profiles compares their first strips,
+taken one after another at the same position, and then rests on the stage's reported positions.
 
 Nothing reads a calibration back into Voxel yet. `acquisition_geometry`, the resampler's sheet angle and the
 stored pixel sizes stay as configured.

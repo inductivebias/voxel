@@ -1,4 +1,4 @@
-import type { AcquisitionTask, Bounds, CameraSamplingYZ, Point2D } from './types';
+import type { AcquisitionTask, Bounds, CalibrationFamily, CameraSamplingYZ, Point2D } from './types';
 
 /** The MOBI oblique rig's reference sampling; seeds the first edit, never applied unless saved on the task. */
 export function defaultCameraSamplingYZ(cameraId: string, index = 0): CameraSamplingYZ {
@@ -107,6 +107,22 @@ export function createAreaTask(
     traversal: 'snake_row',
     iteration: 'position_major'
   };
+}
+
+/** What a calibration task is called, or null for an imaging task. */
+export function calibrationLabel(task: Pick<AcquisitionTask, 'kind' | 'camera_offsets'>): string | null {
+  if (task.kind === 'stage_camera_calibration') {
+    return task.camera_offsets ? 'Stage calibration + camera offsets' : 'Stage calibration';
+  }
+  return task.kind === 'camera_offset_calibration' ? 'Camera offsets' : null;
+}
+
+/** The calibration families a task's run solves. */
+export function calibrationFamilies(task: Pick<AcquisitionTask, 'kind' | 'camera_offsets'>): CalibrationFamily[] {
+  if (task.kind === 'stage_camera_calibration') {
+    return task.camera_offsets ? ['stage-camera', 'camera-offset'] : ['stage-camera'];
+  }
+  return task.kind === 'camera_offset_calibration' ? ['camera-offset'] : [];
 }
 
 /** An encoder-paced sweep; the other two axes are held at this anchor. */

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Voxel stage-to-camera calibration — $calibration_id</title>
+  <title>Voxel $heading — $calibration_id</title>
   <style>
     :root { color-scheme: dark; --bg: #09090b; --card: #121216; --card-alt: #18181d; --border: #27272a; --text: #f4f4f5; --muted: #a1a1aa; }
     * { box-sizing: border-box; }
@@ -20,7 +20,7 @@
     .kpi b { display: block; font-size: 18px; font-weight: 600; }
     .kpi span { font-size: 11px; color: var(--muted); }
     .previews { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
-    .previews figure { margin: 0; }
+    .previews figure { margin: 0; max-width: 480px; }
     .previews img { width: 100%; height: auto; background: #050507; border: 1px solid #1f1f23; border-radius: 4px; }
     .previews figcaption { font-size: 11px; color: var(--muted); }
     .scroll { overflow-x: auto; }
@@ -35,15 +35,11 @@
 </head>
 <body>
   <header>
-    <h1>Stage-to-camera calibration</h1>
+    <h1>$heading</h1>
     <p>Instrument: <strong>$instrument</strong> &bull; Run: <code>$run</code> &bull; Acquired: <strong>$acquired</strong> &bull; File: <code>$calibration_id.json</code></p>
     <p>$model</p>
   </header>
   $warnings
-  <section>
-    <h2>Strips</h2>
-    <div class="scroll">$strips</div>
-  </section>
-  $cameras
+  $body
 </body>
 </html>

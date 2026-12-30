@@ -19,6 +19,7 @@
     type FreeRunTiming,
     freeRunTiming,
     recommendedFreeRunDwellMs,
+    calibrationLabel,
     roundScanEnd,
     scanTimingWarnings
   } from '$lib/core/model/planning';
@@ -575,9 +576,8 @@
   <div class="flex page-body flex-col gap-4 pb-0!">
     {#if task.scan}
       <Section
-        heading={task.kind === 'stage_camera_calibration'
-          ? 'Stage calibration'
-          : task.scan.overview
+        heading={calibrationLabel(task) ??
+          (task.scan.overview
             ? '2D overview'
             : task.scan.strips?.length
               ? 'Scout ROI'
@@ -585,7 +585,7 @@
                 ? 'XYZ-Scan'
                 : task.scan.y_stack
                   ? 'XY-Scan'
-                  : 'X-Scan'}
+                  : 'X-Scan')}
         variant="bordered"
       >
         <div class="flex flex-col gap-3">

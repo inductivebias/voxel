@@ -327,7 +327,9 @@ export interface AcquisitionTask {
   scan?: LineScan | null;
   id: string;
   /** What the task's volumes are for; absent on an imaging task made here. */
-  kind?: 'imaging' | 'stage_camera_calibration';
+  kind?: 'imaging' | 'stage_camera_calibration' | 'camera_offset_calibration';
+  /** A stage-to-camera calibration that also solves the offsets between its cameras. */
+  camera_offsets?: boolean;
   xy: XYDefinition;
   profiles: string[];
   z: ZDefinition;
@@ -344,10 +346,22 @@ export interface StageCameraTaskRequest {
   shift_um: number;
   spacing_um: number;
   dwell_time_ms: number;
+  /** Also solve the offsets between the profile's cameras, from the first strip. */
+  camera_offsets: boolean;
 }
 
-/** One of an instrument's stage-to-camera calibrations, and the run and task it was solved from. */
-export interface StageCameraCalibration {
+/** The one strip of a camera-offset calibration task: its length along X, and the scan. */
+export interface CameraOffsetTaskRequest {
+  volume_um: number;
+  spacing_um: number;
+  dwell_time_ms: number;
+}
+
+/** The calibrations an instrument keeps. */
+export type CalibrationFamily = 'stage-camera' | 'camera-offset';
+
+/** One of an instrument's calibrations, and the run and task it was solved from. */
+export interface Calibration {
   calibration_id: string;
   acquired_at: string | null;
   run_id: string | null;

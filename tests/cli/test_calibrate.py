@@ -1,13 +1,12 @@
 import io
 import json
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
 import pytest
-from ome_zarr_writer import Dtype, ScaleLevel, UIVec3D, UVec3D, WriterConfig
-from ome_zarr_writer.array.ts import TSArrayWriter
-from vxl_records.tform import ACQUISITION_RECORD, RESAMPLE_RECORD
+from vxl_records.tform import RESAMPLE_RECORD
 
 from vxl.cli.calibrate import CalibrationError, calibrate_run
 from vxl.cli.main import run
@@ -25,88 +24,15 @@ _REPEAT_OFF_UM = {"y": 1.0}
 _REGISTRATION = {"coarse_size": 32, "block_shape": (16, 32, 32)}
 
 
-def _target(rng: np.random.Generator) -> np.ndarray:
-    """A smooth random sample, 16 voxels larger than a strip each way."""
-    shape = tuple(size + 32 for size in _SHAPE)
-    spectrum = np.fft.rfftn(rng.normal(size=shape))
-    for axis, size in enumerate(shape):
-        frequency = np.fft.rfftfreq(size) if axis == 2 else np.fft.fftfreq(size)
-        spectrum *= np.exp(-2.0 * (np.pi * 2.0 * frequency) ** 2).reshape([-1 if i == axis else 1 for i in range(3)])
-    field = np.fft.irfftn(spectrum, s=shape, axes=range(3))
-    return (1000 + 800 * field / np.abs(field).max()).astype(np.uint16)
-
-
-def _write_strip(folder: Path, frames: np.ndarray, *, start_x: float, reported: dict[str, float] | None) -> None:
-    """Write a pass whose camera ran from before the stage reached the scan window until after it left."""
-    folder.mkdir(parents=True)
-    window = frames.shape[0]
-    # Six frames while the stage sped up and four while it slowed, none evenly spaced.
-    positions = np.concatenate(
-        [
-            start_x - np.array([30.0, 30.0, 29.0, 22.0, 12.0, 4.0]),
-            start_x + 2.0 * np.arange(window),
-            start_x + 2.0 * window + np.array([0.0, 1.5, 2.0, 2.0]),
-        ]
-    )
-    frames = np.concatenate([np.repeat(frames[:1], 6, axis=0), frames, np.repeat(frames[-1:], 4, axis=0)])
-    store = folder / "green.ome.zarr"
-    WriterConfig(
-        volume_shape=UIVec3D(z=frames.shape[0], y=frames.shape[1], x=frames.shape[2]),
-        voxel_size=UVec3D(z=2.0, y=1.0, x=1.0),
-        dtype=Dtype.UINT16,
-        max_level=ScaleLevel.L0,
-    ).dataset.write_metadata(store)
-    array = TSArrayWriter()
-    array.open(store / "0")
-    try:
-        array.write_slice(0, 0, frames)
-    finally:
-        array.close()
-    record = {
-        "camera": {"id": "cam_a", "serial": "S1", "model": None, "sensor_shape_yx": [512, 512]},
-        "steps": [
-            {"kind": "sensor_region", "offset_yx": [8, 16], "shape_yx": [128, 128]},
-            {"kind": "camera_binning", "factor_yx": [2, 2]},
-            {"kind": "software_binning", "factor_yx": [1, 1]},
-        ],
-    }
-    (store / ACQUISITION_RECORD).parent.mkdir(parents=True)
-    (store / ACQUISITION_RECORD).write_text(json.dumps(record), encoding="utf-8")
-    scan = {
-        "mode": "free_run",
-        "line_scan": {"axis": "x", "start": start_x, "end": start_x + 2.0 * window},
-        "free_run": {
-            "events_file": "scan_events.npz",
-            "plane_spacing_um": 2.0,
-            "dwell_time_ms": 10.0,
-            "stage_speed_um_s": 200.0,
-            "scan_axis": "x",
-            "scan_direction": 1,
-            "cameras": {"cam_a": {"channel": "green", "frames_delivered": frames.shape[0]}},
-        },
-    }
-    if reported is not None:
-        scan["stage_position_um"] = reported
-    (folder / "scan.json").write_text(json.dumps(scan), encoding="utf-8")
-    # A frame every 10 ms, exposed for 2 ms; inside the window the stage crosses 2 um in that time.
-    starts = 0.01 * np.arange(frames.shape[0])
-    np.savez(
-        folder / "scan_events.npz",
-        ttl_s=starts,
-        virtual_ttl_s=starts,
-        encoder_t_s=starts + 0.001,
-        encoder_um=positions,
-        **{
-            "cam_a/frame_start_s": starts,
-            "cam_a/frame_end_s": starts + 0.002,
-            "cam_a/frame_number": np.arange(len(starts)),
-        },
-    )
-
-
-def _make_run(run_dir: Path, *, record_positions: bool = True) -> Path:
+def _make_run(
+    run_dir: Path,
+    smooth_target: Callable[..., np.ndarray],
+    write_strip: Callable[..., None],
+    *,
+    record_positions: bool = True,
+) -> Path:
     """Write a run of the five calibration strips of one target, as a free-run instrument leaves it."""
-    target = _target(np.random.default_rng(seed=17))
+    target = smooth_target(np.random.default_rng(seed=17), tuple(size + 32 for size in _SHAPE))
     # In the order of STRIP_LABELS.
     shifts: list[dict[str, float]] = [{}, {"y": _SHIFT_UM}, {"z": _SHIFT_UM}, {"x": _SHIFT_UM}, {}]
     volumes = []
@@ -118,9 +44,9 @@ def _make_run(run_dir: Path, *, record_positions: bool = True) -> Path:
             [(actual[axis] - _ORIGIN_UM[axis]) / um for axis, um in zip("xyz", _VOXEL_UM, strict=True)]
         ).astype(int)
         frames = target[tuple(slice(c, c + size) for c, size in zip(corner, _SHAPE, strict=True))]
-        _write_strip(
+        write_strip(
             run_dir / "volumes" / f"{index:06d}" / "single",
-            frames,
+            {"cam_a": ("green", frames, (8, 16))},
             start_x=actual["x"],
             reported={**actual, "x": actual["x"] - 50.0} if record_positions else None,
         )
@@ -150,8 +76,10 @@ def _make_run(run_dir: Path, *, record_positions: bool = True) -> Path:
 
 
 @pytest.fixture(scope="module")
-def calibration_run(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return _make_run(tmp_path_factory.mktemp("calibration") / "run")
+def calibration_run(
+    tmp_path_factory: pytest.TempPathFactory, smooth_target: Callable[..., np.ndarray], write_strip: Callable[..., None]
+) -> Path:
+    return _make_run(tmp_path_factory.mktemp("calibration") / "run", smooth_target, write_strip)
 
 
 def test_calibrate_stage_command_writes_the_matrices_and_report_named_by_when_the_run_was_acquired(
@@ -212,8 +140,10 @@ def test_calibrate_stage_command_writes_the_matrices_and_report_named_by_when_th
     assert report.count("data:image/png") == 5, "a picture of every strip"
 
 
-def test_calibrate_run_without_reported_positions_uses_the_commanded_ones_and_says_so(tmp_path: Path) -> None:
-    run_dir = _make_run(tmp_path / "run", record_positions=False)
+def test_calibrate_run_without_reported_positions_uses_the_commanded_ones_and_says_so(
+    tmp_path: Path, smooth_target: Callable[..., np.ndarray], write_strip: Callable[..., None]
+) -> None:
+    run_dir = _make_run(tmp_path / "run", smooth_target, write_strip, record_positions=False)
 
     files = calibrate_run(run_dir, **_REGISTRATION)
 

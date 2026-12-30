@@ -23,6 +23,9 @@ import type {
   AcquisitionManifest,
   AcquisitionRequest,
   AcquisitionTask,
+  Calibration,
+  CalibrationFamily,
+  CameraOffsetTaskRequest,
   Change,
   ChannelPatch,
   DeviceState,
@@ -40,7 +43,6 @@ import type {
   SessionView,
   Signals,
   StageAxis,
-  StageCameraCalibration,
   StageCameraTaskRequest,
   TaskPatch,
   WriterPatch
@@ -511,9 +513,16 @@ export class Instrument {
     );
   }
 
-  /** This instrument's stage-to-camera calibrations, newest first. */
-  stageCameraCalibrations(): Promise<StageCameraCalibration[]> {
-    return this.#client.get<StageCameraCalibration[]>(`${this.#base}/calibrations/stage-camera`);
+  /** Add a camera-offset calibration task: one strip centred on the stage's current position. */
+  addCameraOffsetTask(request: CameraOffsetTaskRequest): Promise<AcquisitionTask> {
+    return this.edits.run(() =>
+      this.#client.post<AcquisitionTask>(`${this.#base}/calibrations/camera-offset/task`, request)
+    );
+  }
+
+  /** This instrument's calibrations of one family, newest first. */
+  calibrations(family: CalibrationFamily): Promise<Calibration[]> {
+    return this.#client.get<Calibration[]>(`${this.#base}/calibrations/${family}`);
   }
 
   removeTasks(taskIds: string[]): Promise<Change<AcquisitionTask[]>> {

@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+from vxl.instrument.camera_offset import affine
 from vxl.instrument.stage_camera import (
     STRIP_LABELS,
     CameraVolume,
@@ -13,6 +14,8 @@ from vxl.instrument.stage_camera import (
     register_volumes,
     solve,
 )
+
+from .targets import Target
 
 SHEET_ANGLE_DEG = 40.0
 PIXEL_UM = 0.8
@@ -31,29 +34,11 @@ def camera_to_stage() -> np.ndarray:
     )
 
 
-class Target:
-    """A sample of random blobs, imaged exactly at any stage position."""
-
-    def __init__(self, rng: np.random.Generator, shape: tuple[int, int, int], margin_um: float) -> None:
-        self.shape = shape
-        corners = np.array([[f, r, c] for f in (0, shape[0]) for r in (0, shape[1]) for c in (0, shape[2])])
-        extent = corners @ camera_to_stage().T
-        low, high = extent.min(axis=0) - margin_um, extent.max(axis=0) + margin_um
-        self.centres = rng.uniform(low, high, size=(300, 3))
-        self.widths = rng.uniform(2.0, 5.0, size=300)
-        self.heights = rng.uniform(200.0, 1000.0, size=300)
-
-    def volume(self, start_um: np.ndarray, *, binning: tuple[int, int] = (1, 1)) -> np.ndarray:
-        """The stored strip whose frame 0 is at ``start_um``; one stored pixel spans ``binning`` sensor pixels."""
-        frames, rows, columns = (np.arange(size, dtype=np.float64) for size in self.shape)
-        grid = np.stack(np.meshgrid(frames, rows * binning[0], columns * binning[1], indexing="ij"), axis=-1).reshape(
-            -1, 3
-        )
-        points = start_um + grid @ camera_to_stage().T
-        out = np.full(len(points), 100.0)
-        for centre, width, height in zip(self.centres, self.widths, self.heights, strict=True):
-            out += height * np.exp(-np.sum((points - centre) ** 2, axis=1) / (2 * width**2))
-        return out.reshape(self.shape).astype(np.float32)
+def target(rng: np.random.Generator, shape: tuple[int, int, int], margin_um: float) -> Target:
+    """Blobs filling what a strip of ``shape`` stored voxels sees, and ``margin_um`` around it."""
+    corners = np.array([[f, r, c] for f in (0, shape[0]) for r in (0, shape[1]) for c in (0, shape[2])])
+    extent = corners @ camera_to_stage().T
+    return Target(rng, extent.min(axis=0) - margin_um, extent.max(axis=0) + margin_um, blobs=300)
 
 
 def test_calibration_strips_shift_each_axis_from_the_first_strip_and_repeat_it() -> None:
@@ -89,9 +74,11 @@ def test_phase_correlation_rolled_block_returns_the_roll_with_its_sign() -> None
 
 def test_register_volumes_refines_the_binned_estimate_on_full_resolution_blocks() -> None:
     rng = np.random.default_rng(seed=5)
-    target = Target(rng, (40, 96, 96), margin_um=40.0)
+    shape = (40, 96, 96)
+    blobs = target(rng, shape, margin_um=40.0)
     shift = np.array([6.3, -14.7, 10.2])
-    a, b = target.volume(np.zeros(3)), target.volume(-camera_to_stage() @ shift)
+    a = blobs.volume(shape, np.zeros(3), camera_to_stage())
+    b = blobs.volume(shape, -camera_to_stage() @ shift, camera_to_stage())
     coarse, factors = bin_volumes([a, b], coarse_size=24)
 
     found = register_volumes(a, b, coarse[0], coarse[1], factors, block_shape=(16, 32, 32))
@@ -105,7 +92,8 @@ def test_register_volumes_refines_the_binned_estimate_on_full_resolution_blocks(
 def test_calibrate_camera_recovers_an_oblique_binned_camera_from_the_planned_strips() -> None:
     rng = np.random.default_rng(seed=7)
     binning = (2, 2)
-    target = Target(rng, (48, 72, 72), margin_um=25.0)
+    shape = (48, 72, 72)
+    blobs = target(rng, shape, margin_um=25.0)
     strips = calibration_strips(x=0.0, y=0.0, z=0.0, volume_um=72.0, shift_um=12.0)
     origin = strips["origin"]
     volumes = []
@@ -113,7 +101,8 @@ def test_calibrate_camera_recovers_an_oblique_binned_camera_from_the_planned_str
         position = np.array([strip.x_start - origin.x_start, strip.y, strip.z])
         if label == "origin_repeat":
             position += [0.4, -0.3, 0.2]  # the stage came back somewhere else and reported it
-        volumes.append(CameraVolume(label, target.volume(position, binning=binning), position, binning=(1.0, *binning)))
+        stored = blobs.volume(shape, position, camera_to_stage(), stored_to_sensor=affine((1.0, *binning)))
+        volumes.append(CameraVolume(label, stored, position, binning=(1.0, *binning)))
 
     result = calibrate_camera(volumes, coarse_size=24, block_shape=(16, 24, 24))
 

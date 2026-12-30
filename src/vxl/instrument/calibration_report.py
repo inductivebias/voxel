@@ -1,4 +1,4 @@
-"""The HTML report of a stage-to-camera calibration."""
+"""The HTML reports of the stage-to-camera and camera-offset calibrations."""
 
 import base64
 import html
@@ -12,7 +12,7 @@ import numpy as np
 
 from .stage_camera import CAMERA_AXES, STAGE_AXES
 
-_TEMPLATE = Template(Path(__file__).with_name("_stage_camera_report.html").read_text(encoding="utf-8"))
+_TEMPLATE = Template(Path(__file__).with_name("_calibration_report.html").read_text(encoding="utf-8"))
 _CAMERA_UNITS = ("frames", "px", "px")
 
 
@@ -153,27 +153,10 @@ def _camera_section(camera_id: str, camera: Mapping[str, Any], previews: Mapping
     )
 
 
-def render_report(record: Mapping[str, Any], previews: Mapping[str, Mapping[str, np.ndarray]]) -> str:
-    """Render a calibration record as one self-contained HTML page.
-
-    Args:
-        record: The calibration file's content.
-        previews: Per camera id, a picture of each strip by label.
-    """
+def _page(record: Mapping[str, Any], heading: str, body: str) -> str:
     warnings = record.get("warnings") or []
-    strips = _table(
-        ["strip", "volume", "commanded x, y, z (µm)", "reported x, y, z (µm)"],
-        [
-            [
-                html.escape(volume["label"]),
-                html.escape(volume["volume"]),
-                _vector([volume["commanded_um"][axis] for axis in STAGE_AXES]),
-                _vector([(volume.get("reported_um") or {}).get(axis) for axis in STAGE_AXES]),
-            ]
-            for volume in record["volumes"]
-        ],
-    )
     return _TEMPLATE.substitute(
+        heading=html.escape(heading),
         calibration_id=html.escape(record["calibration_id"]),
         instrument=html.escape(str(record.get("instrument"))),
         run=html.escape(str(record.get("run"))),
@@ -186,9 +169,110 @@ def render_report(record: Mapping[str, Any], previews: Mapping[str, Mapping[str,
             if warnings
             else ""
         ),
-        strips=strips,
-        cameras="".join(
-            _camera_section(camera_id, camera, previews.get(camera_id, {}))
-            for camera_id, camera in record["cameras"].items()
-        ),
+        body=body,
     )
+
+
+def render_stage_camera_report(record: Mapping[str, Any], previews: Mapping[str, Mapping[str, np.ndarray]]) -> str:
+    """Render a stage-to-camera calibration record as one self-contained HTML page.
+
+    Args:
+        record: The calibration file's content.
+        previews: Per camera id, a picture of each strip by label.
+    """
+    strips = _table(
+        ["strip", "volume", "commanded x, y, z (µm)", "reported x, y, z (µm)"],
+        [
+            [
+                html.escape(volume["label"]),
+                html.escape(volume["volume"]),
+                _vector([volume["commanded_um"][axis] for axis in STAGE_AXES]),
+                _vector([(volume.get("reported_um") or {}).get(axis) for axis in STAGE_AXES]),
+            ]
+            for volume in record["volumes"]
+        ],
+    )
+    cameras = "".join(
+        _camera_section(camera_id, camera, previews.get(camera_id, {}))
+        for camera_id, camera in record["cameras"].items()
+    )
+    return _page(
+        record,
+        "Stage-to-camera calibration",
+        f'<section><h2>Strips</h2><div class="scroll">{strips}</div></section>{cameras}',
+    )
+
+
+def _overlay_png(reference: np.ndarray, other: np.ndarray) -> str:
+    """The reference picture in green and the other camera's in magenta: grey where they agree."""
+
+    def scaled(picture: np.ndarray) -> np.ndarray:
+        low, high = (float(value) for value in np.percentile(picture, (1.0, 99.8)))
+        return (np.clip((picture - low) / max(high - low, 1e-9), 0.0, 1.0) * 255).astype(np.uint8)
+
+    green, magenta = scaled(reference), scaled(other)
+    ok, encoded = cv2.imencode(".png", np.dstack([magenta, green, magenta]))
+    return f"data:image/png;base64,{base64.b64encode(encoded.tobytes()).decode('ascii')}" if ok else ""
+
+
+def _offset_section(
+    camera_id: str, camera: Mapping[str, Any], reference: str, overlay: tuple[np.ndarray, np.ndarray] | None
+) -> str:
+    strip = camera["strip"]
+    head = (
+        f"<section><h2>{html.escape(camera_id)}</h2>"
+        f"<p>Channel <code>{html.escape(str(camera['channel']))}</code> &bull; volume "
+        f"<code>{html.escape(strip['volume'])}</code> &bull; strip start x, y, z {_vector(strip['start_um'])} µm</p>"
+    )
+    if camera_id == reference:
+        return f'{head}<div class="kpis">{_kpi("Offset x, y, z", "0, 0, 0 µm", "the reference camera")}</div></section>'
+    fit = camera["fit"]
+    kpis = [
+        _kpi("Offset x, y, z", f"{_vector(camera.get('offset_um'))} µm", "in stage space, from the reference camera"),
+        _kpi("Rows and columns", html.escape(fit["arrangement"]), "as they lie on the reference camera's"),
+        _kpi("Fitted", html.escape(fit["fitted"]), f"{fit['blocks']} blocks"),
+        _kpi("Block misfit, RMS", f"{_vector(fit['residual_um'])} µm", "along reference frame, row, column"),
+        _kpi("Binned peak", _number(fit["peak"], 1), "height over the correlation surface's spread"),
+    ]
+    to_reference = camera["to_reference"]
+    rows = [[*row, shift] for row, shift in zip(to_reference["matrix"], to_reference["translation"], strict=True)]
+    picture = (
+        ""
+        if overlay is None
+        else "<h3>Brightest value along frames: reference in green, this camera in magenta</h3>"
+        f'<div class="previews"><figure><img src="{_overlay_png(*overlay)}" alt="" /></figure></div>'
+    )
+    difference = camera.get("camera_to_stage_difference")
+    own = (
+        ""
+        if difference is None
+        else "<h3>This camera's own camera_to_stage, less the one the fit gives it (µm per frame or sensor pixel)</h3>"
+        f'<div class="scroll">{_matrix(difference, [f"stage {a}" for a in STAGE_AXES], CAMERA_AXES, 5)}</div>'
+    )
+    return (
+        f'{head}<div class="kpis">{"".join(kpis)}</div>'
+        "<h3>To the reference camera (frame, sensor row, sensor column)</h3>"
+        f'<div class="scroll">{_matrix(rows, CAMERA_AXES, [*CAMERA_AXES, "shift"], 5)}</div>{own}{picture}</section>'
+    )
+
+
+def render_camera_offset_report(
+    record: Mapping[str, Any], overlays: Mapping[str, tuple[np.ndarray, np.ndarray]]
+) -> str:
+    """Render a camera-offset calibration record as one self-contained HTML page.
+
+    Args:
+        record: The calibration file's content.
+        overlays: Per camera id, the reference camera's picture and that camera's laid on it.
+    """
+    reference = record["reference_camera"]
+    used = record.get("stage_camera_calibration")
+    body = (
+        f"<section><h2>Reference</h2><p>Camera <code>{html.escape(reference)}</code> &bull; stage-to-camera "
+        f"calibration: <code>{html.escape(str(used)) if used else 'none, so no offsets in stage space'}</code></p>"
+        "</section>"
+    ) + "".join(
+        _offset_section(camera_id, camera, reference, overlays.get(camera_id))
+        for camera_id, camera in record["cameras"].items()
+    )
+    return _page(record, "Camera-offset calibration", body)

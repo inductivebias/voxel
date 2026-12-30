@@ -452,6 +452,7 @@ class TaskKind(StrEnum):
 
     IMAGING = "imaging"
     STAGE_CAMERA_CALIBRATION = "stage_camera_calibration"
+    CAMERA_OFFSET_CALIBRATION = "camera_offset_calibration"
 
 
 class AcquisitionTask(FrozenModel):
@@ -459,6 +460,8 @@ class AcquisitionTask(FrozenModel):
 
     id: str = Field(min_length=1)
     kind: TaskKind = TaskKind.IMAGING
+    # A stage-to-camera calibration that also solves the offsets between its cameras, from its first strip.
+    camera_offsets: bool = False
     xy: XYDefinition
     scan: LineScan | None = None
     profiles: list[str] = Field(min_length=1)
@@ -468,6 +471,12 @@ class AcquisitionTask(FrozenModel):
     acquire_dark_frames: bool = False
     dark_frame_count: int = Field(default=256, ge=1, le=4096)
     save_2d_image: bool = True
+
+    @model_validator(mode="after")
+    def _check_camera_offsets(self) -> Self:
+        if self.camera_offsets and self.kind is not TaskKind.STAGE_CAMERA_CALIBRATION:
+            raise ValueError("camera_offsets is an option of a stage-to-camera calibration task")
+        return self
 
     @model_validator(mode="after")
     def _check_line_scan(self) -> Self:
