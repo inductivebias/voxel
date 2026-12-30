@@ -1903,6 +1903,7 @@ async def test_live_resample_matches_offline_and_respects_keep_sensor_stream(
     assert (volume / "gfp.ome.zarr").is_dir()
     assert (volume / "gfp.resample.json").is_file()
     kept_record = json.loads((volume / "gfp.ome.zarr" / SOURCE_ACQUISITION_RECORD).read_text())
+    assert kept_record.pop("stored")["voxel_um"] == [1.1, 0.585, 0.195]
     assert kept_record == acquired, "the acquired dataset's record outlives its frames"
     sensor_dir = volume / "sensor-stream"
     if keep_sensor_stream:
