@@ -1812,16 +1812,17 @@ class Instrument:
         )
 
     async def _solve_stage_camera_calibrations(self, manifest: AcquisitionManifest) -> None:
-        """Solve and report every stage-to-camera calibration the finished run acquired.
+        """Log the finished run, then solve and report every stage-to-camera calibration it acquired.
 
         A failure is logged and leaves the run complete, since ``vxl calibrate-stage`` can solve it again.
         """
         from vxl.cli.calibrate import calibrate_run  # noqa: PLC0415 — break cli <-> instrument import cycle
 
+        run_dir = self._system.resolve_storage(manifest.storage).target
+        logger.info("Acquisition complete: %d volumes → %s", len(manifest.volumes), run_dir)
         tasks = list(dict.fromkeys(volume.task for volume in manifest.volumes if self._is_stage_camera_strip(volume)))
         if not tasks:
             return
-        run_dir = self._system.resolve_storage(manifest.storage).target
         if not isinstance(run_dir, Path):
             logger.error("Stage-to-camera calibrations are solved from local storage, not %r", run_dir)
             return
@@ -3195,11 +3196,6 @@ class Instrument:
                 volume_index += 1
             manifest = await self._records.acquisitions.complete_acquisition(manifest.id)
             await self._update_acquisition(manifest)
-            logger.info(
-                "Acquisition complete: %d volumes → %s",
-                len(manifest.volumes),
-                self._system.resolve_storage(manifest.storage).target,
-            )
             await self._solve_stage_camera_calibrations(manifest)
         except asyncio.CancelledError:
             try:
