@@ -31,6 +31,7 @@
   } from '$lib/core/model';
   import { planOverlap, prefs } from '$lib/core/prefs';
   import { formatSpatialValue, getSpatialUnit } from '$lib/core/spatial-units';
+  import CalibrationReports from '$lib/features/run/CalibrationReports.svelte';
   import MetadataEditor from '$lib/features/run/MetadataEditor.svelte';
   import { acquisitionHref, deviceHref } from '$lib/navigation';
   import PageHeader from '$lib/shell/PageHeader.svelte';
@@ -282,6 +283,7 @@
   let destinationOpen = $state(false);
   let formatOpen = $state(false);
   let resampleOpen = $state(false);
+  let calibrationReportsOpen = $state(false);
   let checksOpen = $state(true);
 
   const missing = $derived(
@@ -1111,6 +1113,12 @@
             </span>
           {/snippet}
           <OutputProcessingControls {instrument} disabled={Boolean(capture)} reportError={reportFailure} />
+        </CollapsibleSection>
+        <CollapsibleSection heading="Calibration reports" bind:open={calibrationReportsOpen}>
+          {#snippet trailing()}
+            <span class="truncate text-sm text-fg-muted">Stage to camera</span>
+          {/snippet}
+          <CalibrationReports {instrument} />
         </CollapsibleSection>
       </Section>
     {/if}
