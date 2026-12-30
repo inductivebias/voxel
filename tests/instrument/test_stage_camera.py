@@ -1,0 +1,172 @@
+import numpy as np
+import pytest
+
+from vxl.instrument.stage_camera import (
+    STRIP_LABELS,
+    CameraVolume,
+    bin_volumes,
+    calibrate_camera,
+    calibration_strips,
+    describe,
+    frame_line,
+    phase_correlation,
+    register_volumes,
+    solve,
+)
+
+SHEET_ANGLE_DEG = 40.0
+PIXEL_UM = 0.8
+FRAME_PITCH_UM = 1.5
+
+
+def camera_to_stage() -> np.ndarray:
+    """An oblique camera: frames step along +x, rows along -y, columns down the sheet in the x-z plane."""
+    angle = np.radians(SHEET_ANGLE_DEG)
+    return np.array(
+        [
+            [FRAME_PITCH_UM, 0.0, PIXEL_UM * np.cos(angle)],
+            [0.0, -PIXEL_UM, 0.0],
+            [0.0, 0.0, PIXEL_UM * np.sin(angle)],
+        ]
+    )
+
+
+class Target:
+    """A sample of random blobs, imaged exactly at any stage position."""
+
+    def __init__(self, rng: np.random.Generator, shape: tuple[int, int, int], margin_um: float) -> None:
+        self.shape = shape
+        corners = np.array([[f, r, c] for f in (0, shape[0]) for r in (0, shape[1]) for c in (0, shape[2])])
+        extent = corners @ camera_to_stage().T
+        low, high = extent.min(axis=0) - margin_um, extent.max(axis=0) + margin_um
+        self.centres = rng.uniform(low, high, size=(300, 3))
+        self.widths = rng.uniform(2.0, 5.0, size=300)
+        self.heights = rng.uniform(200.0, 1000.0, size=300)
+
+    def volume(self, start_um: np.ndarray, *, binning: tuple[int, int] = (1, 1)) -> np.ndarray:
+        """The stored strip whose frame 0 is at ``start_um``; one stored pixel spans ``binning`` sensor pixels."""
+        frames, rows, columns = (np.arange(size, dtype=np.float64) for size in self.shape)
+        grid = np.stack(np.meshgrid(frames, rows * binning[0], columns * binning[1], indexing="ij"), axis=-1).reshape(
+            -1, 3
+        )
+        points = start_um + grid @ camera_to_stage().T
+        out = np.full(len(points), 100.0)
+        for centre, width, height in zip(self.centres, self.widths, self.heights, strict=True):
+            out += height * np.exp(-np.sum((points - centre) ** 2, axis=1) / (2 * width**2))
+        return out.reshape(self.shape).astype(np.float32)
+
+
+def test_calibration_strips_shift_each_axis_from_the_first_strip_and_repeat_it() -> None:
+    strips = calibration_strips(x=1000.0, y=200.0, z=30.0, volume_um=500.0, shift_um=100.0)
+
+    assert tuple(strips) == STRIP_LABELS
+    starts = {label: (strip.x_start, strip.y, strip.z) for label, strip in strips.items()}
+    assert starts == {
+        "origin": (750.0, 200.0, 30.0),
+        "y": (750.0, 300.0, 30.0),
+        "z": (750.0, 200.0, 130.0),
+        "x": (850.0, 200.0, 30.0),
+        "origin_repeat": (750.0, 200.0, 30.0),
+    }
+    assert {strip.x_end - strip.x_start for strip in strips.values()} == {500.0}
+    assert {strip.direction for strip in strips.values()} == {1}, "one direction, so backlash is the same in all"
+
+
+def test_calibration_strips_shift_as_long_as_the_volume_is_refused() -> None:
+    with pytest.raises(ValueError, match="smaller than the volume"):
+        calibration_strips(x=0.0, y=0.0, z=0.0, volume_um=100.0, shift_um=100.0)
+
+
+def test_phase_correlation_rolled_block_returns_the_roll_with_its_sign() -> None:
+    rng = np.random.default_rng(seed=11)
+    block = rng.normal(size=(16, 32, 32))
+
+    found, peak = phase_correlation(block, np.roll(block, (3, -5, 7), axis=(0, 1, 2)))
+
+    assert found == pytest.approx((3, -5, 7), abs=0.05), "content at higher indices in the second block is positive"
+    assert peak > 20, "the peak stands well clear of the surface"
+
+
+def test_register_volumes_refines_the_binned_estimate_on_full_resolution_blocks() -> None:
+    rng = np.random.default_rng(seed=5)
+    target = Target(rng, (40, 96, 96), margin_um=40.0)
+    shift = np.array([6.3, -14.7, 10.2])
+    a, b = target.volume(np.zeros(3)), target.volume(-camera_to_stage() @ shift)
+    coarse, factors = bin_volumes([a, b], coarse_size=24)
+
+    found = register_volumes(a, b, coarse[0], coarse[1], factors, block_shape=(16, 32, 32))
+
+    assert factors == (2, 4, 4)
+    assert found.blocks >= 4
+    assert found.shift == pytest.approx(shift, abs=0.05), "smooth blobs, which one correlation reads short"
+    assert np.all(found.scatter < 0.1), "the blocks agree with each other"
+
+
+def test_calibrate_camera_recovers_an_oblique_binned_camera_from_the_planned_strips() -> None:
+    rng = np.random.default_rng(seed=7)
+    binning = (2, 2)
+    target = Target(rng, (48, 72, 72), margin_um=25.0)
+    strips = calibration_strips(x=0.0, y=0.0, z=0.0, volume_um=72.0, shift_um=12.0)
+    origin = strips["origin"]
+    volumes = []
+    for label, strip in strips.items():
+        position = np.array([strip.x_start - origin.x_start, strip.y, strip.z])
+        if label == "origin_repeat":
+            position += [0.4, -0.3, 0.2]  # the stage came back somewhere else and reported it
+        volumes.append(CameraVolume(label, target.volume(position, binning=binning), position, binning=(1.0, *binning)))
+
+    result = calibrate_camera(volumes, coarse_size=24, block_shape=(16, 24, 24))
+
+    expected = camera_to_stage()
+    solution = result.solution
+    assert len(result.pairs) == 10, "every pair of the five strips"
+    assert solution.camera_to_stage == pytest.approx(expected, abs=0.01), "um per frame and per sensor pixel"
+    assert solution.stage_to_camera @ solution.camera_to_stage == pytest.approx(np.eye(3), abs=1e-9)
+    assert np.abs(solution.residual_um).max() < 0.1
+    geometry = describe(solution.camera_to_stage)
+    assert geometry["frame_pitch_um"] == pytest.approx(FRAME_PITCH_UM, abs=0.01)
+    assert geometry["sensor_pixel_um"] == pytest.approx({"row": PIXEL_UM, "column": PIXEL_UM}, abs=0.005)
+    assert geometry["sheet_angle_deg"] == pytest.approx(SHEET_ANGLE_DEG, abs=0.3)
+    assert geometry["row_column_angle_deg"] == pytest.approx(90.0, abs=0.3)
+    assert geometry["follows"] == {
+        "frame": {"stage_axis": "x", "sign": 1},
+        "sensor_row": {"stage_axis": "y", "sign": -1},
+        "sensor_column": {"stage_axis": "x", "sign": 1},
+    }
+    assert set(result.previews) == set(STRIP_LABELS)
+
+
+def test_solve_image_shifts_follow_the_model_exactly() -> None:
+    rng = np.random.default_rng(seed=3)
+    matrix = camera_to_stage()
+    stage_shifts = rng.uniform(-100, 100, size=(6, 3))
+    camera_shifts = -stage_shifts @ np.linalg.inv(matrix).T
+
+    solution = solve(stage_shifts, camera_shifts)
+
+    assert solution.camera_to_stage == pytest.approx(matrix)
+    assert solution.residual_um == pytest.approx(np.zeros((6, 3)), abs=1e-9)
+
+
+def test_solve_shifts_in_one_plane_are_refused() -> None:
+    stage_shifts = np.array([[100.0, 0.0, 0.0], [0.0, 100.0, 0.0], [100.0, 100.0, 0.0]])
+
+    with pytest.raises(ValueError, match="do not span"):
+        solve(stage_shifts, np.ones((3, 3)))
+
+
+def test_frame_line_untimed_frames_are_left_out_of_the_fit() -> None:
+    positions = 750.0 + 0.5 * np.arange(20)
+    positions[[3, 12]] = np.nan
+
+    line = frame_line(np.arange(20), positions)
+
+    assert (line.start_um, line.pitch_um) == pytest.approx((750.0, 0.5))
+    assert line.rms_um == pytest.approx(0.0, abs=1e-9)
+
+
+def test_solve_images_that_did_not_move_with_the_stage_are_refused() -> None:
+    stage_shifts = 100.0 * np.eye(3)
+
+    with pytest.raises(ValueError, match="did not shift with the stage"):
+        solve(stage_shifts, np.zeros((3, 3)))

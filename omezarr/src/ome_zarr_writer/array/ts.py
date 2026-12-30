@@ -93,8 +93,12 @@ class TSArrayReader:
         (exclusive) overrides `n`; otherwise the range is [z0, z0 + (n or 128))."""
         if z1 is None:
             z1 = z0 + (n if n is not None else 128)
+        return self.read_block(slice(z0, z1), slice(None), slice(None))
+
+    def read_block(self, z: slice, y: slice, x: slice) -> np.ndarray:
+        """Read one (z, y, x) block; leading axes (e.g. channel) are taken at index 0."""
         leading = (0,) * (self._handle.rank - 3)
-        return np.array(self._handle[(*leading, slice(z0, z1), slice(None), slice(None))])
+        return np.array(self._handle[(*leading, z, y, x)])
 
 
 def _aws_credentials_spec(creds: S3Credentials) -> dict[str, Any]:

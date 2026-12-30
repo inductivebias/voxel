@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Voxel stage-to-camera calibration — $calibration_id</title>
+  <style>
+    :root { color-scheme: dark; --bg: #09090b; --card: #121216; --card-alt: #18181d; --border: #27272a; --text: #f4f4f5; --muted: #a1a1aa; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px 32px 48px; background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif; }
+    header { padding-bottom: 18px; margin-bottom: 24px; border-bottom: 1px solid var(--border); }
+    h1, h2, h3 { margin: 0 0 6px; font-weight: 600; }
+    h1 { font-size: 20px; }
+    h2 { font-size: 16px; }
+    h3 { font-size: 13px; margin-top: 18px; }
+    p { margin: 0 0 6px; color: var(--muted); font-size: 12px; }
+    section { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 20px; margin-bottom: 28px; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 10px; margin: 14px 0 4px; }
+    .kpi { background: var(--card-alt); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+    .kpi b { display: block; font-size: 18px; font-weight: 600; }
+    .kpi span { font-size: 11px; color: var(--muted); }
+    .previews { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+    .previews figure { margin: 0; }
+    .previews img { width: 100%; height: auto; background: #050507; border: 1px solid #1f1f23; border-radius: 4px; }
+    .previews figcaption { font-size: 11px; color: var(--muted); }
+    .scroll { overflow-x: auto; }
+    table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    th, td { padding: 5px 12px; border-bottom: 1px solid #222228; font-size: 12px; text-align: right; white-space: nowrap; }
+    th { background: #1f1f26; color: var(--muted); font-weight: 500; }
+    th:first-child, td:first-child { text-align: left; }
+    .warnings { border-color: #a16207; }
+    .warnings li { color: #fde68a; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Stage-to-camera calibration</h1>
+    <p>Instrument: <strong>$instrument</strong> &bull; Run: <code>$run</code> &bull; Acquired: <strong>$acquired</strong> &bull; File: <code>$calibration_id.json</code></p>
+    <p>$model</p>
+  </header>
+  $warnings
+  <section>
+    <h2>Strips</h2>
+    <div class="scroll">$strips</div>
+  </section>
+  $cameras
+</body>
+</html>
