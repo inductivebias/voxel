@@ -6,7 +6,8 @@ import {
   freeRunTiming,
   recommendedFreeRunDwellMs,
   roundScanEnd,
-  scanTimingWarnings
+  scanTimingWarnings,
+  updateRunEta
 } from './planning.ts';
 
 test('rounds fractional ranges upward relative to start', () => {
@@ -92,4 +93,73 @@ test('recommendedFreeRunDwellMs produces clean zero-warning dwell times across c
     maxSpeedUmS: 10_000
   });
   assert.equal(stageLimited, 11);
+});
+
+test('updateRunEta counts down smoothly during stalls and adapts without spiking on early overhead', () => {
+  const start = 1_000_000;
+  // Seed from planned 100 s duration at t = 0.
+  let state = updateRunEta(null, {
+    runId: 'run-1',
+    startedMs: start,
+    nowMs: start,
+    completedVolumes: 0,
+    totalVolumes: 4,
+    progress: 0,
+    plannedDurationS: 100
+  });
+  assert.ok(state);
+  assert.equal(state.estimatedEndMs, start + 100_000);
+
+  // During dark frames + first 2% progress at t = 15 s, stays anchored to planned ETA instead of spiking to 750 s.
+  state = updateRunEta(state, {
+    runId: 'run-1',
+    startedMs: start,
+    nowMs: start + 15_000,
+    completedVolumes: 0,
+    totalVolumes: 4,
+    progress: 0.02,
+    plannedDurationS: 100
+  });
+  assert.ok(state);
+  assert.equal(state.estimatedEndMs, start + 100_000);
+
+  // When progress stalls during a 10 s GPU compression flush, estimatedEndMs does not drift upward.
+  const duringFlush = updateRunEta(state, {
+    runId: 'run-1',
+    startedMs: start,
+    nowMs: start + 25_000,
+    completedVolumes: 0,
+    totalVolumes: 4,
+    progress: 0.02,
+    plannedDurationS: 100
+  });
+  assert.equal(duringFlush, state);
+
+  // As volumes complete at 30 s/vol (120 s actual vs 100 s planned), ETA converges smoothly toward 120 s.
+  for (let vol = 1; vol <= 3; vol++) {
+    state = updateRunEta(state, {
+      runId: 'run-1',
+      startedMs: start,
+      nowMs: start + vol * 30_000,
+      completedVolumes: vol,
+      totalVolumes: 4,
+      progress: vol / 4,
+      plannedDurationS: 100
+    });
+  }
+  assert.ok(state);
+  assert.ok(state.estimatedEndMs > start + 110_000 && state.estimatedEndMs <= start + 120_000);
+
+  // A new runId resets the smoother cleanly.
+  const next = updateRunEta(state, {
+    runId: 'run-2',
+    startedMs: start + 200_000,
+    nowMs: start + 200_000,
+    completedVolumes: 0,
+    totalVolumes: 1,
+    progress: 0,
+    plannedDurationS: 50
+  });
+  assert.ok(next);
+  assert.equal(next.estimatedEndMs, start + 250_000);
 });

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { watch } from 'runed';
+  import { untrack } from 'svelte';
 
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
@@ -21,7 +22,9 @@
     planningFov,
     freeRunTiming,
     recommendedFreeRunDwellMs,
+    type RunEtaState,
     scanTimingWarnings,
+    updateRunEta,
     type ScaleLevel,
     type VolumeStatus,
     type XYDefinition
@@ -189,20 +192,49 @@
     return Math.max(0, (nowMs - started) / 1000);
   });
 
-  const remainingSeconds = $derived.by(() => {
+  const runProgress = $derived.by(() => {
     if (!manifest || !active) return null;
-    const totalFrames = manifest.volumes.reduce((sum, item) => sum + framesOf(item), 0);
-    if (totalFrames <= 0) return null;
-    let doneFrames = 0;
+    const startedMs = Date.parse(manifest.started_at ?? manifest.created_at);
+    if (!Number.isFinite(startedMs)) return null;
+    const totalWeight = manifest.volumes.reduce((sum, item) => sum + framesOf(item), 0);
+    if (totalWeight <= 0) return null;
+    let doneWeight = 0;
     for (let i = 0; i < manifest.volumes.length; i++) {
-      if (i < active.volume_index) doneFrames += framesOf(manifest.volumes[i]);
-      else if (i === active.volume_index) doneFrames += Math.min(framesOf(manifest.volumes[i]), active.frames_captured);
+      const vol = manifest.volumes[i];
+      const weight = framesOf(vol);
+      if (i < active.volume_index) {
+        doneWeight += weight;
+      } else if (i === active.volume_index) {
+        const expected = instrument ? expectedCapturedFrames(instrument, vol) : weight;
+        const frac = expected > 0 ? Math.min(1, active.frames_captured / expected) : 0;
+        doneWeight += weight * frac;
+      }
     }
-    if (doneFrames > 0 && elapsedSeconds >= 2) {
-      return Math.max(0, elapsedSeconds * ((totalFrames - doneFrames) / doneFrames));
-    }
-    return instrument ? Math.max(0, estimateSeconds(instrument) - elapsedSeconds) : null;
+    const plannedDurationS = instrument ? estimateSeconds(instrument, manifest.volumes) : null;
+    return {
+      runId: manifest.id,
+      startedMs,
+      completedVolumes: active.volume_index,
+      totalVolumes: manifest.volumes.length,
+      progress: doneWeight / totalWeight,
+      plannedDurationS
+    };
   });
+
+  let etaState = $state<RunEtaState | null>(null);
+  $effect(() => {
+    const sample = runProgress;
+    if (!sample) {
+      etaState = null;
+      return;
+    }
+    etaState = updateRunEta(
+      untrack(() => etaState),
+      { ...sample, nowMs: Date.now() }
+    );
+  });
+
+  const remainingSeconds = $derived(etaState ? Math.max(0, (etaState.estimatedEndMs - nowMs) / 1000) : null);
 
   let lastRunId = $state<string | null>(null);
   const result = $derived(
@@ -439,8 +471,20 @@
     return (framesOf(item) * item.scan.dwell_time_ms) / 1000;
   }
 
-  function estimateSeconds(source: Instrument): number {
-    return selectedVolumes.reduce((total, item) => {
+  /** Expected captured frames for intra-volume progress (raw camera frames in free-run, planned frames otherwise). */
+  function expectedCapturedFrames(source: Instrument, item: PlannedVolume): number {
+    const planned = framesOf(item);
+    const freeRunS = freeRunSeconds(source, item);
+    if (freeRunS === null) return planned;
+    const rates = profileCameraIds(source, item.profile)
+      .map((id) => cameraRateLimit(source, item.profile, id))
+      .filter((rate): rate is number => rate !== null);
+    if (!rates.length) return planned;
+    return Math.max(planned, Math.ceil(freeRunS * Math.max(...rates)));
+  }
+
+  function estimateSeconds(source: Instrument, volumes: readonly PlannedVolume[] = selectedVolumes): number {
+    return volumes.reduce((total, item) => {
       const freeRunS = freeRunSeconds(source, item);
       if (freeRunS !== null) return total + freeRunS;
       let period = Math.max(
