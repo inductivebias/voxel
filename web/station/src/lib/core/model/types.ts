@@ -326,6 +326,8 @@ export interface LineScan {
 export interface AcquisitionTask {
   scan?: LineScan | null;
   id: string;
+  /** What the task's volumes are for; absent on an imaging task made here. */
+  kind?: 'imaging' | 'stage_camera_calibration';
   xy: XYDefinition;
   profiles: string[];
   z: ZDefinition;
@@ -334,6 +336,23 @@ export interface AcquisitionTask {
   acquire_dark_frames?: boolean;
   dark_frame_count?: number;
   save_2d_image?: boolean;
+}
+
+/** The strips of a stage-to-camera calibration task: their length along X, the shift per stage axis, and the scan. */
+export interface StageCameraTaskRequest {
+  volume_um: number;
+  shift_um: number;
+  spacing_um: number;
+  dwell_time_ms: number;
+}
+
+/** One of an instrument's stage-to-camera calibrations, and the run and task it was solved from. */
+export interface StageCameraCalibration {
+  calibration_id: string;
+  acquired_at: string | null;
+  run_id: string | null;
+  task: string | null;
+  report_url: string | null;
 }
 
 /** Tile acquisition ordering strategy. */

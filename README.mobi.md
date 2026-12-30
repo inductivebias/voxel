@@ -522,3 +522,50 @@ records survive an interrupted process. S3 output is spooled locally and uploade
 finalization; failed uploads retain the spool and log its path. Telemetry failures are logged
 without failing image acquisition. Existing datasets are not modified or backfilled. The new
 writer takes effect after the next Voxel service restart.
+
+## Stage-to-camera calibration
+
+A calibration measures, for each camera, how a step of the stage moves the picture. It grounds everything
+that later places camera pixels in stage space.
+
+1. Point the microscope at a bright target that looks different from every side at the scale of tens of
+   micrometres.
+2. On the Run page, open **Stage calibration**, set the strip length along X (default 500 µm), the shift
+   (default 100 µm), the plane spacing and the dwell time, and add the task. It holds five short X strips
+   around where the stage is: `origin`, one shifted along each of `y`, `z` and `x` from the origin, and
+   `origin_repeat`. All are scanned in one direction.
+3. Run the task. Its strips are stored as the camera delivered them, whatever **Live Resample** is set to.
+   When the run completes Voxel registers every pair of strips, solves the calibration, and the Run page shows
+   the report.
+
+`vxl calibrate-stage <run_dir>` solves a run again, or solves any run of four or more strips of one target whose
+stage shifts span all three axes.
+
+The files are `stage-camera-<UTC date>-<time>.json` and `.html`, named by when the run was acquired, in
+`<store>/<instrument>/stage_camera/` (or `<run_dir>/stage_camera/` from the command). For each camera the
+file gives `camera_to_stage`, a 3x3 matrix, and its inverse `stage_to_camera`:
+
+```
+sample position (stage um) = strip start position + camera_to_stage @ (frame, sensor_row, sensor_column)
+```
+
+- Stage positions are the positions the stage reported, along Voxel's logical `x`, `y`, `z`. Only the frames
+  taken inside a strip's scan window are used, since the camera also runs while the stage speeds up and slows
+  down; frames count from the first of them (`first_frame` in the stored dataset). A strip's start position is
+  the stage position at that frame: along the scan axis, the encoder's position at the middle of its
+  exposure, from the line through every frame used; on the held axes, the positions read before the pass,
+  which `scan.json` now keeps as `stage_position_um`.
+- Camera coordinates count stored frames and whole-sensor pixels, so the matrix does not change with binning.
+  It does hold the scan's own geometry: the travel per frame, and the rolling shutter's tilt of the rows at
+  that scan speed. `scan` records the speed and each camera entry its `line_time_s`.
+- `geometry` reads the matrix as travel per frame, sensor pixel size along rows and columns, the stage axis
+  and sign each camera axis mostly follows, the angle between rows and columns, and the sheet's angle to the
+  scan. `nominal` holds the encoder's travel per frame, the stored pixel size and the configured sheet angle
+  for comparison.
+- `pairs` lists every pair of strips: the reported stage shift, the image shift found, the scatter between
+  the full-resolution blocks that measured it, and what the solved matrices leave unexplained. `repeat_um` is
+  what the image saw between `origin` and `origin_repeat` that the reported positions do not hold: drift of
+  the sample plus the stage's repeatability.
+
+Nothing reads a calibration back into Voxel yet. `acquisition_geometry`, the resampler's sheet angle and the
+stored pixel sizes stay as configured.

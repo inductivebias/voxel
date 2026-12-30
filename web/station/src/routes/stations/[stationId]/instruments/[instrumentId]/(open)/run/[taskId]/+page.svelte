@@ -575,15 +575,17 @@
   <div class="flex page-body flex-col gap-4 pb-0!">
     {#if task.scan}
       <Section
-        heading={task.scan.overview
-          ? '2D overview'
-          : task.scan.strips?.length
-            ? 'Scout ROI'
-            : task.scan.z_stack
-              ? 'XYZ-Scan'
-              : task.scan.y_stack
-                ? 'XY-Scan'
-                : 'X-Scan'}
+        heading={task.kind === 'stage_camera_calibration'
+          ? 'Stage calibration'
+          : task.scan.overview
+            ? '2D overview'
+            : task.scan.strips?.length
+              ? 'Scout ROI'
+              : task.scan.z_stack
+                ? 'XYZ-Scan'
+                : task.scan.y_stack
+                  ? 'XY-Scan'
+                  : 'X-Scan'}
         variant="bordered"
       >
         <div class="flex flex-col gap-3">

@@ -42,7 +42,7 @@ from vxl.instrument.config import (
     TaskPatch,
     WriterPatch,
 )
-from vxl.instrument.core import ScoutJobStatus
+from vxl.instrument.core import ScoutJobStatus, StageCameraCalibrationInfo
 from vxl.instrument.metadata import discover_metadata_schema, resolve_metadata_class
 from vxl.instrument.roi_planner import plan_roi_task
 from vxl.instrument.scout import ScoutConfig
@@ -177,6 +177,13 @@ class _PreviewChannels(BaseModel):
 
 class _SnapshotRequest(BaseModel):
     save_tiff: bool = True
+
+
+class _StageCameraTaskRequest(BaseModel):
+    volume_um: float = Field(default=500.0, gt=0, allow_inf_nan=False)
+    shift_um: float = Field(default=100.0, gt=0, allow_inf_nan=False)
+    spacing_um: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    dwell_time_ms: float = Field(default=20.0, gt=0, allow_inf_nan=False)
 
 
 class _SnrDiagnosticsRequest(BaseModel):
@@ -966,6 +973,34 @@ async def run_snr_diagnostics(
 async def get_snr_report_html(report_id: str, instrument: InstrumentDep) -> HTMLResponse:
     try:
         return HTMLResponse(content=await asyncio.to_thread(instrument.get_snr_report_html, report_id))
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@instrument_router.post("/calibrations/stage-camera/task")
+async def add_stage_camera_task(
+    instrument: InstrumentDep, body: _StageCameraTaskRequest | None = None
+) -> AcquisitionTask:
+    return await instrument.add_stage_camera_task(**(body or _StageCameraTaskRequest()).model_dump())
+
+
+@instrument_router.get("/calibrations/stage-camera")
+async def list_stage_camera_calibrations(
+    station_id: UUID, session_id: UUID, request: Request, instrument: InstrumentDep
+) -> list[StageCameraCalibrationInfo]:
+    def report_url(calibration_id: str) -> str:
+        return request.url_for(
+            "get_stage_camera_report_html", station_id=station_id, session_id=session_id, calibration_id=calibration_id
+        ).path
+
+    found = await asyncio.to_thread(instrument.stage_camera_calibrations)
+    return [info.model_copy(update={"report_url": report_url(info.calibration_id)}) for info in found]
+
+
+@instrument_router.get("/calibrations/stage-camera/{calibration_id}/report", response_class=HTMLResponse)
+async def get_stage_camera_report_html(calibration_id: str, instrument: InstrumentDep) -> HTMLResponse:
+    try:
+        return HTMLResponse(content=await asyncio.to_thread(instrument.get_stage_camera_report_html, calibration_id))
     except FileNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
 

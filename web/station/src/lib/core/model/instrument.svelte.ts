@@ -40,6 +40,8 @@ import type {
   SessionView,
   Signals,
   StageAxis,
+  StageCameraCalibration,
+  StageCameraTaskRequest,
   TaskPatch,
   WriterPatch
 } from './types';
@@ -502,6 +504,18 @@ export class Instrument {
   }
 
   /** Delete one or more tasks in a single request. */
+  /** Add a stage-to-camera calibration task around the stage's current position, for the active profile. */
+  addStageCameraTask(request: StageCameraTaskRequest): Promise<AcquisitionTask> {
+    return this.edits.run(() =>
+      this.#client.post<AcquisitionTask>(`${this.#base}/calibrations/stage-camera/task`, request)
+    );
+  }
+
+  /** This instrument's stage-to-camera calibrations, newest first. */
+  stageCameraCalibrations(): Promise<StageCameraCalibration[]> {
+    return this.#client.get<StageCameraCalibration[]>(`${this.#base}/calibrations/stage-camera`);
+  }
+
   removeTasks(taskIds: string[]): Promise<Change<AcquisitionTask[]>> {
     const query = taskIds.map((id) => `ids=${encodeURIComponent(id)}`).join('&');
     return this.edits.run(() => this.#client.del<Change<AcquisitionTask[]>>(`${this.#base}/tasks?${query}`));

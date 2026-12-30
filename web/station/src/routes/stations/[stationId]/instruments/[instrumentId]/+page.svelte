@@ -26,12 +26,14 @@
     scanTimingWarnings,
     updateRunEta,
     type ScaleLevel,
+    type StageCameraCalibration,
     type VolumeStatus,
     type XYDefinition
   } from '$lib/core/model';
   import { planOverlap, prefs } from '$lib/core/prefs';
   import { formatSpatialValue, getSpatialUnit } from '$lib/core/spatial-units';
   import MetadataEditor from '$lib/features/run/MetadataEditor.svelte';
+  import StageCalibration from '$lib/features/run/StageCalibration.svelte';
   import { acquisitionHref, deviceHref } from '$lib/navigation';
   import PageHeader from '$lib/shell/PageHeader.svelte';
   import { Badge, Button, Checkbox, CollapsibleSection, Field, Section, Select, SpinBox, TextBox } from '@voxel/kit';
@@ -247,6 +249,27 @@
     }
   );
 
+  // The calibration a finished run solved: undefined when it held no calibration task, null when none was written.
+  let calibration = $state<StageCameraCalibration | null | undefined>(undefined);
+  watch(
+    () => result?.id,
+    (id) => {
+      calibration = undefined;
+      const target = instrument;
+      const finishedRun = result;
+      if (!id || !target || finishedRun?.status !== 'completed') return;
+      const calibrationTasks = new Set(
+        target.plan.filter((task) => task.kind === 'stage_camera_calibration').map((task) => task.id)
+      );
+      if (!finishedRun.volumes.some((item) => calibrationTasks.has(item.task))) return;
+      reportFailure(
+        target.stageCameraCalibrations().then((found) => {
+          if (result?.id === id) calibration = found.find((item) => item.run_id === id) ?? null;
+        })
+      );
+    }
+  );
+
   let store = $state(LOCAL_STORE);
   let root = $state('');
   let stage = $state(false);
@@ -259,6 +282,7 @@
   let destinationOpen = $state(false);
   let formatOpen = $state(false);
   let resampleOpen = $state(false);
+  let calibrationOpen = $state(false);
   let checksOpen = $state(true);
 
   const missing = $derived(
@@ -905,17 +929,19 @@
                     <Badge tone="neutral">Dark ({task.dark_frame_count ?? 256})</Badge>
                   {/if}
                   <Badge>
-                    {task.scan?.overview
-                      ? '2D overview'
-                      : task.scan?.strips?.length
-                        ? 'Scout ROI'
-                        : task.scan?.z_stack
-                          ? 'XYZ-Scan'
-                          : task.scan?.y_stack
-                            ? 'XY-Scan'
-                            : task.scan
-                              ? 'X-Scan'
-                              : TASK_TYPES[task.xy.mode]}
+                    {task.kind === 'stage_camera_calibration'
+                      ? 'Stage calibration'
+                      : task.scan?.overview
+                        ? '2D overview'
+                        : task.scan?.strips?.length
+                          ? 'Scout ROI'
+                          : task.scan?.z_stack
+                            ? 'XYZ-Scan'
+                            : task.scan?.y_stack
+                              ? 'XY-Scan'
+                              : task.scan
+                                ? 'X-Scan'
+                                : TASK_TYPES[task.xy.mode]}
                   </Badge>
                   {#if instrument}
                     <span class="text-sm text-fg-muted tabular-nums">{plural(taskVolumes(task.id), 'volume')}</span>
@@ -1086,6 +1112,16 @@
           {/snippet}
           <OutputProcessingControls {instrument} disabled={Boolean(capture)} reportError={reportFailure} />
         </CollapsibleSection>
+        <CollapsibleSection heading="Stage calibration" bind:open={calibrationOpen}>
+          {#snippet trailing()}
+            <span class="truncate text-sm text-fg-muted">Stage to camera</span>
+          {/snippet}
+          <StageCalibration
+            {instrument}
+            disabled={locked || instrument.hal.continuous_scan?.axis !== 'x'}
+            onAdded={(taskId) => goto(resolve(TASK_ROUTE, { ...routeParams, taskId }))}
+          />
+        </CollapsibleSection>
       </Section>
     {/if}
   </div>
@@ -1193,6 +1229,24 @@
           <dd class="font-mono wrap-anywhere">{storageLabel(result)}</dd>
         </dl>
         {@render volumes(result)}
+        {#if calibration?.report_url}
+          <a href={calibration.report_url} target="_blank" rel="noopener" class={cn(LINK, 'self-start text-sm')}
+            >Stage-to-camera calibration report ({calibration.calibration_id})<ArrowRight
+              class="size-3"
+              aria-hidden="true"
+            /></a
+          >
+          <iframe
+            src={calibration.report_url}
+            title="Stage-to-camera calibration report"
+            class="h-[60vh] w-full rounded-lg border border-line"
+          ></iframe>
+        {:else if calibration === null}
+          <p class="text-sm text-warning-fg">
+            The stage-to-camera calibration could not be solved from this run; the log says why. Run
+            <code>vxl calibrate-stage</code> on the run folder to try again.
+          </p>
+        {/if}
         <a href={acquisitionHref(routeParams, result.id)} class={cn(LINK, 'self-start text-sm text-fg-muted')}
           >Open in History<ArrowRight class="size-3" aria-hidden="true" /></a
         >

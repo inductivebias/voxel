@@ -34,6 +34,7 @@ from vxl_records import (
     new_image_id,
     resolve_subject,
 )
+from vxl_records.models.acquisition import LineScan
 from vxlib.asyncio import settle
 from vxlib.history import Change, HistoryState, UndoHistory
 from vxlib.lifecycle import Teardown  # noqa: TC002 — runtime annotation alias
@@ -66,8 +67,11 @@ from .config import (
     ProfileConfig,
     ProfilePatch,
     RoutingRule,
+    TaskKind,
     TaskPatch,
     WriterPatch,
+    XYDefinition,
+    XYMode,
     ZRange,
 )
 from .errors import (
@@ -94,6 +98,7 @@ from .metadata import ExperimentMetadata, resolve_metadata_class
 from .planning import resolve_xy, resolve_z
 from .scanning import ContinuousPass, FreeRunPlan, plan_continuous_pass, plan_free_run_pass
 from .snr import CameraSnrAnalysis, SnrReportResult, read_snr_report_html, render_snr_html_report
+from .stage_camera import calibration_strips
 from .store import PROMOTABLE_FIELDS, InstrumentStore
 
 logger = logging.getLogger(__name__)
@@ -419,6 +424,16 @@ class SnapshotResult(FrozenModel):
     stage_xyz_um: tuple[float, float, float] | None = None
     output_dir: str
     frames: dict[str, SnapshotFrameInfo]
+
+
+class StageCameraCalibrationInfo(FrozenModel):
+    """One of an instrument's stage-to-camera calibrations: its file's ID and the run and task it came from."""
+
+    calibration_id: str
+    acquired_at: str | None = None
+    run_id: str | None = None
+    task: str | None = None
+    report_url: str | None = None
 
 
 class ScoutJobStatus(FrozenModel):
@@ -1051,8 +1066,6 @@ class Instrument:
         profile: str | None = None,
     ) -> AcquisitionTask:
         """Build a strip-clipped ROI task from ``envelope`` and update or append ``task_id`` in ``state.json``."""
-        from vxl_records.models.acquisition import LineScan  # noqa: PLC0415
-
         from vxl.instrument.roi_planner import plan_roi_task  # noqa: PLC0415
 
         t_spacing, t_dwell, t_y_pitch, t_profile = self.task_scan_defaults(task_id)
@@ -1711,6 +1724,113 @@ class Instrument:
             return [*plan, task]
 
         return await self._undoable_edit("Add task", prepare, self._write_plan)
+
+    async def add_stage_camera_task(
+        self,
+        *,
+        volume_um: float = 500.0,
+        shift_um: float = 100.0,
+        spacing_um: float = 1.0,
+        dwell_time_ms: float = 20.0,
+    ) -> AcquisitionTask:
+        """Add a stage-to-camera calibration task around the stage's current position, for the active profile.
+
+        The task acquires the target under the objective as five short X strips: one centred on it, one shifted
+        along each of Y, Z and X, and the first again. Running it solves and reports the calibration.
+
+        Args:
+            volume_um: Length of each strip along X, rounded up to whole ``spacing_um``.
+            shift_um: Shift along each stage axis.
+            spacing_um: Plane spacing along X.
+            dwell_time_ms: Time the stage takes to cross one ``spacing_um`` on a free-run instrument.
+        """
+        scan = self._hal.topology.continuous_scan
+        if scan is None or scan.axis != "x":
+            raise OperationRejectedError("A stage-to-camera calibration needs continuous X scans")
+        position = await self._stage_position()
+        try:
+            strips = calibration_strips(
+                **position, volume_um=math.ceil(volume_um / spacing_um - 1e-9) * spacing_um, shift_um=shift_um
+            )
+        except ValueError as error:
+            raise OperationRejectedError(str(error)) from error
+        first = next(iter(strips.values()))
+        task = AcquisitionTask(
+            id=f"stage-camera-{uuid.uuid4().hex[:8]}",
+            kind=TaskKind.STAGE_CAMERA_CALIBRATION,
+            xy=XYDefinition(mode=XYMode.EXPLICIT_POINTS, points=[Point2D(x=position["x"], y=position["y"])]),
+            scan=LineScan(
+                start=first.x_start,
+                end=first.x_end,
+                spacing=spacing_um,
+                dwell_time_ms=dwell_time_ms,
+                strips=list(strips.values()),
+            ),
+            profiles=[self._active_profile_id.value],
+            z=ZRange(start=position["z"], end=position["z"]),
+            save_2d_image=False,
+        )
+        await self.add_task(task)
+        return task
+
+    @property
+    def _stage_camera_dir(self) -> Path:
+        return self._system.store / self.path.stem / "stage_camera"
+
+    def stage_camera_calibrations(self) -> list[StageCameraCalibrationInfo]:
+        """This instrument's stage-to-camera calibrations, newest first."""
+        found = []
+        for path in sorted(self._stage_camera_dir.glob("stage-camera-*.json"), reverse=True):
+            record = json.loads(path.read_text(encoding="utf-8"))
+            found.append(
+                StageCameraCalibrationInfo(
+                    calibration_id=path.stem,
+                    acquired_at=record.get("acquired_at"),
+                    run_id=record.get("run_id"),
+                    task=record.get("task"),
+                )
+            )
+        return found
+
+    def get_stage_camera_report_html(self, calibration_id: str) -> str:
+        """Read the report of one of this instrument's stage-to-camera calibrations."""
+        # Matched against the folder's own files, so an ID can never name a path outside it.
+        if calibration_id not in {path.stem for path in self._stage_camera_dir.glob("stage-camera-*.html")}:
+            raise FileNotFoundError(f"Stage-to-camera calibration '{calibration_id}' not found")
+        return (self._stage_camera_dir / f"{calibration_id}.html").read_text(encoding="utf-8")
+
+    async def _stage_position(self) -> dict[str, float]:
+        """The stage's reported position along x, y and z."""
+        stage = self._hal.stage
+        x, y, z = await _gather_hardware(stage.x.get_position(), stage.y.get_position(), stage.z.get_position())
+        return {"x": float(x), "y": float(y), "z": float(z)}
+
+    def _is_stage_camera_strip(self, volume: PlannedVolume) -> bool:
+        """Whether the volume belongs to a stage-to-camera calibration, which is solved on the frames as acquired."""
+        return any(
+            task.id == volume.task and task.kind is TaskKind.STAGE_CAMERA_CALIBRATION for task in self._store.value.plan
+        )
+
+    async def _solve_stage_camera_calibrations(self, manifest: AcquisitionManifest) -> None:
+        """Solve and report every stage-to-camera calibration the finished run acquired.
+
+        A failure is logged and leaves the run complete, since ``vxl calibrate-stage`` can solve it again.
+        """
+        from vxl.cli.calibrate import calibrate_run  # noqa: PLC0415 — break cli <-> instrument import cycle
+
+        tasks = list(dict.fromkeys(volume.task for volume in manifest.volumes if self._is_stage_camera_strip(volume)))
+        if not tasks:
+            return
+        run_dir = self._system.resolve_storage(manifest.storage).target
+        if not isinstance(run_dir, Path):
+            logger.error("Stage-to-camera calibrations are solved from local storage, not %r", run_dir)
+            return
+        for task_id in tasks:
+            try:
+                files = await asyncio.to_thread(calibrate_run, run_dir, task=task_id, output=self._stage_camera_dir)
+                logger.info("Stage-to-camera calibration %s → %s", files.calibration_id, files.record)
+            except Exception:
+                logger.exception("Could not solve the stage-to-camera calibration of task %s", task_id)
 
     async def update_task(
         self,
@@ -3051,6 +3171,7 @@ class Instrument:
                 len(manifest.volumes),
                 self._system.resolve_storage(manifest.storage).target,
             )
+            await self._solve_stage_camera_calibrations(manifest)
         except asyncio.CancelledError:
             try:
                 manifest = await self._records.acquisitions.cancel_acquisition(manifest.id)
@@ -3481,7 +3602,8 @@ class Instrument:
             self._cleanup_errors.extend(cleanup_errors)
         if capture_error is None and not cleanup_errors:
             try:
-                await self._maybe_live_resample(manifest, subpath, planned, list(channels))
+                if not self._is_stage_camera_strip(volume):
+                    await self._maybe_live_resample(manifest, subpath, planned, list(channels))
                 manifest = await self._records.acquisitions.complete_volume(
                     manifest.id, volume_index=volume_index, warnings=capture_warnings
                 )
@@ -3721,7 +3843,12 @@ class Instrument:
         """
         volume = manifest.volumes[volume_index]
         settings = self._store.value.output
-        if frames is not None and settings.live_resample and not settings.keep_sensor_stream:
+        if (
+            frames is not None
+            and settings.live_resample
+            and not settings.keep_sensor_stream
+            and not self._is_stage_camera_strip(volume)
+        ):
             # S1 is only a temporary L0 input for resampling; skip its pyramid, compression, and GPU pass.
             settings = settings.model_copy(
                 update={
@@ -4182,6 +4309,7 @@ class Instrument:
         if info is None:
             raise RuntimeError(f"stage {scan.axis} axis cannot scan continuously")
 
+        stage_position = await self._stage_position()
         progress.prepared = True
         prepared = await axis.prepare_continuous_scan(planned.start, planned.speed)
         if planned.window is not None:
@@ -4284,6 +4412,7 @@ class Instrument:
             "task": volume.task,
             "profile": volume.profile,
             "axis": getattr(self._hal.topology.stage, volume.scan.axis if volume.scan else "z"),
+            "stage_position_um": stage_position,
             "line_scan": volume.scan.model_dump() if volume.scan else None,
             "camera_sampling_yz": camera_sampling_yz,
             "optics": {
@@ -4368,6 +4497,7 @@ class Instrument:
             (volume.scan.end if direction == -1 else volume.scan.start) if volume.scan is not None else volume.z_start
         )
 
+        stage_position = await self._stage_position()
         progress.prepared = True
         prepared = await axis.prepare_continuous_scan(planned.start, planned.speed)
         if planned.window is not None:
@@ -4427,6 +4557,7 @@ class Instrument:
             "task": volume.task,
             "profile": volume.profile,
             "axis": getattr(self._hal.topology.stage, volume.scan.axis if volume.scan else "z"),
+            "stage_position_um": stage_position,
             "line_scan": volume.scan.model_dump() if volume.scan else None,
             "optics": {cam_id: self._camera_optics_metadata(cam_id) for cam_id in camera_ids},
             "darkfield": (
