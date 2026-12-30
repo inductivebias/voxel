@@ -697,7 +697,11 @@
           {#if !task.scan.overview}
             {#each cameraIds as cameraId (cameraId)}
               {@const derived = derivedCameraSampling(cameraId)}
-              {@const tooltip = derived?.tooltip ?? 'Set in the Cameras panel (optics & binning)'}
+              {@const override = task.scan.camera_sampling_yz?.[cameraId]}
+              {@const shown = override ?? derived}
+              {@const tooltip = override
+                ? 'Saved task override (click Use live to follow the Cameras panel optics & binning)'
+                : (derived?.tooltip ?? 'Set in the Cameras panel (optics & binning)')}
               <FieldRow label={`${displayName(cameraId)} YZ`} title={tooltip}>
                 {#each ['y', 'z'] as const as axis (axis)}
                   <div
@@ -707,11 +711,26 @@
                   >
                     <span class="text-fg-faint">{axis.toUpperCase()}</span>
                     <span class="flex items-center gap-1">
-                      <span class="text-fg">{derived ? derived[axis].toFixed(3) : '—'}</span>
+                      <span class="text-fg">{shown ? shown[axis].toFixed(3) : '—'}</span>
                       <span class="text-fg-faint">µm</span>
                     </span>
                   </div>
                 {/each}
+                {#if override}
+                  <Button
+                    variant="quiet"
+                    size="xs"
+                    {disabled}
+                    title="Clear saved sampling override and use live Cameras panel optics & binning"
+                    onclick={() => {
+                      const next = { ...task.scan?.camera_sampling_yz };
+                      delete next[cameraId];
+                      return updateScan({ camera_sampling_yz: next });
+                    }}
+                  >
+                    Use live
+                  </Button>
+                {/if}
               </FieldRow>
             {/each}
           {/if}
