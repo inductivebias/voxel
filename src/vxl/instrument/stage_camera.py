@@ -56,6 +56,57 @@ def calibration_strips(*, x: float, y: float, z: float, volume_um: float, shift_
     return dict(zip(STRIP_LABELS, strips, strict=True))
 
 
+class _Correlator:
+    """Reusable 3D phase-correlation workspace for blocks of one shape.
+
+    Precomputes the Hanning window and frequency-domain Gaussian lowpass in float32 once per shape, caches
+    ``conj(rfftn(a))`` across refinement passes, and skips the peak score when only the shift is needed.
+    """
+
+    def __init__(self, shape: tuple[int, ...], *, smoothing: float = 1.0) -> None:
+        self.shape = shape
+        ndim = len(shape)
+        window = np.ones(shape, dtype=np.float32)
+        for axis, size in enumerate(shape):
+            window *= np.hanning(size).astype(np.float32).reshape([-1 if i == axis else 1 for i in range(ndim)])
+        self.window = window
+
+        lowpass = np.ones((*shape[:-1], shape[-1] // 2 + 1), dtype=np.float32)
+        for axis, size in enumerate(shape):
+            frequency = np.fft.rfftfreq(size) if axis == ndim - 1 else np.fft.fftfreq(size)
+            factor = np.exp(-2.0 * (math.pi * smoothing * frequency) ** 2).astype(np.float32)
+            lowpass *= factor.reshape([-1 if i == axis else 1 for i in range(ndim)])
+        self.lowpass = lowpass
+
+    def prepare(self, a: np.ndarray) -> np.ndarray:
+        block = a.astype(np.float32, copy=False)
+        return np.conj(np.fft.rfftn((block - block.mean()) * self.window))
+
+    def correlate(self, conj_a: np.ndarray, b: np.ndarray, *, compute_peak: bool = False) -> tuple[np.ndarray, float]:
+        block_b = b.astype(np.float32, copy=False)
+        cross = np.fft.rfftn((block_b - block_b.mean()) * self.window)
+        cross *= conj_a
+        cross /= np.abs(cross) + np.float32(1e-12)
+        cross *= self.lowpass
+        surface = np.fft.irfftn(cross, s=self.shape, axes=range(len(self.shape)))
+        peak = np.unravel_index(int(np.argmax(surface)), self.shape)
+        shift = np.empty(len(self.shape))
+        for axis, size in enumerate(self.shape):
+            below, above = (
+                float(surface[(*peak[:axis], (peak[axis] + step) % size, *peak[axis + 1 :])]) for step in (-1, 1)
+            )
+            centre = float(surface[peak])
+            if min(below, above) > 0:
+                below, centre, above = math.log(below), math.log(centre), math.log(above)
+            curvature = below - 2 * centre + above
+            offset = 0.0 if curvature >= 0 else 0.5 * (below - above) / curvature
+            index = peak[axis] + offset
+            shift[axis] = index - size if index > size / 2 else index
+        if not compute_peak:
+            return shift, math.nan
+        return shift, float(surface[peak] - surface.mean()) / max(float(surface.std()), 1e-12)
+
+
 def phase_correlation(a: np.ndarray, b: np.ndarray, *, smoothing: float = 1.0) -> tuple[np.ndarray, float]:
     """Find how far ``b``'s content is shifted from ``a``'s, for two blocks of one shape.
 
@@ -71,33 +122,8 @@ def phase_correlation(a: np.ndarray, b: np.ndarray, *, smoothing: float = 1.0) -
     """
     if a.shape != b.shape:
         raise ValueError(f"blocks must share a shape, got {a.shape} and {b.shape}")
-    shape = a.shape
-    window = np.ones(shape, dtype=np.float32)
-    for axis, size in enumerate(shape):
-        window *= np.hanning(size).astype(np.float32).reshape([-1 if i == axis else 1 for i in range(a.ndim)])
-    spectra = [np.fft.rfftn((block - block.mean()) * window) for block in (a.astype(np.float32), b.astype(np.float32))]
-    cross = spectra[1] * np.conj(spectra[0])
-    cross /= np.abs(cross) + 1e-12
-    # A Gaussian in frequency makes the peak a Gaussian in space, which three points per axis locate exactly.
-    for axis, size in enumerate(shape):
-        frequency = np.fft.rfftfreq(size) if axis == a.ndim - 1 else np.fft.fftfreq(size)
-        lowpass = np.exp(-2.0 * (math.pi * smoothing * frequency) ** 2)
-        cross *= lowpass.reshape([-1 if i == axis else 1 for i in range(a.ndim)])
-    surface = np.fft.irfftn(cross, s=shape, axes=range(a.ndim))
-    peak = np.unravel_index(int(np.argmax(surface)), shape)
-    shift = np.empty(a.ndim)
-    for axis, size in enumerate(shape):
-        below, above = (
-            float(surface[(*peak[:axis], (peak[axis] + step) % size, *peak[axis + 1 :])]) for step in (-1, 1)
-        )
-        centre = float(surface[peak])
-        if min(below, above) > 0:
-            below, centre, above = math.log(below), math.log(centre), math.log(above)
-        curvature = below - 2 * centre + above
-        offset = 0.0 if curvature >= 0 else 0.5 * (below - above) / curvature
-        index = peak[axis] + offset
-        shift[axis] = index - size if index > size / 2 else index
-    return shift, float(surface[peak] - surface.mean()) / max(float(surface.std()), 1e-12)
+    correlator = _Correlator(a.shape, smoothing=smoothing)
+    return correlator.correlate(correlator.prepare(a), b, compute_peak=True)
 
 
 # Bytes of stored frames read and binned at a time, and how many such reads run at once.
@@ -168,6 +194,7 @@ def _converged_shift(
     *,
     passes: int = 6,
     tolerance: float = 0.01,
+    correlator: _Correlator | None = None,
 ) -> np.ndarray | None:
     """Refine ``guess`` at how far ``b``'s content is shifted from that of ``a``'s block at ``corner``.
 
@@ -177,16 +204,23 @@ def _converged_shift(
     settle. ``None`` when the estimate leads outside ``b``.
     """
     in_a = tuple(slice(int(low), int(low + size)) for low, size in zip(corner, shape, strict=True))
-    block_a = a[in_a].astype(np.float32)
+    corr = correlator if correlator is not None else _Correlator(tuple(int(size) for size in shape))
+    conj_a = corr.prepare(a[in_a])
     estimate = np.asarray(guess, dtype=np.float64)
+    cached_whole: tuple[int, ...] | None = None
+    cached_b: np.ndarray | None = None
     for _ in range(passes):
         whole = np.floor(estimate).astype(int)
-        low = corner + whole - _MARGIN
-        high = corner + whole + shape + _MARGIN
-        if np.any(low < 0) or np.any(high > b.shape[-3:]):
-            return None
-        in_b = tuple(slice(int(start), int(stop)) for start, stop in zip(low, high, strict=True))
-        residual, _ = phase_correlation(block_a, _moved(b[in_b].astype(np.float32), estimate - whole))
+        whole_key = tuple(int(v) for v in whole)
+        if whole_key != cached_whole or cached_b is None:
+            low = corner + whole - _MARGIN
+            high = corner + whole + shape + _MARGIN
+            if np.any(low < 0) or np.any(high > b.shape[-3:]):
+                return None
+            in_b = tuple(slice(int(start), int(stop)) for start, stop in zip(low, high, strict=True))
+            cached_b = b[in_b].astype(np.float32)
+            cached_whole = whole_key
+        residual, _ = corr.correlate(conj_a, _moved(cached_b, estimate - whole), compute_peak=False)
         estimate = estimate + residual
         if np.all(np.abs(residual) < tolerance):
             break
@@ -262,8 +296,9 @@ def register_volumes(
             )
             return float(coarse_a[window].var())
 
+        block_correlator = _Correlator(tuple(int(size) for size in block))
         for corner in sorted(corners, key=structure, reverse=True)[:max_blocks]:
-            found = _converged_shift(a, b, corner, block, first)
+            found = _converged_shift(a, b, corner, block, first, correlator=block_correlator)
             if found is not None and np.all(np.abs(found - first) <= max_residual * scale):
                 estimates.append(found)
     if not estimates:
