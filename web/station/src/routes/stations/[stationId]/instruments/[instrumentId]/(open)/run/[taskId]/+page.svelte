@@ -16,11 +16,13 @@
     type XYMode
   } from '$lib/core/model';
   import {
+    buildCalibrationStrips,
+    calibrationOffsets,
     type FreeRunTiming,
     freeRunTiming,
-    recommendedFreeRunDwellMs,
     roundScanEnd,
-    scanTimingWarnings
+    scanTimingWarnings,
+    taskKindLabel
   } from '$lib/core/model/planning';
   import { prefs } from '$lib/core/prefs';
   import { getSpatialUnit } from '$lib/core/spatial-units';
@@ -123,6 +125,9 @@
     reportFailure(instrument.updateTask(task.id, patch, context));
   }
 
+  const isCalibration = $derived(task?.kind === 'stage_camera_calibration');
+  const calOffsets = $derived(isCalibration ? calibrationOffsets(task?.scan?.strips) : null);
+
   function updateScan(patch: Partial<LineScan>, context: EditContext = {}): void {
     if (!task?.scan) return;
     const scan = { ...task.scan, ...patch };
@@ -131,7 +136,12 @@
     }
     if ('start' in patch || 'end' in patch || 'spacing' in patch || (scan.overview && 'overview_pixel_x_um' in patch)) {
       scan.end = roundScanEnd(scan.start, scan.end, scan.spacing);
-      if ('spacing' in patch && scan.strips?.length) {
+      if (isCalibration) {
+        scan.strips = buildCalibrationStrips(
+          { xStart: scan.start, xEnd: scan.end, y: task.xy.points[0].y, z: task.z.start },
+          calibrationOffsets(task.scan.strips)
+        );
+      } else if ('spacing' in patch && scan.strips?.length) {
         scan.strips = scan.strips.map((s) => ({
           ...s,
           x_end: roundScanEnd(s.x_start, s.x_end, scan.spacing)
@@ -139,6 +149,16 @@
       }
     }
     patchTask({ scan }, context);
+  }
+
+  function updateCalibrationOffset(axis: 'x' | 'y' | 'z', value: number, context: EditContext = {}): void {
+    if (!task?.scan || !isCalibration) return;
+    const next = { ...calibrationOffsets(task.scan.strips), [axis]: value };
+    const strips = buildCalibrationStrips(
+      { xStart: task.scan.start, xEnd: task.scan.end, y: task.xy.points[0].y, z: task.z.start },
+      next
+    );
+    patchTask({ scan: { ...task.scan, strips } }, context);
   }
 
   function updateRows(patch: Partial<NonNullable<LineScan['y_stack']>>, context: EditContext = {}): void {
@@ -213,8 +233,20 @@
 
   function updateHold(axis: 'x' | 'y' | 'z', value: number, context: EditContext): void {
     if (!task) return;
-    if (axis === 'z') patchTask({ z: { type: 'fixed', start: value, end: value } }, context);
-    else patchTask({ xy: { ...task.xy, points: [{ ...task.xy.points[0], [axis]: value }] } }, context);
+    const patch: TaskPatch =
+      axis === 'z'
+        ? { z: { type: 'fixed', start: value, end: value } }
+        : { xy: { ...task.xy, points: [{ ...task.xy.points[0], [axis]: value }] } };
+    if (isCalibration && task.scan) {
+      const origin = {
+        xStart: task.scan.start,
+        xEnd: task.scan.end,
+        y: axis === 'y' ? value : task.xy.points[0].y,
+        z: axis === 'z' ? value : task.z.start
+      };
+      patch.scan = { ...task.scan, strips: buildCalibrationStrips(origin, calibrationOffsets(task.scan.strips)) };
+    }
+    patchTask(patch, context);
   }
 
   function updateLayoutPoints(points: Point2D[], context: EditContext = {}): void {
@@ -327,26 +359,8 @@
   }
 
   const recommendedDwellMs = $derived.by(() => {
-    const wiring = instrument?.hal.continuous_scan;
-    if (!instrument || !task?.scan || !freeRun || task.scan.overview || !wiring) return null;
-    const cameras = task.profiles.flatMap((profileId) => {
-      const profile = instrument.imaging.profiles[profileId];
-      return profileCameraIds(profileId).map((id) => {
-        const propExp = profile?.props[id]?.exposure_time_ms;
-        const liveExp = instrument.devices.get(id)?.getProp('exposure_time_ms')?.value;
-        return {
-          rateLimitHz: cameraRateLimit(profileId, id),
-          exposureMs: typeof propExp === 'number' ? propExp : typeof liveExp === 'number' ? liveExp : null
-        };
-      });
-    });
-    const scanInfo = instrument.stage[task.scan.axis]?.getProp('continuous_scan_info')?.value as
-      | { max_speed?: number }
-      | undefined;
-    return recommendedFreeRunDwellMs(cameras, wiring.speed_tolerance, {
-      spacingUm: task.scan.spacing,
-      maxSpeedUmS: scanInfo?.max_speed
-    });
+    if (!instrument || !task?.scan || !freeRun || task.scan.overview) return null;
+    return instrument.recommendedFreeRunDwellMs(task.profiles, task.scan.spacing, task.scan.axis);
   });
 
   function profileFreeRunTiming(profileId: string): FreeRunTiming | null {
@@ -487,8 +501,16 @@
         {/if}
         <li>{scan.axis.toUpperCase()} stage speed: {speed.toFixed(3)} µm/s</li>
         <li>{free ? 'Planes' : 'Frames per camera'}: {planes.toLocaleString()}</li>
-        <li>Scan duration{scan.y_stack || scan.z_stack ? ' per sweep' : ''}: {duration.toFixed(1)} s</li>
-        {#if scan.y_stack || scan.z_stack}
+        <li>
+          Scan duration{scan.y_stack || scan.z_stack || isCalibration ? ' per strip' : ''}: {duration.toFixed(1)} s
+        </li>
+        {#if isCalibration && scan.strips?.length}
+          <li>Calibration pattern: {scan.strips.length} strips (origin, +ΔY, +ΔZ, +ΔX, origin repeat)</li>
+          <li>Total {free ? 'planes' : 'frames per camera'}: {(planes * scan.strips.length).toLocaleString()}</li>
+          <li>
+            Total sweep time: {(duration * scan.strips.length).toFixed(1)} s, plus return travel and Y/Z positioning
+          </li>
+        {:else if scan.y_stack || scan.z_stack}
           <li>Z planes: {planeCount.toLocaleString()}</li>
           {#if scan.y_stack}<li>
               Y sweeps: {sweepCount.toLocaleString()} at {scan.y_stack.step} µm steps per Z plane
@@ -574,20 +596,7 @@
   {@const stage = instrument.stage}
   <div class="flex page-body flex-col gap-4 pb-0!">
     {#if task.scan}
-      <Section
-        heading={task.kind === 'stage_camera_calibration'
-          ? 'Stage calibration'
-          : task.scan.overview
-            ? '2D overview'
-            : task.scan.strips?.length
-              ? 'Scout ROI'
-              : task.scan.z_stack
-                ? 'XYZ-Scan'
-                : task.scan.y_stack
-                  ? 'XY-Scan'
-                  : 'X-Scan'}
-        variant="bordered"
-      >
+      <Section heading={taskKindLabel(task)} variant="bordered">
         <div class="flex flex-col gap-3">
           <FieldRow label="Axis">
             <Select
@@ -816,7 +825,47 @@
               />
             </FieldRow>
           {/if}
-          {#if task.scan.y_stack}
+          {#if isCalibration && calOffsets}
+            <FieldRow label="X offset">
+              <NumberBox
+                value={calOffsets.x}
+                min={0.1}
+                step={1}
+                bigStep={10}
+                suffix="µm"
+                aria-label="Calibration X shift in micrometres"
+                onEditStart={() => instrument.edits.hold()}
+                onChange={(value, edit) => updateCalibrationOffset('x', value, edit)}
+                {disabled}
+              />
+            </FieldRow>
+            <FieldRow label="Y offset">
+              <NumberBox
+                value={calOffsets.y}
+                min={0.1}
+                step={1}
+                bigStep={10}
+                suffix="µm"
+                aria-label="Calibration Y shift in micrometres"
+                onEditStart={() => instrument.edits.hold()}
+                onChange={(value, edit) => updateCalibrationOffset('y', value, edit)}
+                {disabled}
+              />
+            </FieldRow>
+            <FieldRow label="Z offset">
+              <NumberBox
+                value={calOffsets.z}
+                min={0.1}
+                step={1}
+                bigStep={10}
+                suffix="µm"
+                aria-label="Calibration Z shift in micrometres"
+                onEditStart={() => instrument.edits.hold()}
+                onChange={(value, edit) => updateCalibrationOffset('z', value, edit)}
+                {disabled}
+              />
+            </FieldRow>
+          {:else if task.scan.y_stack}
             <FieldRow label="Y range">
               <StageNumericField
                 stage={instrument.stage}
@@ -888,7 +937,7 @@
                 >Remove Z stack</Button
               >
             </FieldRow>
-          {:else if task.scan.axis === 'x'}
+          {:else if task.scan.axis === 'x' && !isCalibration}
             <Button
               variant="quiet"
               size="sm"
@@ -898,7 +947,7 @@
           {/if}
           {#each ['x', 'y', 'z'] as const as axis}
             {#if axis !== task.scan.axis && !(axis === 'y' && task.scan.y_stack) && !(axis === 'z' && task.scan.z_stack)}
-              <FieldRow label={`Hold ${axis.toUpperCase()}`}>
+              <FieldRow label={`${isCalibration ? 'Origin' : 'Hold'} ${axis.toUpperCase()}`}>
                 <StageNumericField
                   stage={instrument.stage}
                   {axis}
@@ -913,7 +962,10 @@
           {@render darkFramesField()}
           {@render save2DImageField()}
           <p class="text-sm text-fg-muted">
-            {#if task.scan.z_stack}
+            {#if isCalibration}
+              Acquires 5 strips around the origin (origin → +ΔY → +ΔZ → +ΔX → origin repeat) as raw sensor frames
+              (ignoring Live Resample) and solves the stage-to-camera matrix when the run completes.
+            {:else if task.scan.z_stack}
               Each X end is exclusive. Complete all Y strips at a Z height, then advance Z by the inclusive plane step.
               Stacked axes move between strips with laser output inhibited.
             {:else if task.scan.y_stack}

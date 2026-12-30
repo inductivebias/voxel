@@ -1745,8 +1745,8 @@ class Instrument:
             dwell_time_ms: Time the stage takes to cross one ``spacing_um`` on a free-run instrument.
         """
         scan = self._hal.topology.continuous_scan
-        if scan is None or scan.axis != "x":
-            raise OperationRejectedError("A stage-to-camera calibration needs continuous X scans")
+        if scan is None or scan.axis != "x" or scan.mode != "free_run":
+            raise OperationRejectedError("A stage-to-camera calibration needs free-run continuous X scans")
         position = await self._stage_position()
         try:
             strips = calibration_strips(
@@ -1820,7 +1820,15 @@ class Instrument:
 
         run_dir = self._system.resolve_storage(manifest.storage).target
         logger.info("Acquisition complete: %d volumes → %s", len(manifest.volumes), run_dir)
-        tasks = list(dict.fromkeys(volume.task for volume in manifest.volumes if self._is_stage_camera_strip(volume)))
+        plan = manifest.state_snapshot.get("plan")
+        calibration_tasks = {
+            task_id
+            for entry in (plan if isinstance(plan, list) else ())
+            if isinstance(entry, dict)
+            and entry.get("kind") == TaskKind.STAGE_CAMERA_CALIBRATION
+            and isinstance(task_id := entry.get("id"), str)
+        }
+        tasks = list(dict.fromkeys(volume.task for volume in manifest.volumes if volume.task in calibration_tasks))
         if not tasks:
             return
         if not isinstance(run_dir, Path):

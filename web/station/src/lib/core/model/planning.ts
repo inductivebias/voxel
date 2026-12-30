@@ -1,4 +1,53 @@
-import type { AcquisitionTask, Bounds, CameraSamplingYZ, Point2D } from './types';
+import type { AcquisitionTask, Bounds, CameraSamplingYZ, Point2D, ScanStrip, XYDefinition } from './types';
+
+const TASK_XY_LABELS: Record<XYDefinition['mode'], string> = {
+  explicit_points: 'Positions',
+  bounding_box: 'Area',
+  convex_hull: 'Hull'
+};
+
+/** Short human-readable label for a task's acquisition kind. */
+export function taskKindLabel(task: Pick<AcquisitionTask, 'kind' | 'scan' | 'xy'>): string {
+  if (task.kind === 'stage_camera_calibration') return 'Stage calibration';
+  if (task.scan?.overview) return '2D overview';
+  if (task.scan?.strips?.length) return 'Scout ROI';
+  if (task.scan?.z_stack) return 'XYZ-Scan';
+  if (task.scan?.y_stack) return 'XY-Scan';
+  if (task.scan) return 'X-Scan';
+  return TASK_XY_LABELS[task.xy.mode];
+}
+
+export interface CalibrationOffsets {
+  x: number;
+  y: number;
+  z: number;
+}
+
+/** Build the 5 stage-to-camera calibration strips: origin, +ΔY, +ΔZ, +ΔX, origin repeat. */
+export function buildCalibrationStrips(
+  origin: { xStart: number; xEnd: number; y: number; z: number },
+  offsets: CalibrationOffsets
+): ScanStrip[] {
+  const { xStart, xEnd, y, z } = origin;
+  return [
+    { y, z, x_start: xStart, x_end: xEnd },
+    { y: y + offsets.y, z, x_start: xStart, x_end: xEnd },
+    { y, z: z + offsets.z, x_start: xStart, x_end: xEnd },
+    { y, z, x_start: xStart + offsets.x, x_end: xEnd + offsets.x },
+    { y, z, x_start: xStart, x_end: xEnd }
+  ];
+}
+
+/** Read (ΔX, ΔY, ΔZ) offsets from a 5-strip calibration task's strips. */
+export function calibrationOffsets(strips: readonly ScanStrip[] | null | undefined): CalibrationOffsets {
+  if (!strips || strips.length < 4) return { x: 100, y: 100, z: 100 };
+  const [origin, yStrip, zStrip, xStrip] = strips;
+  return {
+    x: Number((xStrip.x_start - origin.x_start).toFixed(3)),
+    y: Number((yStrip.y - origin.y).toFixed(3)),
+    z: Number((zStrip.z - origin.z).toFixed(3))
+  };
+}
 
 /** The MOBI oblique rig's reference sampling; seeds the first edit, never applied unless saved on the task. */
 export function defaultCameraSamplingYZ(cameraId: string, index = 0): CameraSamplingYZ {

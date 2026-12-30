@@ -17,6 +17,7 @@ import {
   SignalGeneratorHandle
 } from './device.svelte';
 import { createEditQueue } from './edit-queue.svelte';
+import { recommendedFreeRunDwellMs } from './planning';
 import { ProfileLinks } from './profile-links.svelte';
 import { Stage } from './stage.svelte';
 import type {
@@ -503,7 +504,6 @@ export class Instrument {
     );
   }
 
-  /** Delete one or more tasks in a single request. */
   /** Add a stage-to-camera calibration task around the stage's current position, for the active profile. */
   addStageCameraTask(request: StageCameraTaskRequest): Promise<AcquisitionTask> {
     return this.edits.run(() =>
@@ -516,6 +516,42 @@ export class Instrument {
     return this.#client.get<StageCameraCalibration[]>(`${this.#base}/calibrations/stage-camera`);
   }
 
+  /** Recommended zero-warning free-run dwell time (ms/plane) for the given profiles and plane spacing. */
+  recommendedFreeRunDwellMs(profileIds: readonly string[], spacingUm: number, axis: StageAxis = 'x'): number {
+    const wiring = this.hal.continuous_scan;
+    const cameras = profileIds.flatMap((profileId) => {
+      const profile = this.imaging.profiles[profileId];
+      if (!profile) return [];
+      const cameraIds = [
+        ...new Set(
+          profile.channels
+            .map((channelId) => this.imaging.channels[channelId]?.detection)
+            .filter((id): id is string => Boolean(id))
+        )
+      ];
+      return cameraIds.map((id) => {
+        const divergence = this.divergence.get(id);
+        const rawLimit =
+          profileId === this.activeProfileId && !divergence?.roiChanged && !divergence?.changed.size
+            ? this.devices.get(id)?.getProp('acquisition_rate_limit_hz')?.value
+            : null;
+        const rateLimitHz = typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : null;
+        const propExp = profile.props[id]?.exposure_time_ms;
+        const liveExp = this.devices.get(id)?.getProp('exposure_time_ms')?.value;
+        return {
+          rateLimitHz,
+          exposureMs: typeof propExp === 'number' ? propExp : typeof liveExp === 'number' ? liveExp : null
+        };
+      });
+    });
+    const scanInfo = this.stage[axis]?.getProp('continuous_scan_info')?.value as { max_speed?: number } | undefined;
+    return recommendedFreeRunDwellMs(cameras, wiring?.speed_tolerance, {
+      spacingUm,
+      maxSpeedUmS: scanInfo?.max_speed
+    });
+  }
+
+  /** Delete one or more tasks in a single request. */
   removeTasks(taskIds: string[]): Promise<Change<AcquisitionTask[]>> {
     const query = taskIds.map((id) => `ids=${encodeURIComponent(id)}`).join('&');
     return this.edits.run(() => this.#client.del<Change<AcquisitionTask[]>>(`${this.#base}/tasks?${query}`));
