@@ -138,7 +138,7 @@ def test_calibrate_camera_recovers_an_oblique_binned_camera_from_the_planned_str
         "sensor_column": {"stage_axis": "x", "sign": 1},
     }
     assert set(result.previews) == set(STRIP_LABELS)
-    assert shown == [(pair["a"], pair["b"]) for pair in result.pairs], "each pair is shown as it is registered"
+    assert sorted(shown) == sorted((pair["a"], pair["b"]) for pair in result.pairs), "each pair is shown once"
     for axis in range(3):
         pair = result.pictures["origin", "z"]
         before = np.abs(pair.before[axis] - pair.reference[axis]).mean()

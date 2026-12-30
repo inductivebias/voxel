@@ -7,6 +7,7 @@ acquired. See `vxl.instrument.stage_camera` for the model.
 
 import datetime
 import json
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,8 @@ from vxl.instrument.stage_camera_report import render_report
 
 from .resample import CameraEvents, FreeRunPass, load_free_run_pass
 
+logger = logging.getLogger(__name__)
+
 RECORD_KIND = "stage_camera_calibration"
 SCHEMA_VERSION = 1
 DEFAULT_OUTPUT = "stage_camera"
@@ -61,8 +64,9 @@ class CalibrationFiles:
 class _StoredFrames:
     """Frames ``first`` to ``last`` (exclusive) of an acquired dataset, read a block at a time."""
 
-    def __init__(self, store: Path, first: int, last: int) -> None:
-        self._reader = TSArrayReader(store / "0")
+    def __init__(self, store: Path, first: int, last: int, cache_bytes: int) -> None:
+        # The blocks that refine a registration come back to the same few chunks, which are large.
+        self._reader = TSArrayReader(store / "0", cache_bytes=cache_bytes)
         self._first = first
         self.shape = (last - first, *self._reader.shape[-2:])
 
@@ -184,6 +188,7 @@ def _calibrate_camera(
     nominal_angle: object,
     registration: Mapping[str, Any],
     on_pair: OnPair | None,
+    cache_bytes: int,
 ) -> tuple[dict[str, Any], CameraCalibration, list[str]]:
     warnings: list[str] = []
     volumes, entries, pixels = [], [], []
@@ -201,7 +206,7 @@ def _calibrate_camera(
         if inside.size < 2:
             raise CalibrationError(f"volume {strip.volume} has no {camera_id} frames inside its scan window")
         first, last = int(inside[0]), int(inside[-1]) + 1
-        frames = _StoredFrames(store, first, last)
+        frames = _StoredFrames(store, first, last, cache_bytes)
         line = frame_line(np.arange(last - first), positions[first:last])
         held = strip.reported_um or strip.commanded_um
         position = {**held, strip.scan.scan_axis: line.start_um}
@@ -232,6 +237,7 @@ def _calibrate_camera(
             f"{camera_id}: no acquisition record in its datasets, so stored pixels are taken as sensor pixels"
         )
     channel = strips[0].scan.cameras[camera_id].channel
+    logger.info("Stage-to-camera calibration: reading and registering %d strips of %s", len(volumes), camera_id)
     result = calibrate_camera(
         volumes,
         on_pair=None if on_pair is None else lambda a, b, pictures: on_pair(camera_id, channel, a, b, pictures),
@@ -284,6 +290,7 @@ def calibrate_run(
     coarse_size: int = 160,
     block_shape: tuple[int, int, int] = (64, 256, 256),
     max_blocks: int = 12,
+    cache_gb: float = 8.0,
     on_pair: OnPair | None = None,
 ) -> CalibrationFiles:
     """Solve the stage-to-camera calibration from the strips of one task of a run and write it.
@@ -295,6 +302,7 @@ def calibrate_run(
         coarse_size: Largest side, in voxels, of the binned strips registered first.
         block_shape: Shape, in stored voxels, of the full-resolution blocks that refine each registration.
         max_blocks: Most blocks used per pair of strips.
+        cache_gb: Most memory, per strip, for decoded chunks kept between block reads.
         on_pair: Called as each pair of strips is registered, to show progress.
 
     Raises:
@@ -322,7 +330,12 @@ def calibrate_run(
     try:
         for camera_id in scan.cameras:
             cameras[camera_id], results[camera_id], found = _calibrate_camera(
-                camera_id, strips, _mapping(state.get("output")).get("sheet_angle_deg"), registration, on_pair
+                camera_id,
+                strips,
+                _mapping(state.get("output")).get("sheet_angle_deg"),
+                registration,
+                on_pair,
+                int(cache_gb * 2**30),
             )
             warnings += found
     except ValueError as error:
@@ -384,13 +397,20 @@ def run_calibrate_stage(
     coarse_size: int,
     block_shape: tuple[int, int, int],
     max_blocks: int,
+    cache_gb: float,
     stdout: TextIO,
     stderr: TextIO,
 ) -> int:
     """CLI entry point; returns the process exit code."""
     try:
         files = calibrate_run(
-            run_dir, output=output, task=task, coarse_size=coarse_size, block_shape=block_shape, max_blocks=max_blocks
+            run_dir,
+            output=output,
+            task=task,
+            coarse_size=coarse_size,
+            block_shape=block_shape,
+            max_blocks=max_blocks,
+            cache_gb=cache_gb,
         )
     except (CalibrationError, OSError) as error:
         stderr.write(f"{error}\n")

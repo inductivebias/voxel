@@ -12,10 +12,13 @@ does not depend on the binning the strips were stored with.
 """
 
 import math
+import os
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+import cv2
 import numpy as np
 from vxl_records.models.acquisition import ScanStrip
 
@@ -94,8 +97,12 @@ def phase_correlation(a: np.ndarray, b: np.ndarray, *, smoothing: float = 1.0) -
         offset = 0.0 if curvature >= 0 else 0.5 * (below - above) / curvature
         index = peak[axis] + offset
         shift[axis] = index - size if index > size / 2 else index
-    spread = 1.4826 * float(np.median(np.abs(surface - np.median(surface))))
-    return shift, float(surface[peak] - np.median(surface)) / max(spread, 1e-12)
+    return shift, float(surface[peak] - surface.mean()) / max(float(surface.std()), 1e-12)
+
+
+# Bytes of stored frames read and binned at a time, and how many such reads run at once.
+_SLAB_BYTES = 1 << 30
+_WORKERS = min(8, os.cpu_count() or 1)
 
 
 def bin_volumes(volumes: Sequence[Volume], *, coarse_size: int = 160) -> tuple[list[np.ndarray], tuple[int, ...]]:
@@ -107,17 +114,21 @@ def bin_volumes(volumes: Sequence[Volume], *, coarse_size: int = 160) -> tuple[l
     shape = [min(sizes) for sizes in zip(*(volume.shape[-3:] for volume in volumes), strict=True)]
     factors = tuple(max(1, math.ceil(size / coarse_size)) for size in shape)
     frames, rows, columns = (size // factor for size, factor in zip(shape, factors, strict=True))
-    binned = []
-    for volume in volumes:
-        out = np.empty((frames, rows, columns), dtype=np.float32)
-        for index in range(frames):
-            # One output frame at a time, so a strip never has to fit in memory whole.
-            slab = volume[
-                index * factors[0] : (index + 1) * factors[0], : rows * factors[1], : columns * factors[2]
-            ].astype(np.float32)
-            out[index] = slab.reshape(factors[0], rows, factors[1], columns, factors[2]).mean(axis=(0, 2, 4))
-        binned.append(out)
-    return binned, factors
+    # Whole binned frames per read: enough to keep reads few, small enough that a strip never has to fit in memory.
+    group = max(1, _SLAB_BYTES // (2 * factors[0] * rows * factors[1] * columns * factors[2]))
+
+    def binned(volume: Volume, first: int) -> np.ndarray:
+        count = min(group, frames - first)
+        slab = volume[first * factors[0] : (first + count) * factors[0], : rows * factors[1], : columns * factors[2]]
+        # Area resampling by whole factors is the mean of each bin; it is far quicker than numpy on full frames.
+        small = np.stack(
+            [cv2.resize(frame.astype(np.float32), (columns, rows), interpolation=cv2.INTER_AREA) for frame in slab]
+        )
+        return small.reshape(count, factors[0], rows, columns).mean(axis=1)
+
+    with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
+        jobs = [[pool.submit(binned, volume, first) for first in range(0, frames, group)] for volume in volumes]
+        return [np.concatenate([job.result() for job in strip]) for strip in jobs], factors
 
 
 # Voxels read beyond each side of a block so it can be moved by a fraction of a voxel.
@@ -128,15 +139,22 @@ def _moved(block: np.ndarray, fraction: np.ndarray) -> np.ndarray:
     """Sample ``block`` ``fraction`` of a voxel further along each axis, by cubic convolution, less its margins."""
     for axis, t in enumerate(fraction):
         size = block.shape[axis] - 2 * _MARGIN
+
+        def taken(step: int, axis: int = axis, size: int = size, block: np.ndarray = block) -> np.ndarray:
+            return block[(slice(None),) * axis + (slice(_MARGIN + step, _MARGIN + step + size),)]
+
+        if t == 0:
+            block = taken(0)
+            continue
         weights = (
             (-(t**3) + 2 * t**2 - t) / 2,
             (3 * t**3 - 5 * t**2 + 2) / 2,
             (-3 * t**3 + 4 * t**2 + t) / 2,
             (t**3 - t**2) / 2,
         )
-        moved = np.zeros_like(np.take(block, range(size), axis=axis), dtype=np.float32)
-        for step, weight in zip((-1, 0, 1, 2), weights, strict=True):
-            moved += weight * np.take(block, range(_MARGIN + step, _MARGIN + step + size), axis=axis)
+        moved = np.float32(weights[0]) * taken(-1)
+        for step, weight in zip((0, 1, 2), weights[1:], strict=True):
+            moved += np.float32(weight) * taken(step)
         block = moved
     return block
 
@@ -423,26 +441,28 @@ def calibrate_camera(
         raise ValueError("the strips were stored with different binning")
     binning = np.asarray(volumes[0].binning)
     coarse, factors = bin_volumes([volume.frames for volume in volumes], coarse_size=coarse_size)
-    pairs: list[dict[str, Any]] = []
     pictures: dict[tuple[str, str], PairPictures] = {}
-    for first, a in enumerate(volumes):
-        for second in range(first + 1, len(volumes)):
-            b = volumes[second]
-            found = register_volumes(a.frames, b.frames, coarse[first], coarse[second], factors, **blocks)
-            pictures[a.label, b.label] = pair_pictures(coarse[first], coarse[second], found.shift / factors)
-            if on_pair is not None:
-                on_pair(a.label, b.label, pictures[a.label, b.label])
-            pairs.append(
-                {
-                    "a": a.label,
-                    "b": b.label,
-                    "stage_shift_um": b.position_um - a.position_um,
-                    "camera_shift": found.shift * binning,
-                    "scatter": found.scatter * binning,
-                    "blocks": found.blocks,
-                    "peak": found.peak,
-                }
-            )
+
+    def registered(first: int, second: int) -> dict[str, Any]:
+        a, b = volumes[first], volumes[second]
+        found = register_volumes(a.frames, b.frames, coarse[first], coarse[second], factors, **blocks)
+        pictures[a.label, b.label] = pair_pictures(coarse[first], coarse[second], found.shift / factors)
+        if on_pair is not None:
+            on_pair(a.label, b.label, pictures[a.label, b.label])
+        return {
+            "a": a.label,
+            "b": b.label,
+            "stage_shift_um": b.position_um - a.position_um,
+            "camera_shift": found.shift * binning,
+            "scatter": found.scatter * binning,
+            "blocks": found.blocks,
+            "peak": found.peak,
+        }
+
+    order = [(first, second) for first in range(len(volumes)) for second in range(first + 1, len(volumes))]
+    with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
+        pairs = list(pool.map(lambda pair: registered(*pair), order))
+    pictures = {(pair["a"], pair["b"]): pictures[pair["a"], pair["b"]] for pair in pairs}
     solution = solve(
         np.stack([pair["stage_shift_um"] for pair in pairs]), np.stack([pair["camera_shift"] for pair in pairs])
     )

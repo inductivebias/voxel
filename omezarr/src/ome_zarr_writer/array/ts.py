@@ -65,20 +65,30 @@ class TSArrayWriter(ArrayWriter):
 class TSArrayReader:
     """TensorStore reader for one Zarr array — the read-side mirror of `TSArrayWriter`. Opens an
     existing array at `target` once, then reads 3D slices; for an S3 target, `store` supplies
-    endpoint/region/credentials (same as the writer), or pass `anonymous=True` for a public bucket."""
+    endpoint/region/credentials (same as the writer), or pass `anonymous=True` for a public bucket.
+    `cache_bytes` keeps that many bytes of decoded chunks for later reads of the same chunks."""
 
     def __init__(
-        self, target: Path | S3Path, store: S3Store | None = None, *, anonymous: bool = False, v3: bool = True
+        self,
+        target: Path | S3Path,
+        store: S3Store | None = None,
+        *,
+        anonymous: bool = False,
+        v3: bool = True,
+        cache_bytes: int = 0,
     ) -> None:
         driver = "zarr3" if v3 else "zarr"
-        self._handle: Any = ts.open(
-            {
-                "driver": driver,
-                "kvstore": _kvstore_for(target, store, anonymous=anonymous),
-                "open": True,
-                "create": False,
-            }
-        ).result()
+        spec: dict[str, Any] = {
+            "driver": driver,
+            "kvstore": _kvstore_for(target, store, anonymous=anonymous),
+            "open": True,
+            "create": False,
+        }
+        if cache_bytes:
+            # Decoded chunks kept for readers that come back to the same chunks, such as many small blocks.
+            spec["context"] = {"cache_pool": {"total_bytes_limit": cache_bytes}}
+            spec["recheck_cached_data"] = False
+        self._handle: Any = ts.open(spec).result()
 
     @property
     def rank(self) -> int:

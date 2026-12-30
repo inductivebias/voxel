@@ -113,6 +113,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="shape, in stored voxels, of the full-resolution blocks that refine each registration",
     )
     calibrate.add_argument("--max-blocks", type=int, default=12, help="most blocks used per pair of strips")
+    calibrate.add_argument(
+        "--cache-gb",
+        type=float,
+        default=8.0,
+        help="most memory, per strip, for decoded chunks kept between block reads",
+    )
 
     scout = commands.add_parser("scout", help="run a fast continuous no-Zarr scout and plan a clipped ScanStrip ROI")
     scout.add_argument("instrument", help="instrument name (under ~/.voxel/instruments) or .voxel directory path")
@@ -243,6 +249,7 @@ def run(
             coarse_size=args.coarse_size,
             block_shape=(args.block[0], args.block[1], args.block[2]),
             max_blocks=args.max_blocks,
+            cache_gb=args.cache_gb,
             stdout=output,
             stderr=errors,
         )
