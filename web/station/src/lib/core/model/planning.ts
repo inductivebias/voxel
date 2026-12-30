@@ -259,3 +259,92 @@ export function freeRunTiming(
   });
   return { speed: spacingUm / dwellS, cameras: frames, warnings };
 }
+
+export interface RunEtaState {
+  runId: string;
+  /** Smoothed estimated completion timestamp (epoch ms). */
+  estimatedEndMs: number;
+  /** Highest overall progress fraction [0, 1] incorporated into `estimatedEndMs`. */
+  lastProgress: number;
+  /** Highest completed-volume count incorporated into `estimatedEndMs`. */
+  lastCompletedVolumes: number;
+}
+
+export interface RunEtaSample {
+  runId: string;
+  startedMs: number;
+  nowMs: number;
+  completedVolumes: number;
+  totalVolumes: number;
+  /** Overall run progress in [0, 1]. */
+  progress: number;
+  /** Planned total run duration in seconds, or null when unavailable. */
+  plannedDurationS: number | null;
+}
+
+/**
+ * Update a run's smoothed completion timestamp (`estimatedEndMs`).
+ *
+ * Only re-estimates when progress or completed volumes actually advance, so callers displaying
+ * `(estimatedEndMs - nowMs) / 1000` count down smoothly 1 s/s between GPU compression / shard-flush
+ * bursts instead of sawing upward. Early in the run, blends the planned duration with measured
+ * throughput and EMA-smooths updates to damp dark-frame and inter-strip overhead spikes.
+ */
+export function updateRunEta(prev: RunEtaState | null, sample: RunEtaSample): RunEtaState | null {
+  const { runId, startedMs, nowMs, completedVolumes, progress, plannedDurationS } = sample;
+  if (!Number.isFinite(startedMs) || !Number.isFinite(nowMs)) return null;
+  const clampedProgress = Number.isFinite(progress) ? Math.max(0, Math.min(1, progress)) : 0;
+  const hasPlan = typeof plannedDurationS === 'number' && Number.isFinite(plannedDurationS) && plannedDurationS > 0;
+
+  if (!prev || prev.runId !== runId) {
+    if (hasPlan) {
+      return {
+        runId,
+        estimatedEndMs: startedMs + plannedDurationS * 1000,
+        lastProgress: clampedProgress,
+        lastCompletedVolumes: completedVolumes
+      };
+    }
+    const elapsedS = Math.max(0, (nowMs - startedMs) / 1000);
+    if (clampedProgress > 0 && elapsedS >= 2) {
+      return {
+        runId,
+        estimatedEndMs: startedMs + (elapsedS / clampedProgress) * 1000,
+        lastProgress: clampedProgress,
+        lastCompletedVolumes: completedVolumes
+      };
+    }
+    return null;
+  }
+
+  const volumeAdvanced = completedVolumes > prev.lastCompletedVolumes;
+  const progressAdvanced = clampedProgress > prev.lastProgress + 1e-6;
+  if (!volumeAdvanced && !progressAdvanced) return prev;
+
+  const elapsedS = Math.max(0, (nowMs - startedMs) / 1000);
+  if (clampedProgress <= 0 || elapsedS < 2) {
+    return {
+      ...prev,
+      lastProgress: Math.max(prev.lastProgress, clampedProgress),
+      lastCompletedVolumes: Math.max(prev.lastCompletedVolumes, completedVolumes)
+    };
+  }
+
+  const measuredTotalS = elapsedS / clampedProgress;
+  let targetTotalS = measuredTotalS;
+  if (hasPlan) {
+    // Hold steady on the planned estimate during initial dark frames / positioning (<5% of a single volume),
+    // then transition smoothly to measured wall-clock throughput by 25% progress.
+    const measuredWeight = clampedProgress < 0.05 && completedVolumes === 0 ? 0 : Math.min(1, clampedProgress / 0.25);
+    targetTotalS = plannedDurationS * (1 - measuredWeight) + measuredTotalS * measuredWeight;
+  }
+  const rawEndMs = startedMs + targetTotalS * 1000;
+  // Volume completions reflect full strip + flush + move time; intra-volume batches use stronger damping.
+  const alpha = volumeAdvanced ? 0.35 : 0.15;
+  return {
+    runId,
+    estimatedEndMs: prev.estimatedEndMs + alpha * (rawEndMs - prev.estimatedEndMs),
+    lastProgress: Math.max(prev.lastProgress, clampedProgress),
+    lastCompletedVolumes: Math.max(prev.lastCompletedVolumes, completedVolumes)
+  };
+}
