@@ -13,6 +13,9 @@ from ome_zarr_writer.resample import _accumulate_coverage, _int_bounds
 gpu_resample_available = is_gpu_available
 
 
+_MIN_PLANE_OVERLAP = 1e-5  # ignore zero-measure float rounding slivers on exact plane boundaries
+
+
 @cuda.jit(device=True)
 def _searchsorted_right(arr: Any, val: float, lo: int, hi: int) -> int:
     while lo < hi:
@@ -152,7 +155,7 @@ def _cuda_splat_pixels(
         k_hi = k + 1.0 - float(offset)
         lo = lo_z if lo_z >= k_lo else k_lo  # noqa: FURB136
         hi = hi_z if hi_z <= k_hi else k_hi  # noqa: FURB136
-        if hi > lo:
+        if hi - lo > _MIN_PLANE_OVERLAP:
             t_lo = (
                 t_start
                 if lo == z0

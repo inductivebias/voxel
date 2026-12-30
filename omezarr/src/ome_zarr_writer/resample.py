@@ -132,6 +132,9 @@ def _as_model(ttl_or_model: "ArrayLike | TimeModel") -> TimeModel:
     return ttl_or_model if isinstance(ttl_or_model, TimeModel) else time_model(ttl_or_model)
 
 
+_MIN_PLANE_OVERLAP = 1e-5  # ignore zero-measure float rounding slivers on exact plane boundaries
+
+
 @njit(cache=True, inline="always")
 def _n_planes(knots: np.ndarray) -> int:
     return round(knots[1, knots.shape[1] - 1])
@@ -470,7 +473,7 @@ def _splat_pixels(  # noqa: C901
                 while k < hi_z + offset:
                     lo = max(lo_z, k - offset)
                     hi = min(hi_z, k + 1 - offset)
-                    if hi > lo:
+                    if hi - lo > _MIN_PLANE_OVERLAP:
                         t_lo = (
                             t0[y]
                             if lo == z0
@@ -507,7 +510,7 @@ def _splat_pixels(  # noqa: C901
                 while k < hi_z + offset:
                     lo = max(lo_z, k - offset)
                     hi = min(hi_z, k + 1 - offset)
-                    if hi > lo:
+                    if hi - lo > _MIN_PLANE_OVERLAP:
                         t_lo = (
                             t0[y]
                             if lo == z0
