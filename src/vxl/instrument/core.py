@@ -48,7 +48,7 @@ from vxl.devices.camera import CameraHandle, CaptureState, FrameNumbers, SensorR
 from vxl.devices.camera.base import SnapshotFrameInfo, TriggerMode
 from vxl.devices.daq.clocked import EdgePacing, GenerationCountDiscrepancy, Signals
 from vxl.devices.daq.recording import FreeRunArm, FreeRunRecording, PositionRecorderHandle, RecordedPass, RecorderArm
-from vxl.hal import HAL, ContinuousScan, HardwareTopology
+from vxl.hal import HAL, CalibratedPixelSize, ContinuousScan, HardwareTopology
 from vxl.preview import PreviewLayer, PreviewSourceEmission, PreviewViewport, preview_source_header
 from vxl.preview.protocol import PreviewFrame, StagePosition
 from vxl.system import Remote, System, remote_store_fingerprint
@@ -832,15 +832,64 @@ class Instrument:
                 raise laser_error
 
     def _camera_optics_metadata(self, camera_id: str) -> dict[str, Any]:
-        """Structured optics metadata (O3, tube lens, relay & total magnification) for one detection camera."""
+        """Structured optics & pixel-size metadata (theoretical and measured) for one detection camera."""
         det = self._hal.topology.detection.get(camera_id)
         optics = self._hal.topology.optics
-        if optics is not None:
-            meta = optics.describe_camera(det.tube_lens if det is not None else None)
-            if det is not None:
-                meta["magnification"] = det.magnification
+        meta: dict[str, Any] = (
+            optics.describe_camera(det.tube_lens if det is not None else None) if optics is not None else {}
+        )
+        if det is None:
             return meta
-        return {"magnification": det.magnification} if det is not None else {}
+        meta["magnification"] = det.magnification
+        cam = self._hal.cameras.get(camera_id)
+        sensor_px = cam.pixel_size_um.value if cam is not None else None
+        theoretical = (
+            {"row": float(sensor_px.y / det.magnification), "column": float(sensor_px.x / det.magnification)}
+            if sensor_px is not None
+            else None
+        )
+        if theoretical is not None:
+            meta["theoretical_pixel_size_um"] = theoretical
+        if (cal := det.calibrated_pixel_size_um) is not None:
+            measured = {"row": float(cal.row_um), "column": float(cal.col_um)}
+            meta["measured_pixel_size_um"] = measured
+            meta["effective_pixel_size_um"] = measured
+            meta["pixel_size_source"] = "calibrated"
+            if cal.calibration_id is not None:
+                meta["calibration_id"] = cal.calibration_id
+            if cal.accepted_at is not None:
+                meta["calibration_accepted_at"] = cal.accepted_at
+            if (optics is not None and cal.o3 is not None and cal.o3 != optics.o3) or (
+                cal.tube_lens is not None and cal.tube_lens != det.tube_lens
+            ):
+                meta["calibration_optics_mismatch"] = True
+        else:
+            if theoretical is not None:
+                meta["effective_pixel_size_um"] = theoretical
+            meta["pixel_size_source"] = "theoretical"
+        return meta
+
+    def _camera_frame_extent_um(self, camera_id: str, frame_area_um: Any) -> tuple[float, float]:
+        """Convert sensor-space ROI ``frame_area_um`` into sample-space ``(width_um, height_um)``."""
+        det = self._hal.topology.detection[camera_id]
+        if (cal := det.calibrated_pixel_size_um) is not None:
+            cam = self._hal.cameras.get(camera_id)
+            sensor_px = cam.pixel_size_um.value if cam is not None else None
+            if sensor_px is not None and sensor_px.x > 0 and sensor_px.y > 0:
+                return (
+                    float(frame_area_um.x * cal.col_um / sensor_px.x),
+                    float(frame_area_um.y * cal.row_um / sensor_px.y),
+                )
+        return (float(frame_area_um.x / det.magnification), float(frame_area_um.y / det.magnification))
+
+    async def _apply_topology_update(self, candidate: HardwareTopology) -> HardwareTopology:
+        """Persist an updated topology to ``config.yaml`` and refresh magnification/pixel-size derived state."""
+        updated_hal = await self._store.update_hal(candidate)
+        self._hal.update_topology(updated_hal)
+        await self.profile_fovs.refresh()
+        if self._hal.cameras:
+            await self.fov.get()
+        return updated_hal
 
     async def update_optics(
         self,
@@ -871,26 +920,89 @@ class Instrument:
                 new_detection[camera_id] = new_detection[camera_id].model_copy(update={"tube_lens": tl})
 
             # `HardwareTopology` derives `detection[cam].magnification` for every camera with a `tube_lens`.
+            # Accepted calibrated pixel sizes remain active until explicitly cleared (UI warns on mismatch).
             candidate = topology.model_copy(update={"optics": new_optics, "detection": new_detection})
-            updated_hal = await self._store.update_hal(candidate)
-            self._hal.update_topology(updated_hal)
-            await self.profile_fovs.refresh()
-            if self._hal.cameras:
-                await self.fov.get()
-            return updated_hal
+            return await self._apply_topology_update(candidate)
+
+    async def accept_stage_camera_calibration(
+        self, calibration_id: str, *, camera_ids: Sequence[str] | None = None
+    ) -> HardwareTopology:
+        """Accept measured sensor pixel sizes from a stage-to-camera calibration into ``config.yaml``."""
+        async with self._lock:
+            self._ensure_not_busy("accept calibration")
+            if calibration_id not in {path.stem for path in self._stage_camera_dir.glob("stage-camera-*.json")}:
+                raise FileNotFoundError(f"Stage-to-camera calibration '{calibration_id}' not found")
+            record = json.loads((self._stage_camera_dir / f"{calibration_id}.json").read_text(encoding="utf-8"))
+            cameras = record.get("cameras")
+            if not isinstance(cameras, dict) or not cameras:
+                raise OperationRejectedError(f"Calibration '{calibration_id}' contains no solved cameras.")
+            topology = self._hal.topology
+            selected = list(cameras.keys()) if camera_ids is None else list(camera_ids)
+            new_detection = dict(topology.detection)
+            accepted_at = datetime.datetime.now(tz=datetime.UTC).isoformat()
+            o3_id = topology.optics.o3 if topology.optics is not None else None
+            applied = 0
+            for cam_id in selected:
+                if cam_id not in new_detection:
+                    if camera_ids is not None:
+                        raise OperationRejectedError(f"Unknown detection camera '{cam_id}'.")
+                    continue
+                cam_record = cameras.get(cam_id)
+                px = (
+                    (cam_record or {}).get("geometry", {}).get("sensor_pixel_um")
+                    if isinstance(cam_record, dict)
+                    else None
+                )
+                if not isinstance(px, dict) or "row" not in px or "column" not in px:
+                    raise OperationRejectedError(
+                        f"Calibration '{calibration_id}' has no measured sensor_pixel_um for '{cam_id}'."
+                    )
+                det = new_detection[cam_id]
+                new_detection[cam_id] = det.model_copy(
+                    update={
+                        "calibrated_pixel_size_um": CalibratedPixelSize(
+                            row_um=float(px["row"]),
+                            col_um=float(px["column"]),
+                            calibration_id=calibration_id,
+                            accepted_at=accepted_at,
+                            o3=o3_id,
+                            tube_lens=det.tube_lens,
+                        )
+                    }
+                )
+                applied += 1
+            if applied == 0:
+                raise OperationRejectedError(
+                    f"Calibration '{calibration_id}' matched none of this instrument's detection cameras."
+                )
+            candidate = topology.model_copy(update={"detection": new_detection})
+            return await self._apply_topology_update(candidate)
+
+    async def clear_calibrated_pixel_size(self, camera_id: str) -> HardwareTopology:
+        """Clear a camera's accepted measured pixel size so it reverts to optical theoretical pixel size."""
+        async with self._lock:
+            self._ensure_not_busy("clear calibrated pixel size")
+            topology = self._hal.topology
+            if camera_id not in topology.detection:
+                raise OperationRejectedError(f"Unknown detection camera '{camera_id}'.")
+            new_detection = dict(topology.detection)
+            new_detection[camera_id] = new_detection[camera_id].model_copy(update={"calibrated_pixel_size_um": None})
+            candidate = topology.model_copy(update={"detection": new_detection})
+            return await self._apply_topology_update(candidate)
 
     async def _camera_capture_info(self, cam: CameraHandle) -> tuple[tuple[float, float], float]:
         """Return the sample-space (y, x) pixel size in µm and the exposure in ms for a stationary capture.
 
         A snapshot is not part of a plan, so there is no ``LineScan.camera_sampling_yz`` to resolve; use the
-        magnification-derived size (including hardware binning), as acquisition does when none is configured.
+        effective (calibrated if present, else magnification-derived) pixel size including hardware binning.
         """
-        magnification = self._hal.topology.detection[cam.uid].magnification
+        det = self._hal.topology.detection[cam.uid]
         pixel_size, binning, exp_val = await asyncio.gather(
             cam.pixel_size_um.get(), cam.props.get_value("binning"), cam.props.get_value("exposure_time_ms")
         )
         b = int(binning) if isinstance(binning, (int, float)) and binning >= 1 else 1
-        px_um = (pixel_size.y * b / magnification, pixel_size.x * b / magnification)
+        eff_y, eff_x = det.effective_pixel_size_um(pixel_size.y, pixel_size.x)
+        px_um = (eff_y * b, eff_x * b)
         if not isinstance(exp_val, (int, float)):
             logger.warning("Camera %s returned exposure_time_ms=%r; recording 10 ms", cam.uid, exp_val)
             return px_um, 10.0
@@ -1176,7 +1288,7 @@ class Instrument:
         sheet_axis, cos_theta = self._sheet_projection_params()
         with suppress(Exception):
             area = await camera.frame_area_um.get()
-            w, h = float(area.x / path.magnification), float(area.y / path.magnification)
+            w, h = self._camera_frame_extent_um(camera_id, area)
             w, h = (h * cos_theta, w) if sheet_axis == "y" else (w * cos_theta, h)
             if path.rotation_deg % 180 != 0:
                 w, h = h, w
@@ -2865,10 +2977,10 @@ class Instrument:
                     (roi.x, roi.y, roi.w, roi.h) if roi is not None else (0, 0, sensor_size.x, sensor_size.y)
                 )
                 path = self._hal.topology.detection[camera_id]
-                factor = pixel_size / path.magnification
-                cx = (x + width_px / 2 - sensor_size.x / 2) * factor.x
-                cy = (y + height_px / 2 - sensor_size.y / 2) * factor.y
-                width, height = width_px * factor.x, height_px * factor.y
+                factor_y, factor_x = path.effective_pixel_size_um(pixel_size.y, pixel_size.x)
+                cx = (x + width_px / 2 - sensor_size.x / 2) * factor_x
+                cy = (y + height_px / 2 - sensor_size.y / 2) * factor_y
+                width, height = width_px * factor_x, height_px * factor_y
                 if sheet_axis == "y":
                     cx, cy, width, height = cy * cos_theta, cx, height * cos_theta, width
                 else:
@@ -2895,8 +3007,9 @@ class Instrument:
         fovs: list[tuple[float, float]] = []
         for ch_id, channel in self.active_channels.items():
             frame_area = await channel.camera.frame_area_um.get()
-            path = detection[self._channel_config(ch_id).detection]
-            w, h = frame_area.x / path.magnification, frame_area.y / path.magnification
+            cam_id = self._channel_config(ch_id).detection
+            path = detection[cam_id]
+            w, h = self._camera_frame_extent_um(cam_id, frame_area)
             w, h = (h * cos_theta, w) if sheet_axis == "y" else (w * cos_theta, h)
             if path.rotation_deg % 180 != 0:
                 w, h = h, w
@@ -3070,10 +3183,17 @@ class Instrument:
             raise RuntimeError("no capture is running")
         return activity
 
-    def _voxel_size_yx(self, volume: PlannedVolume, camera_id: str) -> tuple[float, float] | None:
-        if volume.scan is None or (sampling := volume.scan.resolve_camera_sampling_yz(camera_id)) is None:
+    async def _resolve_voxel_size_yx(
+        self, volume: PlannedVolume, camera_id: str, camera: CameraHandle
+    ) -> tuple[float, float] | None:
+        if volume.scan is not None and (sampling := volume.scan.resolve_camera_sampling_yz(camera_id)) is not None:
+            return (sampling.z, sampling.y)
+        det = self._hal.topology.detection.get(camera_id)
+        if det is None or (cal := det.calibrated_pixel_size_um) is None:
             return None
-        return (sampling.z, sampling.y)
+        binning = await camera.props.get_value("binning")
+        b = int(binning) if isinstance(binning, (int, float)) and binning >= 1 else 1
+        return (cal.row_um * b, cal.col_um * b)
 
     async def _await_pause_if_requested(self, manifest: AcquisitionManifest, volume_index: int) -> None:
         if self._resume_event.is_set() or volume_index + 1 >= len(manifest.volumes):
@@ -3264,6 +3384,10 @@ class Instrument:
             async with self._lock:
                 await self._ensure_routes(volume.routes)
             await self._inhibit_laser_outputs()
+            dark_voxel_yx = {
+                ch_id: await self._resolve_voxel_size_yx(volume, self._channel_config(ch_id).detection, ch.camera)
+                for ch_id, ch in channels.items()
+            }
             await _gather_hardware(
                 *(
                     ch.camera.open_stack(
@@ -3273,7 +3397,7 @@ class Instrument:
                         z_step=volume.z_step,
                         magnification=self._hal.topology.detection[cfg.detection].magnification,
                         settings=dark_settings,
-                        voxel_size_yx=self._voxel_size_yx(volume, cfg.detection),
+                        voxel_size_yx=dark_voxel_yx[ch_id],
                         channel_label=f"{cfg.label or ch_id} (dark {phase_tag})",
                         channel_color="FFFFFF",
                     )
@@ -3386,10 +3510,8 @@ class Instrument:
         y_fov_um: float | None = None
         for ch_id, ch in channels.items():
             cam_id = self._channel_config(ch_id).detection
-            path = self._hal.topology.detection[cam_id]
             frame_area = await ch.camera.frame_area_um.get()
-            stage_w_um = float(frame_area.x / path.magnification)
-            stage_h_um = float(frame_area.y / path.magnification)
+            stage_w_um, stage_h_um = self._camera_frame_extent_um(cam_id, frame_area)
             readout_s = 0.0
             with suppress(Exception):
                 raw_ro = await ch.camera.props.get_value("readout_time_ms")
@@ -3896,6 +4018,11 @@ class Instrument:
         opened_at = datetime.datetime.now(tz=datetime.UTC)
         image_ids = {ch_id: new_image_id(opened_at) for ch_id in channels}
 
+        voxel_size_by_channel = {
+            ch_id: await self._resolve_voxel_size_yx(volume, self._channel_config(ch_id).detection, ch.camera)
+            for ch_id, ch in channels.items()
+        }
+
         def stack_kwargs(ch_id: str) -> dict[str, Any]:
             channel = self._channel_config(ch_id)
             geometry = self._hal.topology.detection[channel.detection].acquisition_geometry
@@ -3914,7 +4041,7 @@ class Instrument:
                     dropped_frames_file=EVENTS_FILE if frames is not None else None,
                 ),
             }
-            if (vyx := self._voxel_size_yx(volume, channel.detection)) is not None:
+            if (vyx := voxel_size_by_channel[ch_id]) is not None:
                 kwargs["voxel_size_yx"] = vyx
             if darkfield is not None:
                 kwargs["darkfield"] = darkfield.channel_meta(volume_index, volume.profile, ch_id)

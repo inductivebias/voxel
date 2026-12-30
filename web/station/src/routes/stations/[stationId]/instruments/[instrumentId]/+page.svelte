@@ -1213,12 +1213,35 @@
         </dl>
         {@render volumes(result)}
         {#if calibration?.report_url}
-          <a href={calibration.report_url} target="_blank" rel="noopener" class={cn(LINK, 'self-start text-sm')}
-            >Stage-to-camera calibration report ({calibration.calibration_id})<ArrowRight
-              class="size-3"
-              aria-hidden="true"
-            /></a
-          >
+          {@const calAccepted =
+            instrument != null &&
+            Object.values(instrument.hal.detection).some(
+              (det) => det.calibrated_pixel_size_um?.calibration_id === calibration?.calibration_id
+            )}
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <a href={calibration.report_url} target="_blank" rel="noopener" class={cn(LINK, 'text-sm')}
+              >Stage-to-camera calibration report ({calibration.calibration_id})<ArrowRight
+                class="size-3"
+                aria-hidden="true"
+              /></a
+            >
+            {#if instrument}
+              {#if calAccepted}
+                <Badge tone="success">Pixel sizes accepted</Badge>
+              {:else}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={locked || instrument.edits.pending}
+                  title="Persist this calibration's measured sensor pixel sizes in config.yaml (overriding theoretical optics)"
+                  onclick={() =>
+                    calibration && reportFailure(instrument.acceptStageCameraCalibration(calibration.calibration_id))}
+                >
+                  Accept pixel sizes
+                </Button>
+              {/if}
+            {/if}
+          </div>
           <iframe
             src={calibration.report_url}
             title="Stage-to-camera calibration report"

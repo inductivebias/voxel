@@ -186,6 +186,10 @@ class _StageCameraTaskRequest(BaseModel):
     dwell_time_ms: float = Field(default=20.0, gt=0, allow_inf_nan=False)
 
 
+class _StageCameraAcceptRequest(BaseModel):
+    camera_ids: list[str] | None = None
+
+
 class _SnrDiagnosticsRequest(BaseModel):
     num_frames: int = Field(default=32, ge=2, le=256)
     dark_frames: int = Field(default=8, ge=0, le=128)
@@ -1003,6 +1007,25 @@ async def get_stage_camera_report_html(calibration_id: str, instrument: Instrume
         return HTMLResponse(content=await asyncio.to_thread(instrument.get_stage_camera_report_html, calibration_id))
     except FileNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@instrument_router.post("/calibrations/stage-camera/{calibration_id}/accept", status_code=204)
+async def accept_stage_camera_calibration(
+    calibration_id: str,
+    instrument: InstrumentDep,
+    body: _StageCameraAcceptRequest | None = None,
+) -> None:
+    try:
+        await instrument.accept_stage_camera_calibration(
+            calibration_id, camera_ids=body.camera_ids if body is not None else None
+        )
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@instrument_router.delete("/optics/cameras/{camera_id}/calibrated-pixel-size", status_code=204)
+async def clear_calibrated_pixel_size(camera_id: str, instrument: InstrumentDep) -> None:
+    await instrument.clear_calibrated_pixel_size(camera_id)
 
 
 @instrument_router.get("/devices/{device_id}/properties")

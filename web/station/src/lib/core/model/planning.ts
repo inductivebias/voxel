@@ -1,4 +1,13 @@
-import type { AcquisitionTask, Bounds, CameraSamplingYZ, Point2D, ScanStrip, XYDefinition } from './types';
+import type {
+  AcquisitionTask,
+  Bounds,
+  CameraSamplingYZ,
+  DetectionAssemblyConfig,
+  DetectionOpticsConfig,
+  Point2D,
+  ScanStrip,
+  XYDefinition
+} from './types';
 
 const TASK_XY_LABELS: Record<XYDefinition['mode'], string> = {
   explicit_points: 'Positions',
@@ -47,6 +56,46 @@ export function calibrationOffsets(strips: readonly ScanStrip[] | null | undefin
     y: Number((yStrip.y - origin.y).toFixed(3)),
     z: Number((zStrip.z - origin.z).toFixed(3))
   };
+}
+
+/** Unbinned sample-space pixel size (µm/px): accepted calibration if present, else optical theoretical. */
+export function effectiveSensorPixelSizeUm(
+  det: Pick<DetectionAssemblyConfig, 'magnification' | 'calibrated_pixel_size_um'> | null | undefined,
+  sensorPx: { x: number; y: number } | null | undefined
+): { x: number; y: number; source: 'calibrated' | 'theoretical' } | null {
+  if (!det) return null;
+  const cal = det.calibrated_pixel_size_um;
+  if (cal && cal.col_um > 0 && cal.row_um > 0) {
+    return { x: cal.col_um, y: cal.row_um, source: 'calibrated' };
+  }
+  if (!sensorPx || !det.magnification || det.magnification <= 0) return null;
+  return { x: sensorPx.x / det.magnification, y: sensorPx.y / det.magnification, source: 'theoretical' };
+}
+
+/** Whether an accepted calibration was taken under a different O3 objective or tube lens than currently installed. */
+export function calibrationOpticsMismatch(
+  det: Pick<DetectionAssemblyConfig, 'tube_lens' | 'calibrated_pixel_size_um'> | null | undefined,
+  optics: Pick<DetectionOpticsConfig, 'o3'> | null | undefined
+): boolean {
+  const cal = det?.calibrated_pixel_size_um;
+  if (!cal) return false;
+  if (optics && cal.o3 != null && cal.o3 !== optics.o3) return true;
+  if (cal.tube_lens != null && cal.tube_lens !== (det?.tube_lens ?? null)) return true;
+  return false;
+}
+
+/** Sample-space ROI extent (µm) for a camera, using accepted calibrated pixel sizes when present. */
+export function effectiveFrameAreaUm(
+  areaUm: { x: number; y: number } | null | undefined,
+  sensorPx: { x: number; y: number } | null | undefined,
+  det: Pick<DetectionAssemblyConfig, 'magnification' | 'calibrated_pixel_size_um'> | null | undefined
+): { x: number; y: number } | null {
+  if (!areaUm || !det || areaUm.x <= 0 || areaUm.y <= 0 || det.magnification <= 0) return null;
+  const cal = det.calibrated_pixel_size_um;
+  if (cal && sensorPx && sensorPx.x > 0 && sensorPx.y > 0) {
+    return { x: (areaUm.x * cal.col_um) / sensorPx.x, y: (areaUm.y * cal.row_um) / sensorPx.y };
+  }
+  return { x: areaUm.x / det.magnification, y: areaUm.y / det.magnification };
 }
 
 /** The MOBI oblique rig's reference sampling; seeds the first edit, never applied unless saved on the task. */

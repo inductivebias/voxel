@@ -153,6 +153,21 @@ class DetectionOptics(FrozenModel):
         return meta
 
 
+class CalibratedPixelSize(FrozenModel):
+    """Measured unbinned sample-space sensor pixel size (µm) accepted from a stage-to-camera calibration."""
+
+    row_um: float = Field(
+        ..., gt=0, allow_inf_nan=False, description="Measured sample-space size of one sensor row (µm)"
+    )
+    col_um: float = Field(
+        ..., gt=0, allow_inf_nan=False, description="Measured sample-space size of one sensor column (µm)"
+    )
+    calibration_id: str | None = Field(default=None, description="ID of the calibration record this came from")
+    accepted_at: str | None = Field(default=None, description="UTC ISO-8601 timestamp when accepted")
+    o3: str | None = Field(default=None, description="Installed O3 objective ID when the calibration was accepted")
+    tube_lens: str | None = Field(default=None, description="Installed tube lens ID when the calibration was accepted")
+
+
 class DetectionAssembly(OpticalAssembly):
     filter_wheels: list[str]
     magnification: float = Field(..., gt=0, description="Optical magnification of the detection path")
@@ -160,10 +175,20 @@ class DetectionAssembly(OpticalAssembly):
         default=None,
         description="Installed tube lens key in ``hal.optics.tube_lenses``; derives ``magnification`` when set",
     )
+    calibrated_pixel_size_um: CalibratedPixelSize | None = Field(
+        default=None,
+        description="Measured unbinned sample-space sensor pixel size (µm); overrides theoretical optics when present",
+    )
     rotation_deg: int = Field(0, description="Camera rotation relative to stage axes (multiple of 90)")
     acquisition_geometry: AcquisitionGeometry | None = Field(
         default=None, description="Calibrated stage/image mapping; absent means image-local origin and no shear"
     )
+
+    def effective_pixel_size_um(self, sensor_px_y: float, sensor_px_x: float) -> tuple[float, float]:
+        """Unbinned sample-space (row/y, col/x) pixel size in µm: calibrated if present, else optical theoretical."""
+        if (cal := self.calibrated_pixel_size_um) is not None:
+            return (cal.row_um, cal.col_um)
+        return (sensor_px_y / self.magnification, sensor_px_x / self.magnification)
 
     @field_validator("rotation_deg")
     @classmethod

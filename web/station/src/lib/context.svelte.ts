@@ -5,7 +5,7 @@
 import { useEventListener } from 'runed';
 import { createContext, onDestroy, untrack } from 'svelte';
 
-import { type Instrument, resolveInstrumentView, Station } from '$lib/core/model';
+import { effectiveFrameAreaUm, type Instrument, resolveInstrumentView, Station } from '$lib/core/model';
 import { issues } from '$lib/features/issues';
 import { channelCameraKey, PreviewSession } from '$lib/features/preview/session.svelte';
 import { RegionSelection } from '$lib/features/stage/region.svelte';
@@ -87,18 +87,16 @@ export function provideStationContext(): Station {
     const usePhysical =
       activeIds.length > 0 &&
       activeIds.every((id) => {
-        const area = instrument.cameras.get(id)?.frameAreaUm;
-        const mag = detection[id]?.magnification ?? 0;
-        return Boolean(area && area.x > 0 && area.y > 0 && mag > 0);
+        const cam = instrument.cameras.get(id);
+        return Boolean(effectiveFrameAreaUm(cam?.frameAreaUm, cam?.pixelSizeUm, detection[id]));
       });
     const geometries = new Map<string, { width: number; height: number; rotationDeg?: number }>();
     for (const id of activeIds) {
       const cam = instrument.cameras.get(id);
       const det = detection[id];
-      if (usePhysical) {
-        const area = cam!.frameAreaUm!;
-        const mag = det!.magnification;
-        geometries.set(id, { width: area.x / mag, height: area.y / mag, rotationDeg: det?.rotation_deg });
+      const sampleArea = usePhysical ? effectiveFrameAreaUm(cam?.frameAreaUm, cam?.pixelSizeUm, det) : null;
+      if (sampleArea) {
+        geometries.set(id, { width: sampleArea.x, height: sampleArea.y, rotationDeg: det?.rotation_deg });
       } else {
         const px = cam?.frameSizePx ?? cam?.sensorSizePx;
         if (px && px.x > 0 && px.y > 0) {

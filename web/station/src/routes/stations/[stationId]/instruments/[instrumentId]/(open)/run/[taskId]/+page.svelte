@@ -18,6 +18,7 @@
   import {
     buildCalibrationStrips,
     calibrationOffsets,
+    effectiveSensorPixelSizeUm,
     type FreeRunTiming,
     freeRunTiming,
     roundScanEnd,
@@ -184,8 +185,8 @@
     const camera = instrument.cameras.get(cameraId);
     const det = instrument.hal.detection[cameraId];
     const px = camera?.pixelSizeUm;
-    const mag = det?.magnification;
-    if (!px || !mag || mag <= 0) return null;
+    const basePx = effectiveSensorPixelSizeUm(det, px);
+    if (!det || !basePx) return null;
 
     const firstProfile = task?.profiles[0] ? instrument.imaging.profiles[task.profiles[0]] : undefined;
     const saved = firstProfile?.props[cameraId];
@@ -196,18 +197,21 @@
     const gpuBinX = positiveNum(camera?.getProp('gpu_bin_x')?.value) ?? positiveNum(saved?.gpu_bin_x) ?? 1;
     const gpuBinY = positiveNum(camera?.getProp('gpu_bin_y')?.value) ?? positiveNum(saved?.gpu_bin_y) ?? 1;
 
-    const rawY = (px.x * binning * gpuBinX) / mag;
-    const rawZ = (px.y * binning * gpuBinY) / mag;
+    const rawY = basePx.x * binning * gpuBinX;
+    const rawZ = basePx.y * binning * gpuBinY;
     const quarterTurns = ((Math.round((det.rotation_deg ?? 0) / 90) % 2) + 2) % 2;
     const y = quarterTurns === 1 ? rawZ : rawY;
     const z = quarterTurns === 1 ? rawY : rawZ;
 
-    const pxText = px.x === px.y ? `${px.x} µm` : `${px.x}×${px.y} µm`;
+    const sourceDetail =
+      basePx.source === 'calibrated'
+        ? `calibrated ${basePx.y.toFixed(4)}×${basePx.x.toFixed(4)} µm/px (${det.calibrated_pixel_size_um?.calibration_id ?? 'measured'})`
+        : `${px && px.x === px.y ? `${px.x} µm` : `${px?.x}×${px?.y} µm`} ÷ ${det.magnification.toFixed(2)}×`;
     const binParts = [
       binning > 1 ? `bin ${binning}×` : null,
       gpuBinX > 1 || gpuBinY > 1 ? `GPU bin ${gpuBinY}×${gpuBinX}` : null
     ].filter(Boolean);
-    const detail = [`${pxText} ÷ ${mag.toFixed(2)}×`, ...binParts].join(', ');
+    const detail = [sourceDetail, ...binParts].join(', ');
     return { y, z, tooltip: `Set in the Cameras panel (${detail})` };
   }
 
@@ -650,21 +654,18 @@
           {#if task.scan.overview}
             {@const ovCamId = cameraIds[0]}
             {@const ovCam = ovCamId ? instrument.cameras.get(ovCamId) : undefined}
-            {@const ovMag = ovCamId ? instrument.hal.detection[ovCamId]?.magnification : undefined}
-            {@const ovPx = ovCam?.pixelSizeUm}
+            {@const ovDet = ovCamId ? instrument.hal.detection[ovCamId] : undefined}
+            {@const ovBasePx = effectiveSensorPixelSizeUm(ovDet, ovCam?.pixelSizeUm)}
             {@const ovAxis = instrument.state.output.sheet_axis ?? 'y'}
             {@const ovAngle = instrument.state.output.sheet_angle_deg ?? 62}
-            {@const nativeXUm =
-              ovPx && ovMag
-                ? Math.max(
-                    0.001,
-                    Math.round(
-                      ((ovAxis === 'y' ? ovPx.y : ovPx.x) / ovMag) *
-                        Math.abs(Math.cos((ovAngle * Math.PI) / 180)) *
-                        1000
-                    ) / 1000
-                  )
-                : null}
+            {@const nativeXUm = ovBasePx
+              ? Math.max(
+                  0.001,
+                  Math.round(
+                    (ovAxis === 'y' ? ovBasePx.y : ovBasePx.x) * Math.abs(Math.cos((ovAngle * Math.PI) / 180)) * 1000
+                  ) / 1000
+                )
+              : null}
             <FieldRow label="Output pixel">
               <div class="flex min-w-0 items-center gap-1">
                 <NumberBox

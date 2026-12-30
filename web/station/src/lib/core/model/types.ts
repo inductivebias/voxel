@@ -61,11 +61,22 @@ export interface OpticsUpdate {
   tube_lenses?: Record<string, string>;
 }
 
+/** Measured unbinned sample-space sensor pixel size (µm) accepted from a stage-to-camera calibration. */
+export interface CalibratedPixelSizeConfig {
+  row_um: number;
+  col_um: number;
+  calibration_id?: string | null;
+  accepted_at?: string | null;
+  o3?: string | null;
+  tube_lens?: string | null;
+}
+
 /** A detection assembly: filter wheels + optics on top of a camera device. */
 export interface DetectionAssemblyConfig extends OpticalAssemblyConfig {
   filter_wheels: string[];
   magnification: number;
   tube_lens?: string | null;
+  calibrated_pixel_size_um?: CalibratedPixelSizeConfig | null;
   rotation_deg: number;
   acquisition_geometry?: AcquisitionGeometryConfig | null;
 }

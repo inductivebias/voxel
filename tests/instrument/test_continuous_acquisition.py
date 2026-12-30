@@ -2140,3 +2140,61 @@ async def test_stage_camera_calibrations_lists_newest_first_and_reads_only_its_o
     for unknown in ("stage-camera-20250101-000000", f"../{'../' * 6}{tmp_path.name}/outside"):
         with pytest.raises(FileNotFoundError):
             instrument.get_stage_camera_report_html(unknown)
+
+
+async def test_accept_and_clear_stage_camera_calibration_overrides_pixel_sizes_and_keeps_both_in_metadata(
+    opened_instrument: Instrument,
+) -> None:
+    instrument = opened_instrument
+    cam_id = next(iter(instrument._hal.topology.detection))
+    before_meta = instrument._camera_optics_metadata(cam_id)
+    assert before_meta["pixel_size_source"] == "theoretical"
+    assert "theoretical_pixel_size_um" in before_meta
+    assert "measured_pixel_size_um" not in before_meta
+    before_fov = await instrument.fov.get()
+
+    folder = instrument._stage_camera_dir
+    folder.mkdir(parents=True, exist_ok=True)
+    cal_id = "stage-camera-20261230-224611"
+    theo_row = before_meta["theoretical_pixel_size_um"]["row"]
+    theo_col = before_meta["theoretical_pixel_size_um"]["column"]
+    measured_row, measured_col = theo_row * 1.12, theo_col * 1.05
+    (folder / f"{cal_id}.json").write_text(
+        json.dumps(
+            {
+                "calibration_id": cal_id,
+                "cameras": {
+                    cam_id: {
+                        "geometry": {"sensor_pixel_um": {"row": measured_row, "column": measured_col}},
+                    }
+                },
+            }
+        )
+    )
+
+    updated = await instrument.accept_stage_camera_calibration(cal_id)
+    cal = updated.detection[cam_id].calibrated_pixel_size_um
+    assert cal is not None
+    assert cal.row_um == pytest.approx(measured_row)
+    assert cal.col_um == pytest.approx(measured_col)
+    assert cal.calibration_id == cal_id
+
+    after_meta = instrument._camera_optics_metadata(cam_id)
+    assert after_meta["pixel_size_source"] == "calibrated"
+    assert after_meta["theoretical_pixel_size_um"] == before_meta["theoretical_pixel_size_um"]
+    assert after_meta["measured_pixel_size_um"] == {
+        "row": pytest.approx(measured_row),
+        "column": pytest.approx(measured_col),
+    }
+    assert after_meta["effective_pixel_size_um"] == after_meta["measured_pixel_size_um"]
+    assert after_meta["calibration_id"] == cal_id
+
+    after_fov = await instrument.fov.get()
+    assert after_fov != before_fov
+
+    cleared = await instrument.clear_calibrated_pixel_size(cam_id)
+    assert cleared.detection[cam_id].calibrated_pixel_size_um is None
+    reverted_meta = instrument._camera_optics_metadata(cam_id)
+    assert reverted_meta["pixel_size_source"] == "theoretical"
+    assert "measured_pixel_size_um" not in reverted_meta
+    assert await instrument.fov.get() == pytest.approx(before_fov)
