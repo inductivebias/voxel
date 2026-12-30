@@ -7,7 +7,7 @@ acquired. See `vxl.instrument.stage_camera` for the model.
 
 import datetime
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
@@ -23,7 +23,9 @@ from vxl.instrument.stage_camera import (
     CAMERA_AXES,
     STAGE_AXES,
     STRIP_LABELS,
+    CameraCalibration,
     CameraVolume,
+    PairPictures,
     as_json,
     calibrate_camera,
     describe,
@@ -172,9 +174,17 @@ def _frame_positions(scan: FreeRunPass, camera: CameraEvents) -> np.ndarray:
     return np.interp(middle, times, positions, left=np.nan, right=np.nan)
 
 
+# Told of each registered pair: the camera, its channel, the two strips' labels and the pair's pictures.
+OnPair = Callable[[str, str, str, str, PairPictures], None]
+
+
 def _calibrate_camera(
-    camera_id: str, strips: Sequence[_Strip], nominal_angle: object, registration: Mapping[str, Any]
-) -> tuple[dict[str, Any], dict[str, np.ndarray], list[str]]:
+    camera_id: str,
+    strips: Sequence[_Strip],
+    nominal_angle: object,
+    registration: Mapping[str, Any],
+    on_pair: OnPair | None,
+) -> tuple[dict[str, Any], CameraCalibration, list[str]]:
     warnings: list[str] = []
     volumes, entries, pixels = [], [], []
     record: Mapping[str, Any] | None = None
@@ -221,7 +231,12 @@ def _calibrate_camera(
         warnings.append(
             f"{camera_id}: no acquisition record in its datasets, so stored pixels are taken as sensor pixels"
         )
-    result = calibrate_camera(volumes, **registration)
+    channel = strips[0].scan.cameras[camera_id].channel
+    result = calibrate_camera(
+        volumes,
+        on_pair=None if on_pair is None else lambda a, b, pictures: on_pair(camera_id, channel, a, b, pictures),
+        **registration,
+    )
     solution = result.solution
     for pair in result.pairs:
         if not pair["blocks"]:
@@ -256,7 +271,7 @@ def _calibrate_camera(
             # What the image saw between the first strip and its repeat that the reported positions do not hold.
             "repeat_um": None if repeat is None else -repeat["residual_um"],
         },
-        result.previews,
+        result,
         warnings,
     )
 
@@ -269,6 +284,7 @@ def calibrate_run(
     coarse_size: int = 160,
     block_shape: tuple[int, int, int] = (64, 256, 256),
     max_blocks: int = 12,
+    on_pair: OnPair | None = None,
 ) -> CalibrationFiles:
     """Solve the stage-to-camera calibration from the strips of one task of a run and write it.
 
@@ -279,6 +295,7 @@ def calibrate_run(
         coarse_size: Largest side, in voxels, of the binned strips registered first.
         block_shape: Shape, in stored voxels, of the full-resolution blocks that refine each registration.
         max_blocks: Most blocks used per pair of strips.
+        on_pair: Called as each pair of strips is registered, to show progress.
 
     Raises:
         CalibrationError: The run lacks the strips, frames or positions the calibration needs.
@@ -301,11 +318,11 @@ def calibrate_run(
     registration = {"coarse_size": coarse_size, "block_shape": block_shape, "max_blocks": max_blocks}
     state, hardware = _mapping(manifest.get("state_snapshot")), _mapping(manifest.get("hardware_snapshot"))
     cameras: dict[str, Any] = {}
-    previews: dict[str, dict[str, np.ndarray]] = {}
+    results: dict[str, CameraCalibration] = {}
     try:
         for camera_id in scan.cameras:
-            cameras[camera_id], previews[camera_id], found = _calibrate_camera(
-                camera_id, strips, _mapping(state.get("output")).get("sheet_angle_deg"), registration
+            cameras[camera_id], results[camera_id], found = _calibrate_camera(
+                camera_id, strips, _mapping(state.get("output")).get("sheet_angle_deg"), registration, on_pair
             )
             warnings += found
     except ValueError as error:
@@ -355,7 +372,7 @@ def calibrate_run(
         # The ID names the run, so a second calibration task of one run would replace the first's file.
         raise CalibrationError(f"{files.record} holds another task's calibration; give this one its own --output")
     write_whole(files.record, f"{json.dumps(record, indent=2)}\n")
-    write_whole(files.report, render_report(record, previews))
+    write_whole(files.report, render_report(record, results))
     return files
 
 

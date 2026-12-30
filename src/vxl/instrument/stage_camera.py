@@ -12,7 +12,7 @@ does not depend on the binning the strips were stored with.
 """
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -361,25 +361,62 @@ class CameraVolume:
 
 
 @dataclass(frozen=True)
+class PairPictures:
+    """Pictures for judging one registered pair of strips by eye.
+
+    Each holds the binned strip's brightest value along frames, rows and columns in turn: ``reference`` the
+    first strip, ``before`` the second as stored, and ``after`` the second moved back by the shift found, to
+    the nearest binned voxel. A good registration leaves ``after`` lying on ``reference``.
+    """
+
+    reference: tuple[np.ndarray, ...]
+    before: tuple[np.ndarray, ...]
+    after: tuple[np.ndarray, ...]
+
+
+def pair_pictures(coarse_a: np.ndarray, coarse_b: np.ndarray, coarse_shift: np.ndarray) -> PairPictures:
+    """Picture a pair of binned strips whose second holds the first's content ``coarse_shift`` voxels further on."""
+    moved_back = np.full_like(coarse_b, coarse_b.min())
+    source, target = [], []
+    for size, shift in zip(coarse_b.shape, np.rint(coarse_shift).astype(int), strict=True):
+        source.append(slice(max(0, shift), min(size, size + shift)))
+        target.append(slice(max(0, -shift), min(size, size - shift)))
+    moved_back[tuple(target)] = coarse_b[tuple(source)]
+
+    def views(volume: np.ndarray) -> tuple[np.ndarray, ...]:
+        return tuple(volume.max(axis=axis) for axis in range(3))
+
+    return PairPictures(views(coarse_a), views(coarse_b), views(moved_back))
+
+
+@dataclass(frozen=True)
 class CameraCalibration:
-    """One camera's solution, the registered pairs behind it, and a picture of each strip.
+    """One camera's solution, the registered pairs behind it, and pictures of the strips and pairs.
 
     Each pair holds the two labels, the stage shift (um), the measured image shift with its scatter (camera
     units), the number of blocks behind it, the coarse peak height and the solution's residuals. ``previews``
-    are the binned strips' brightest values along frames, by label.
+    are the binned strips' brightest values along frames, by label, and ``pictures`` each pair's, by its labels.
     """
 
     solution: Solution
     pairs: list[dict[str, Any]]
     previews: dict[str, np.ndarray]
+    pictures: dict[tuple[str, str], PairPictures]
 
 
-def calibrate_camera(volumes: Sequence[CameraVolume], *, coarse_size: int = 160, **blocks: Any) -> CameraCalibration:
+def calibrate_camera(
+    volumes: Sequence[CameraVolume],
+    *,
+    coarse_size: int = 160,
+    on_pair: Callable[[str, str, PairPictures], None] | None = None,
+    **blocks: Any,
+) -> CameraCalibration:
     """Register every pair of ``volumes`` and solve for the camera's matrices.
 
     Args:
         volumes: The camera's strips, in acquisition order.
         coarse_size: Largest side of the binned strips, in voxels.
+        on_pair: Called with each pair's labels and pictures as soon as the pair is registered.
         **blocks: Block settings passed to `register_volumes`.
     """
     if len({volume.binning for volume in volumes}) != 1:
@@ -387,10 +424,14 @@ def calibrate_camera(volumes: Sequence[CameraVolume], *, coarse_size: int = 160,
     binning = np.asarray(volumes[0].binning)
     coarse, factors = bin_volumes([volume.frames for volume in volumes], coarse_size=coarse_size)
     pairs: list[dict[str, Any]] = []
+    pictures: dict[tuple[str, str], PairPictures] = {}
     for first, a in enumerate(volumes):
         for second in range(first + 1, len(volumes)):
             b = volumes[second]
             found = register_volumes(a.frames, b.frames, coarse[first], coarse[second], factors, **blocks)
+            pictures[a.label, b.label] = pair_pictures(coarse[first], coarse[second], found.shift / factors)
+            if on_pair is not None:
+                on_pair(a.label, b.label, pictures[a.label, b.label])
             pairs.append(
                 {
                     "a": a.label,
@@ -408,7 +449,7 @@ def calibrate_camera(volumes: Sequence[CameraVolume], *, coarse_size: int = 160,
     for pair, residual, residual_um in zip(pairs, solution.residual_camera, solution.residual_um, strict=True):
         pair["residual_camera"], pair["residual_um"] = residual, residual_um
     previews = {volume.label: binned.max(axis=0) for volume, binned in zip(volumes, coarse, strict=True)}
-    return CameraCalibration(solution, pairs, previews)
+    return CameraCalibration(solution, pairs, previews, pictures)
 
 
 def as_json(value: Any) -> Any:

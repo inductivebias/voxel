@@ -55,6 +55,7 @@ from vxl.instrument import (
 from vxl.instrument.config import TaskKind, TaskPatch, WriterPatch
 from vxl.instrument.core import _nominal_calibration, _warn_frame_shortfalls
 from vxl.instrument.scanning import FreeRunPlan
+from vxl.preview import PreviewLayer, PreviewSourceEmission
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -2082,6 +2083,13 @@ async def test_stage_camera_run_keeps_the_acquired_frames_and_stays_complete_whe
     task = await instrument.add_stage_camera_task(volume_um=480, shift_um=160, spacing_um=80, dwell_time_ms=100)
     assert task.scan is not None
     await instrument.update_task(task.id, TaskPatch(scan=task.scan.model_copy(update={"runway_s": 0.3})))
+    blinked: list[str] = []
+
+    def keep_overviews(emission: PreviewSourceEmission) -> None:
+        if emission[1] is PreviewLayer.OVERVIEW:
+            blinked.append(emission[0])
+
+    instrument.preview.subscribe(keep_overviews)
 
     started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
     await asyncio.wait_for(instrument.wait_acquisition(), timeout=120)
@@ -2107,6 +2115,8 @@ async def test_stage_camera_run_keeps_the_acquired_frames_and_stays_complete_whe
     assert f"Could not solve the stage-to-camera calibration of task {task.id}" in caplog.text
     assert "did not shift with the stage" in caplog.text
     assert instrument.stage_camera_calibrations() == []
+    assert len(blinked) >= 8, "the registered pairs blinked in the FOV view while the calibration was solved"
+    assert set(blinked) == {"gfp"}
 
 
 async def test_stage_camera_calibrations_lists_newest_first_and_reads_only_its_own_reports(

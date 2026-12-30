@@ -10,7 +10,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .stage_camera import CAMERA_AXES, STAGE_AXES
+from .stage_camera import CAMERA_AXES, STAGE_AXES, CameraCalibration, PairPictures
 
 _TEMPLATE = Template(Path(__file__).with_name("_stage_camera_report.html").read_text(encoding="utf-8"))
 _CAMERA_UNITS = ("frames", "px", "px")
@@ -48,7 +48,34 @@ def _matrix(matrix: Sequence[Sequence[float]], rows: Sequence[str], columns: Seq
     )
 
 
-def _camera_section(camera_id: str, camera: Mapping[str, Any], previews: Mapping[str, np.ndarray]) -> str:
+def _overlay_png(reference: np.ndarray, other: np.ndarray) -> str:
+    """One picture in green and another in magenta, on one scale: grey where they agree."""
+    low, high = (float(value) for value in np.percentile(np.stack([reference, other]), (1.0, 99.8)))
+
+    def scaled(picture: np.ndarray) -> np.ndarray:
+        return (np.clip((picture - low) / max(high - low, 1e-9), 0.0, 1.0) * 255).astype(np.uint8)
+
+    green, magenta = scaled(reference), scaled(other)
+    ok, encoded = cv2.imencode(".png", np.dstack([magenta, green, magenta]))
+    return f"data:image/png;base64,{base64.b64encode(encoded.tobytes()).decode('ascii')}" if ok else ""
+
+
+def _pair_overlays(pictures: Mapping[tuple[str, str], PairPictures]) -> str:
+    """Each pair's first strip in green under its second in magenta, as stored and as registered."""
+    rows = []
+    for (a, b), pair in pictures.items():
+        figures = "".join(
+            f'<figure><img src="{_overlay_png(pair.reference[axis], moved[axis])}" alt="" />'
+            f"<figcaption>along {name}, {state}</figcaption></figure>"
+            for axis, name in enumerate(("frames", "rows", "columns"))
+            for state, moved in (("as stored", pair.before), ("registered", pair.after))
+        )
+        rows.append(f'<h4>{html.escape(f"{a} → {b}")}</h4><div class="overlays">{figures}</div>')
+    return "".join(rows)
+
+
+def _camera_section(camera_id: str, camera: Mapping[str, Any], result: CameraCalibration | None) -> str:
+    previews = {} if result is None else result.previews
     geometry, nominal = camera["geometry"], camera["nominal"]
     pixel, nominal_pixel = geometry["sensor_pixel_um"], nominal.get("sensor_pixel_um") or {}
     follows = ", ".join(
@@ -149,16 +176,20 @@ def _camera_section(camera_id: str, camera: Mapping[str, Any], previews: Mapping
         f"<h3>Every pair of strips</h3><p>Scatter is the spread between blocks, in {', '.join(_CAMERA_UNITS)}.</p>"
         f'<div class="scroll">{pairs}</div>'
         f'<h3>Frame positions along the scan</h3><div class="scroll">{strips}</div>'
-        f'<h3>Brightest value along frames</h3><div class="previews">{pictures}</div></section>'
+        f'<h3>Brightest value along frames</h3><div class="previews">{pictures}</div>'
+        "<h3>Every pair, overlaid</h3><p>The first strip in green and the second in magenta, as the brightest value "
+        "along each camera axis: grey where they agree. Left as stored, right moved back by the shift found, to "
+        "the nearest binned voxel.</p>"
+        f"{'' if result is None else _pair_overlays(result.pictures)}</section>"
     )
 
 
-def render_report(record: Mapping[str, Any], previews: Mapping[str, Mapping[str, np.ndarray]]) -> str:
+def render_report(record: Mapping[str, Any], results: Mapping[str, CameraCalibration]) -> str:
     """Render a calibration record as one self-contained HTML page.
 
     Args:
         record: The calibration file's content.
-        previews: Per camera id, a picture of each strip by label.
+        results: Per camera id, its calibration, for the pictures of its strips and pairs.
     """
     warnings = record.get("warnings") or []
     strips = _table(
@@ -188,7 +219,7 @@ def render_report(record: Mapping[str, Any], previews: Mapping[str, Mapping[str,
         ),
         strips=strips,
         cameras="".join(
-            _camera_section(camera_id, camera, previews.get(camera_id, {}))
+            _camera_section(camera_id, camera, results.get(camera_id))
             for camera_id, camera in record["cameras"].items()
         ),
     )

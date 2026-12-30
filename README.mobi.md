@@ -536,7 +536,8 @@ that later places camera pixels in stage space.
    `origin_repeat`. All are scanned in one direction.
 3. Run the task. Its strips are stored as the camera delivered them, whatever **Live Resample** is set to.
    When the run completes Voxel registers every pair of strips, solves the calibration, and the Run page shows
-   the report.
+   the report. While it solves, the FOV view blinks each pair as it is registered: the first strip, then the
+   second moved back by the shift found. A good registration looks still; a bad one jumps.
 
 `vxl calibrate-stage <run_dir>` solves a run again, or solves any run of four or more strips of one target whose
 stage shifts span all three axes.
@@ -563,7 +564,10 @@ sample position (stage um) = strip start position + camera_to_stage @ (frame, se
   scan. `nominal` holds the encoder's travel per frame, the stored pixel size and the configured sheet angle
   for comparison.
 - `pairs` lists every pair of strips: the reported stage shift, the image shift found, the scatter between
-  the full-resolution blocks that measured it, and what the solved matrices leave unexplained. `repeat_um` is
+  the full-resolution blocks that measured it, and what the solved matrices leave unexplained. The report
+  also overlays every pair, the first strip in green and the second in magenta, along each camera axis, as
+  stored and as registered: grey where they agree. These pictures are of the binned strips, so they show a
+  registration that locked on to the wrong thing, not sub-pixel error, which is the scatter's job. `repeat_um` is
   what the image saw between `origin` and `origin_repeat` that the reported positions do not hold: drift of
   the sample plus the stage's repeatability.
 

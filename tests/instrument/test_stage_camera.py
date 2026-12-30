@@ -115,7 +115,11 @@ def test_calibrate_camera_recovers_an_oblique_binned_camera_from_the_planned_str
             position += [0.4, -0.3, 0.2]  # the stage came back somewhere else and reported it
         volumes.append(CameraVolume(label, target.volume(position, binning=binning), position, binning=(1.0, *binning)))
 
-    result = calibrate_camera(volumes, coarse_size=24, block_shape=(16, 24, 24))
+    shown: list[tuple[str, str]] = []
+
+    result = calibrate_camera(
+        volumes, coarse_size=24, block_shape=(16, 24, 24), on_pair=lambda a, b, _pictures: shown.append((a, b))
+    )
 
     expected = camera_to_stage()
     solution = result.solution
@@ -134,6 +138,12 @@ def test_calibrate_camera_recovers_an_oblique_binned_camera_from_the_planned_str
         "sensor_column": {"stage_axis": "x", "sign": 1},
     }
     assert set(result.previews) == set(STRIP_LABELS)
+    assert shown == [(pair["a"], pair["b"]) for pair in result.pairs], "each pair is shown as it is registered"
+    for axis in range(3):
+        pair = result.pictures["origin", "z"]
+        before = np.abs(pair.before[axis] - pair.reference[axis]).mean()
+        after = np.abs(pair.after[axis] - pair.reference[axis]).mean()
+        assert after < 0.6 * before, "moved back by the shift found, the second strip lies on the first"
 
 
 def test_solve_image_shifts_follow_the_model_exactly() -> None:

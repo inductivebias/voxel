@@ -98,7 +98,7 @@ from .metadata import ExperimentMetadata, resolve_metadata_class
 from .planning import resolve_xy, resolve_z
 from .scanning import ContinuousPass, FreeRunPlan, plan_continuous_pass, plan_free_run_pass
 from .snr import CameraSnrAnalysis, SnrReportResult, read_snr_report_html, render_snr_html_report
-from .stage_camera import calibration_strips
+from .stage_camera import PairPictures, calibration_strips
 from .store import PROMOTABLE_FIELDS, InstrumentStore
 
 logger = logging.getLogger(__name__)
@@ -1825,12 +1825,41 @@ class Instrument:
         if not isinstance(run_dir, Path):
             logger.error("Stage-to-camera calibrations are solved from local storage, not %r", run_dir)
             return
+        loop = asyncio.get_running_loop()
+        blink: asyncio.Task[None] | None = None
+
+        async def show(channel_id: str, pictures: PairPictures) -> None:
+            """Blink the pair in the FOV view: still when the registration is good, jumping when it is not."""
+            nonlocal blink
+            if blink is not None:
+                blink.cancel()
+            blink = asyncio.create_task(self._blink_pair(channel_id, pictures))
+
+        def on_pair(camera_id: str, channel_id: str, a: str, b: str, pictures: PairPictures) -> None:
+            # Called on the solver's thread; the pair blinks while the next one is being registered.
+            logger.info("Stage-to-camera calibration: %s registered %s → %s", camera_id, a, b)
+            asyncio.run_coroutine_threadsafe(show(channel_id, pictures), loop)
+
         for task_id in tasks:
             try:
-                files = await asyncio.to_thread(calibrate_run, run_dir, task=task_id, output=self._stage_camera_dir)
+                files = await asyncio.to_thread(
+                    calibrate_run, run_dir, task=task_id, output=self._stage_camera_dir, on_pair=on_pair
+                )
                 logger.info("Stage-to-camera calibration %s → %s", files.calibration_id, files.record)
             except Exception:
                 logger.exception("Could not solve the stage-to-camera calibration of task %s", task_id)
+        if blink is not None:
+            # Let the last pair finish blinking before the instrument goes idle.
+            await asyncio.gather(blink, return_exceptions=True)
+
+    async def _blink_pair(
+        self, channel_id: str, pictures: PairPictures, *, cycles: int = 4, hold_s: float = 0.4
+    ) -> None:
+        """Alternate a pair's first strip and its registered second in the FOV view, along frames."""
+        for _ in range(cycles):
+            for picture in (pictures.reference[0], pictures.after[0]):
+                self._schedule_output_preview(channel_id, picture, stream_id="stage-camera-calibration")
+                await asyncio.sleep(hold_s)
 
     async def update_task(
         self,
