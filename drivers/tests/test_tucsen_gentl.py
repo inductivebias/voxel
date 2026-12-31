@@ -114,8 +114,8 @@ class FakeGenTL:
         buf.raw = self.regs[addr.value]
         return 0
 
-    def GCWritePort(self, _port, addr, buf, _sz) -> int:  # noqa: N802
-        self.regs[addr.value] = buf.raw[:4]
+    def GCWritePort(self, _port, addr, buf, sz) -> int:  # noqa: N802
+        self.regs[addr.value] = buf.raw[: sz._obj.value]
         return 0
 
     def DevGetDataStreamID(self, _dev, _idx, buf, sz_ptr) -> int:  # noqa: N802
@@ -202,6 +202,15 @@ def test_properties_and_grab(gentl: FakeGenTL, monkeypatch: pytest.MonkeyPatch) 
         cam.start(trigger_mode=TriggerMode.ON, trigger_polarity=TriggerPolarity.FALLING_EDGE)
         assert struct.unpack(">I", gentl.regs[tucsen_gentl._REG_TRIGGER_MODE])[0] == tucsen_gentl._TRIGGER_MODE_STANDARD
         assert struct.unpack(">I", gentl.regs[tucsen_gentl._REG_TRIGGER_EDGE])[0] == tucsen_gentl._TRIGGER_EDGE_FALLING
+        assert (
+            struct.unpack(">I", gentl.regs[tucsen_gentl._REG_TRIGGER_OUTPUT_SIGNAL])[0]
+            == tucsen_gentl._TRIGGER_OUTPUT_SIGNAL_EXPOSURE_START
+        )
+        assert struct.unpack(">Q", gentl.regs[tucsen_gentl._REG_TRIGGER_OUTPUT_DELAY])[0] == 0
+        assert (
+            struct.unpack(">Q", gentl.regs[tucsen_gentl._REG_TRIGGER_OUTPUT_WIDTH])[0]
+            == tucsen_gentl._TRIGGER_OUTPUT_WIDTH_NS
+        )
 
         frame = cam.grab_frame_owned()
         np.testing.assert_array_equal(frame, gentl.image)
