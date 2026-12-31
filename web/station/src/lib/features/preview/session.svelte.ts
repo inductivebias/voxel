@@ -193,6 +193,9 @@ export class PreviewChannel {
   sensorHeight = $state(0);
   displayWidth = $state(0);
   displayHeight = $state(0);
+  displayOffsetX = $state(0);
+  displayOffsetY = $state(0);
+  fineRotationDeg = $state(0);
   signalScale: number | null = null;
   /** Current overview metadata. Pixel planes live only in the shared GPU store. */
   overviewFrame: PreviewFrameMetadata | null = $state<PreviewFrameMetadata | null>(null);
@@ -314,15 +317,33 @@ export class PreviewSession {
 
   /** Sync per-channel display extents and GPU binning signal multiplier (e.g. sum-binning scale factor). */
   syncChannelGeometry(
-    resolve: (cameraId: string) => { width: number; height: number; rotationDeg?: number; signalScale?: number } | null
+    resolve: (cameraId: string) => {
+      width: number;
+      height: number;
+      offsetX?: number;
+      offsetY?: number;
+      fineRotationDeg?: number;
+      rotationDeg?: number;
+      signalScale?: number;
+    } | null
   ): void {
     if (this.#disposed) return;
     let changed = false;
     for (const channel of this.channels) {
       if (!channel.name) {
-        if (channel.displayWidth !== 0 || channel.displayHeight !== 0 || channel.signalScale !== null) {
+        if (
+          channel.displayWidth !== 0 ||
+          channel.displayHeight !== 0 ||
+          channel.displayOffsetX !== 0 ||
+          channel.displayOffsetY !== 0 ||
+          channel.fineRotationDeg !== 0 ||
+          channel.signalScale !== null
+        ) {
           channel.displayWidth = 0;
           channel.displayHeight = 0;
+          channel.displayOffsetX = 0;
+          channel.displayOffsetY = 0;
+          channel.fineRotationDeg = 0;
           channel.signalScale = null;
           changed = true;
         }
@@ -331,9 +352,22 @@ export class PreviewSession {
       const geom = resolve(channelCameraKey(channel));
       const width = geom && Number.isFinite(geom.width) && geom.width > 0 ? geom.width : 0;
       const height = geom && Number.isFinite(geom.height) && geom.height > 0 ? geom.height : 0;
-      if (channel.displayWidth !== width || channel.displayHeight !== height) {
+      const offsetX = geom?.offsetX !== undefined && Number.isFinite(geom.offsetX) ? geom.offsetX : 0;
+      const offsetY = geom?.offsetY !== undefined && Number.isFinite(geom.offsetY) ? geom.offsetY : 0;
+      const fineRotationDeg =
+        geom?.fineRotationDeg !== undefined && Number.isFinite(geom.fineRotationDeg) ? geom.fineRotationDeg : 0;
+      if (
+        channel.displayWidth !== width ||
+        channel.displayHeight !== height ||
+        channel.displayOffsetX !== offsetX ||
+        channel.displayOffsetY !== offsetY ||
+        channel.fineRotationDeg !== fineRotationDeg
+      ) {
         channel.displayWidth = width;
         channel.displayHeight = height;
+        channel.displayOffsetX = offsetX;
+        channel.displayOffsetY = offsetY;
+        channel.fineRotationDeg = fineRotationDeg;
         changed = true;
       }
       if (geom?.rotationDeg !== undefined && channel.baseRotationDeg !== geom.rotationDeg) {
@@ -824,6 +858,9 @@ export class PreviewSession {
         channel.sensorHeight = 0;
         channel.displayWidth = 0;
         channel.displayHeight = 0;
+        channel.displayOffsetX = 0;
+        channel.displayOffsetY = 0;
+        channel.fineRotationDeg = 0;
         channel.arrivals.overview.length = 0;
         channel.arrivals.viewport.length = 0;
       }
