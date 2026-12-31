@@ -66,6 +66,8 @@ _REG_TRIGGER_OUTPUT_SIGNAL = 0xA224
 _REG_TRIGGER_OUTPUT_EDGE = 0xA228
 _REG_TRIGGER_DIRECTION = 0xA234
 _REG_TRIGGER_LEVEL = 0xA238
+_REG_TRIGGER_OUTPUT_DELAY = 0xA308
+_REG_TRIGGER_OUTPUT_WIDTH = 0xA310
 _REG_DEVICE_RESET = 0x021290
 
 _PIXEL_FORMAT_TO_HW: dict[PixelFormat, tuple[int, int]] = {
@@ -108,6 +110,10 @@ _TRIGGER_MODE_STANDARD = 1
 _TRIGGER_EXP_TIMED = 0
 _TRIGGER_EDGE_RISING = 0
 _TRIGGER_EDGE_FALLING = 1
+# ExposureStart (3) emits a fixed-width pulse at the exact start of every exposure, unlike Exposure (4),
+# which saturates near 100% duty cycle at high frame rates and intermittently misses exposure #1's rising edge.
+_TRIGGER_OUTPUT_SIGNAL_EXPOSURE_START = 3
+_TRIGGER_OUTPUT_WIDTH_NS = 100_000  # 100 us: well above 100 kHz DAQ sample clock, well below >2 kHz period
 
 
 def _load_cti(cti_path: str | Path) -> ctypes.CDLL:
@@ -144,6 +150,15 @@ class _GenTLPort:
     def write_u32(self, addr: int, value: int) -> None:
         buf = ctypes.create_string_buffer(struct.pack(">I", value), 4)
         sz = ctypes.c_size_t(4)
+        with self._lock:
+            _check(
+                f"GCWritePort({addr:#x})",
+                self._cti.GCWritePort(self._port, ctypes.c_uint64(addr), buf, ctypes.byref(sz)),
+            )
+
+    def write_u64(self, addr: int, value: int) -> None:
+        buf = ctypes.create_string_buffer(struct.pack(">Q", value), 8)
+        sz = ctypes.c_size_t(8)
         with self._lock:
             _check(
                 f"GCWritePort({addr:#x})",
@@ -544,12 +559,14 @@ class TucsenGenTLCamera(Camera):
         self._reg.write_u32(_REG_TRIGGER_MODE, self._trigger_mode)
         self._reg.write_u32(_REG_TRIGGER_EXP_TYPE, _TRIGGER_EXP_TIMED)
         self._reg.write_u32(_REG_TRIGGER_EDGE, self._trigger_edge)
-        # Ensure Port2 (TRIG.OUT1 / cable 9) emits TTL rising-edge Exposure pulses for DAQ recording.
+        # Ensure Port2 (TRIG.OUT1 / cable 9) emits a crisp 100 us TTL rising-edge ExposureStart pulse per frame.
         self._reg.write_u32(_REG_TRIGGER_PORT, 1)
         self._reg.write_u32(_REG_TRIGGER_DIRECTION, 1)
         self._reg.write_u32(_REG_TRIGGER_LEVEL, 0)
         self._reg.write_u32(_REG_TRIGGER_OUTPUT_EDGE, 0)
-        self._reg.write_u32(_REG_TRIGGER_OUTPUT_SIGNAL, 4)
+        self._reg.write_u32(_REG_TRIGGER_OUTPUT_SIGNAL, _TRIGGER_OUTPUT_SIGNAL_EXPOSURE_START)
+        self._reg.write_u64(_REG_TRIGGER_OUTPUT_DELAY, 0)
+        self._reg.write_u64(_REG_TRIGGER_OUTPUT_WIDTH, _TRIGGER_OUTPUT_WIDTH_NS)
         self._reg.write_u32(_REG_TRIGGER_PORT_ENABLE, 1)
         pre_op = self._reg.read_u32(_REG_SENSOR_OP_MODE)
         pre_fps = self._reg.read_f32(_REG_FRAME_RATE)
