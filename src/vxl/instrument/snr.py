@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import base64
 import html
-import json
 import math
 from pathlib import Path
-from string import Template
 from typing import TYPE_CHECKING, Any
 
 import cv2
@@ -15,13 +12,22 @@ import numpy as np
 from pydantic import Field
 from vxlib.schema import FrozenModel
 
+from vxl._utils.images import downsample_2d, png_data_uri, scale_to_u8
+from vxl._utils.report import (
+    badge,
+    figure,
+    kpi,
+    read_report_html,
+    render_html_report,
+    section,
+    table,
+    write_report_bundle,
+)
 from vxl._utils.tiff import write_tiff_2d
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from datetime import datetime
-
-_REPORT_TEMPLATE = Template(Path(__file__).with_name("_snr_report.html").read_text(encoding="utf-8"))
 
 
 class PtcPoint(FrozenModel):
@@ -169,47 +175,18 @@ def _stack_temporal_stats(
     return mean, m2, diff_sq, fq, lq
 
 
-def _downsample_2d(arr: np.ndarray, *, max_width: int = 720, nearest: bool = False) -> np.ndarray:
-    h, w = arr.shape[:2]
-    if w <= max_width or max_width <= 0:
-        return arr
-    dsize = (max_width, max(1, round(h * (max_width / w))))
-    if arr.dtype == np.bool_:
-        return cv2.resize(arr.astype(np.uint8), dsize, interpolation=cv2.INTER_NEAREST).astype(bool)
-    return cv2.resize(
-        arr.astype(np.float32, copy=False), dsize, interpolation=cv2.INTER_NEAREST if nearest else cv2.INTER_AREA
-    )
-
-
-def _encode_png(bgr: np.ndarray) -> str:
-    ok, buf = cv2.imencode(".png", bgr)
-    return f"data:image/png;base64,{base64.b64encode(buf.tobytes()).decode('ascii')}" if ok else ""
-
-
-def _normalize_u8(
-    arr: np.ndarray, *, vmin: float | None = None, vmax: float | None = None, scale: float = 255.0, offset: float = 0.0
-) -> np.ndarray:
-    clean = np.nan_to_num(_downsample_2d(arr).astype(np.float32, copy=False), nan=0.0, posinf=0.0, neginf=0.0)
-    qs = ([1.0] if vmin is None else []) + ([99.5] if vmax is None else [])
-    pcts = [float(v) for v in np.percentile(clean, qs)] if qs else []
-    lo = pcts[0] if vmin is None else float(vmin)
-    hi = pcts[-1] if vmax is None else float(vmax)
-    hi = hi if hi > lo + 1e-9 else lo + 1.0
-    return (np.clip((clean - lo) / (hi - lo), 0.0, 1.0) * scale + offset).astype(np.uint8)
-
-
 def _render_masks_overlay_png(
     mean_img: np.ndarray, fg_mask: np.ndarray, bg_mask: np.ndarray, sharp_mask: np.ndarray
 ) -> str:
-    fg_s, bg_s, sharp_s = (_downsample_2d(m, nearest=True) for m in (fg_mask, bg_mask, sharp_mask))
-    bgr = cv2.cvtColor(_normalize_u8(mean_img, scale=200.0), cv2.COLOR_GRAY2BGR)
+    fg_s, bg_s, sharp_s = (downsample_2d(m, max_width=720, nearest=True) for m in (fg_mask, bg_mask, sharp_mask))
+    bgr = cv2.cvtColor(scale_to_u8(downsample_2d(mean_img, max_width=720), scale=200.0), cv2.COLOR_GRAY2BGR)
     for mask, scale, tint in (
         (bg_s, 0.6, (75.0, 45.0, 30.0)),
         (fg_s & ~sharp_s, 0.65, (180.0, 140.0, 20.0)),
         (sharp_s, 0.6, (90.0, 220.0, 40.0)),
     ):
         bgr[mask] = np.clip(bgr[mask] * scale + np.array(tint, dtype=np.float32), 0, 255).astype(np.uint8)
-    return _encode_png(bgr)
+    return png_data_uri(bgr)
 
 
 def _dark_stats(
@@ -467,7 +444,9 @@ def compute_camera_snr_diagnostics(
 
     bleach_vmax = max(5.0, float(np.percentile(bleach_map[fg_mask], 98.0)) if np.any(fg_mask) else 10.0)
     previews = {
-        k: _encode_png(cv2.applyColorMap(_normalize_u8(arr, vmin=lo, vmax=hi, offset=0.5), cmap))
+        k: png_data_uri(
+            cv2.applyColorMap(scale_to_u8(downsample_2d(arr, max_width=720), vmin=lo, vmax=hi, offset=0.5), cmap)
+        )
         for k, arr, lo, hi, cmap in (
             ("mean", mean_proj, None, None, cv2.COLORMAP_VIRIDIS),
             ("std_detrended", std_detrended, None, None, cv2.COLORMAP_MAGMA),
@@ -658,11 +637,7 @@ def _render_camera_section(cam_id: str, c: CameraSnrAnalysis, output_dir: Path) 
             f"In-Focus Mask: {c.sharp_in_focus_area_pct:.1f}% of FOV",
         ),
     ]
-    kpi_html = "".join(
-        f'<div class="kpi-card{cls}"><span class="kpi-label">{lbl}</span>'
-        f'<span class="kpi-val">{val}</span><span class="kpi-sub">{sub}</span></div>'
-        for cls, lbl, val, sub in kpis
-    )
+    kpi_html = "".join(kpi(lbl, val, sub, highlight=bool(cls), raw=True) for cls, lbl, val, sub in kpis)
 
     c_mean = (
         f"FG Mean: {c.signal_mean_fg_adu:.1f} ADU{b}BG Mean: {c.background_mean_adu:.1f} ADU"
@@ -695,9 +670,7 @@ def _render_camera_section(cam_id: str, c: CameraSnrAnalysis, output_dir: Path) 
         ("Local Normalized Sharpness Map", "Turbo", "sharpness", c_sharp),
     ]
     map_html = "".join(
-        f'<div class="map-card"><div class="map-title">{t} <span class="tag">{tag}</span></div>'
-        f'<img src="{c.previews.get(k, "")}" alt="{html.escape(tag)}" /><div class="map-caption">{cap}</div></div>'
-        for t, tag, k, cap in maps
+        figure(c.previews.get(k, ""), cap, title=t, tag=tag, alt=tag, raw=True) for t, tag, k, cap in maps
     )
 
     bleach_s = [
@@ -725,7 +698,7 @@ def _render_camera_section(cam_id: str, c: CameraSnrAnalysis, output_dir: Path) 
         ("Mean Projection Intensity Distribution", hist_svg),
         ("Foreground Bleaching-Corrected Temporal SNR Distribution", snr_svg),
     ]
-    chart_html = "".join(f'<div class="chart-card"><div class="chart-title">{t}</div>{svg}</div>' for t, svg in charts)
+    chart_html = "".join(f'<div class="chart-card"><div class="card-title">{t}</div>{svg}</div>' for t, svg in charts)
 
     sig_row = f"{c.signal_p95_fg_adu:.1f} / {c.signal_p99_fg_adu:.1f} / {c.signal_max_adu:.1f} ADU"
     dark_row = f"{c.dark_offset_adu:.2f} / {c.read_noise_adu:.3f} ADU ({c.num_dark_frames} dark)"
@@ -763,24 +736,19 @@ def _render_camera_section(cam_id: str, c: CameraSnrAnalysis, output_dir: Path) 
             ],
         ),
     ]
-    tables_html = "".join(
-        f'<table class="metrics-table"><thead><tr><th colspan="2">{title}</th></tr></thead>'
-        f"<tbody>{''.join(f'<tr><td>{k}</td><td>{v}</td></tr>' for k, v in rows)}</tbody></table>"
-        for title, rows in tables
-    )
+    tables_html = "".join(table(("", ""), rows, cls="metrics-table", title=title, raw=True) for title, rows in tables)
     meta_bits = (
         f"Frame: <strong>{c.width} &times; {c.height} px</strong> ({html.escape(c.dtype)}, {c.valid_bits}-bit){b}"
         f"Sampling: <strong>{c.pixel_size_um[0]:.3f} &times; {c.pixel_size_um[1]:.3f} &mu;m/px</strong>{b}"
         f"Exposure: <strong>{c.exposure_time_ms:.2f} ms</strong>{b}Binning: <strong>{html.escape(bin_desc)}</strong>"
     )
-    return (
-        f'<section class="cam-section"><div class="cam-header"><div>'
-        f"<h2>Camera: <code>{html.escape(cam_id)}</code>"
-        f' <span class="sub">Channel: {html.escape(c.channel_id)}</span></h2>'
-        f'<p class="meta-line">{meta_bits}</p></div><div class="kpi-strip">{kpi_html}</div></div>'
-        f'<div class="map-grid">{map_html}</div><div class="charts-grid">{chart_html}</div>'
-        f'<div class="tables-grid">{tables_html}</div></section>'
+    body = (
+        f'<div class="kpis">{kpi_html}</div>'
+        f'<div class="grid maps">{map_html}</div>'
+        f'<div class="grid charts">{chart_html}</div>'
+        f'<div class="grid tables">{tables_html}</div>'
     )
+    return section(f"Camera: {cam_id}", body, subtitle=f"Channel: {c.channel_id}", meta_html=meta_bits)
 
 
 def render_snr_html_report(
@@ -795,8 +763,6 @@ def render_snr_html_report(
     output_dir: Path,
 ) -> Path:
     """Write ``snr_report.html`` and companion ``snr_metrics.json`` under ``output_dir``."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    report_path = output_dir / "snr_report.html"
     xyz_str = (
         f"X={stage_xyz_um[0]:.1f} um, Y={stage_xyz_um[1]:.1f} um, Z={stage_xyz_um[2]:.1f} um"
         if stage_xyz_um
@@ -808,20 +774,24 @@ def render_snr_html_report(
         pct = info.get("output_level_percent")
         lvl = f" ({pct:g}%)" if isinstance(pct, (int, float)) else ""
         wl = info.get("wavelength")
-        wl_str = f"{html.escape(str(wl))}nm" if wl is not None else "?nm"
-        pwr_str = f"{html.escape(str(pwr))} mW" if pwr is not None else "? mW"
-        return f'<span class="badge badge-laser">{html.escape(lid)}: {wl_str} @ {pwr_str}{lvl}</span>'
+        wl_str = f"{wl}nm" if wl is not None else "?nm"
+        pwr_str = f"{pwr} mW" if pwr is not None else "? mW"
+        return badge(f"{lid}: {wl_str} @ {pwr_str}{lvl}", accent=True)
 
-    badges = " ".join(_laser_badge(lid, info) for lid, info in laser_summary.items())
     meta = {"report_id": report_id, "instrument_name": instrument_name, "profile_id": profile_id}
-    html_doc = _REPORT_TEMPLATE.substitute(
-        **{k: html.escape(v) for k, v in meta.items()},
-        xyz_str=html.escape(xyz_str),
-        captured_str=html.escape(timestamp.strftime("%Y-%m-%d %H:%M:%S")),
-        laser_badges=badges,
-        cam_sections="".join(_render_camera_section(cid, cam, output_dir) for cid, cam in cameras.items()),
+    subtitle_html = (
+        f'<p class="meta-line">Instrument: <strong>{html.escape(instrument_name)}</strong> &bull; '
+        f"Profile: <code>{html.escape(profile_id)}</code> &bull; "
+        f"Position: <strong>{html.escape(xyz_str)}</strong> &bull; "
+        f"Captured: <strong>{html.escape(timestamp.strftime('%Y-%m-%d %H:%M:%S'))}</strong></p>"
     )
-    report_path.write_text(html_doc, encoding="utf-8")
+    html_doc = render_html_report(
+        title=f"Voxel SNR & Photobleaching Report — {report_id}",
+        heading="Stationary SNR, Photobleaching & Image Quality Diagnostics",
+        subtitle_html=subtitle_html,
+        badges=[badge("Static Sample Mode"), *(_laser_badge(lid, info) for lid, info in laser_summary.items())],
+        sections=[_render_camera_section(cid, cam, output_dir) for cid, cam in cameras.items()],
+    )
     payload = {
         **meta,
         "timestamp": timestamp.isoformat(),
@@ -829,15 +799,18 @@ def render_snr_html_report(
         "lasers": laser_summary,
         "cameras": {cid: cam.model_dump(exclude={"previews"}) for cid, cam in cameras.items()},
     }
-    (output_dir / "snr_metrics.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    return report_path
+    bundle = write_report_bundle(
+        output_dir,
+        report_id=report_id,
+        kind="snr_diagnostics",
+        record=payload,
+        html_text=html_doc,
+        json_name="snr_metrics.json",
+        html_name="snr_report.html",
+    )
+    return bundle.html_path
 
 
 def read_snr_report_html(report_root: Path, report_id: str) -> str:
     """Read a previously generated ``snr_report.html`` under ``report_root``."""
-    if "/" in report_id or "\\" in report_id or ".." in report_id:
-        raise FileNotFoundError(report_id)
-    report_path = report_root / report_id / "snr_report.html"
-    if not report_path.is_file():
-        raise FileNotFoundError(f"SNR report '{report_id}' not found")
-    return report_path.read_text(encoding="utf-8")
+    return read_report_html(report_root, report_id, filename="snr_report.html", nested=True)

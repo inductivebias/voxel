@@ -13,6 +13,7 @@ import numpy as np
 import tensorstore as ts
 from pydantic import BaseModel, Field
 
+from vxl._utils.images import downsample_2d, encode_png, scale_to_u8
 from vxl.instrument.roi_planner import TissueEnvelope
 
 ZProjectionMode = Literal["mean", "max", "slice"]
@@ -328,16 +329,6 @@ def compute_scout_stats(
     return compute_array_stats(proj)
 
 
-def _downsample_2d(arr: np.ndarray, max_dim: int) -> np.ndarray:
-    h, w = arr.shape
-    if max_dim > 0 and max(h, w) > max_dim:
-        scale_factor = max_dim / float(max(h, w))
-        new_w = max(1, round(w * scale_factor))
-        new_h = max(1, round(h * scale_factor))
-        return cv2.resize(arr, (new_w, new_h), interpolation=cv2.INTER_AREA)
-    return arr
-
-
 def load_scout_preview_2d(
     roots: list[Path],
     run_id: str,
@@ -351,7 +342,7 @@ def load_scout_preview_2d(
     if info is None:
         return None
     if info.live:
-        return _downsample_2d(np.load(info.path), max_dim)
+        return downsample_2d(np.load(info.path), max_dim=max_dim)
     return _load_scout_preview_cached(Path(info.path), z_mode=z_mode, z_idx=z_idx, max_dim=max_dim)
 
 
@@ -365,12 +356,8 @@ def render_array_png(
     """Contrast-stretch a 2D float/uint8 array, downsample to ``max_dim``, and encode PNG."""
     lo = float(vmin)
     hi = float(vmax) if vmax > lo else lo + 1e-3
-    scaled = np.clip((proj.astype(np.float32) - lo) / (hi - lo), 0.0, 1.0) * 255.0
-    img_u8 = _downsample_2d(scaled.astype(np.uint8), max_dim)
-    ok, buf = cv2.imencode(".png", img_u8)
-    if not ok:
-        raise RuntimeError("Failed to encode scout projection PNG")
-    return buf.tobytes()
+    img_u8 = downsample_2d(scale_to_u8(proj, vmin=lo, vmax=hi), max_dim=max_dim)
+    return encode_png(img_u8)
 
 
 def _load_scout_preview_cached(
@@ -389,7 +376,7 @@ def _load_scout_preview_cached(
         if cached is not None:
             _SCOUT_PREVIEW_CACHE.move_to_end(key)
             return cached
-    proj = _downsample_2d(_project_scout(zarr_dir, z_mode=z_mode, z_idx=z_idx), max_dim)
+    proj = downsample_2d(_project_scout(zarr_dir, z_mode=z_mode, z_idx=z_idx), max_dim=max_dim)
     if max_dim > 0:
         with _SCOUT_PREVIEW_CACHE_LOCK:
             _SCOUT_PREVIEW_CACHE[key] = proj
@@ -434,19 +421,14 @@ def render_array_heatmap_png(
     max_dim: int = 2048,
 ) -> bytes:
     """Render an RGBA PNG tissue-confidence heatmap for pixels with confidence >= ``confidence``."""
-    conf = _downsample_2d(compute_tissue_confidence(proj), max_dim)
+    conf = downsample_2d(compute_tissue_confidence(proj), max_dim=max_dim)
     thr = float(np.clip(confidence, 0.0, 1.0))
     mask = conf >= thr
     # Colorize with VIRIDIS colormap (BGR -> BGRA for cv2.imencode), transparent below threshold.
     norm_u8 = np.clip(conf * 255.0, 0, 255).astype(np.uint8)
     bgr = cv2.applyColorMap(norm_u8, cv2.COLORMAP_VIRIDIS)
     alpha = np.where(mask, np.clip((0.35 + 0.55 * conf) * 255.0, 0, 230), 0).astype(np.uint8)
-    bgra = np.dstack([bgr, alpha])
-
-    ok, buf = cv2.imencode(".png", bgra)
-    if not ok:
-        raise RuntimeError("Failed to encode scout heatmap PNG")
-    return buf.tobytes()
+    return encode_png(np.dstack([bgr, alpha]))
 
 
 def _apply_envelope_margins(
