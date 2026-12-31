@@ -14,6 +14,14 @@ from .stage_camera import CAMERA_AXES, STAGE_AXES, CameraCalibration, PairPictur
 
 _TEMPLATE = Template(Path(__file__).with_name("_stage_camera_report.html").read_text(encoding="utf-8"))
 _CAMERA_UNITS = ("frames", "px", "px")
+# Distinct RGB colors (0..1) for multi-strip additive composites; summed and normalized to prevent saturation.
+_STRIP_PALETTE: tuple[tuple[str, tuple[float, float, float]], ...] = (
+    ("#00e5ff", (0.0, 0.9, 1.0)),  # origin: cyan
+    ("#ffe600", (1.0, 0.9, 0.0)),  # y: yellow
+    ("#ff00e5", (1.0, 0.0, 0.9)),  # z: magenta
+    ("#00ff55", (0.0, 1.0, 0.33)),  # x: green
+    ("#ff7700", (1.0, 0.47, 0.0)),  # origin_repeat: orange
+)
 
 
 def _number(value: object, digits: int = 3) -> str:
@@ -60,15 +68,69 @@ def _overlay_png(reference: np.ndarray, other: np.ndarray) -> str:
     return f"data:image/png;base64,{base64.b64encode(encoded.tobytes()).decode('ascii')}" if ok else ""
 
 
+def _composite_png(strips: Mapping[str, np.ndarray]) -> str:
+    """Render all strips in distinct colors, additively summed and normalized by peak to prevent saturation."""
+    if not strips:
+        return ""
+    stacked = np.stack(list(strips.values()))
+    low, high = (float(value) for value in np.percentile(stacked, (1.0, 99.8)))
+    span = max(high - low, 1e-9)
+    rgb = np.zeros((*stacked.shape[1:], 3), dtype=np.float32)
+    for index, picture in enumerate(strips.values()):
+        _, color = _STRIP_PALETTE[index % len(_STRIP_PALETTE)]
+        norm = np.clip((picture - low) / span, 0.0, 1.0).astype(np.float32)
+        rgb[..., 0] += norm * color[0]
+        rgb[..., 1] += norm * color[1]
+        rgb[..., 2] += norm * color[2]
+    # Normalize additive overlaps to [0, 1] so multi-strip overlaps stay crisp without clipping/saturation.
+    peak = float(rgb.max())
+    if peak > 1.0:
+        rgb /= peak
+    bgr = (rgb[..., ::-1] * 255).astype(np.uint8)
+    ok, encoded = cv2.imencode(".png", bgr)
+    return f"data:image/png;base64,{base64.b64encode(encoded.tobytes()).decode('ascii')}" if ok else ""
+
+
+def _all_strips_composite(result: CameraCalibration) -> str:
+    """All strips overlaid in distinct colors: expected (theoretical) vs calculated (calibrated) along all 3 axes."""
+    if not result.calculated_composites:
+        return ""
+    labels = list(result.calculated_composites.keys())
+    legend = "".join(
+        f'<span class="swatch"><i style="background:{_STRIP_PALETTE[i % len(_STRIP_PALETTE)][0]}"></i>'
+        f"{html.escape(label)}</span>"
+        for i, label in enumerate(labels)
+    )
+    modes: list[tuple[str, Mapping[str, tuple[np.ndarray, ...]]]] = []
+    if result.expected_composites:
+        modes.append(("expected", result.expected_composites))
+    modes.append(("calculated", result.calculated_composites))
+    figures = "".join(
+        f'<figure><img src="{_composite_png({label: views[axis] for label, views in comp.items()})}" alt="" />'
+        f"<figcaption>along {name}, {state}</figcaption></figure>"
+        for axis, name in enumerate(("frames", "rows", "columns"))
+        for state, comp in modes
+    )
+    return (
+        "<h3>All strips overlaid — expected vs calculated</h3>"
+        "<p>Each strip in its own color, summed additively and normalized to prevent saturation. "
+        "Left: moved back by theoretical optics (expected); right: moved back by calibrated solution (calculated).</p>"
+        f'<div class="legend">{legend}</div><div class="overlays">{figures}</div>'
+    )
+
+
 def _pair_overlays(pictures: Mapping[tuple[str, str], PairPictures]) -> str:
-    """Each pair's first strip in green under its second in magenta, as stored and as registered."""
+    """Each pair's first strip in green and second in magenta: expected (theoretical) vs calculated (calibrated)."""
     rows = []
     for (a, b), pair in pictures.items():
+        first_label, first_views = (
+            ("expected", pair.expected) if pair.expected is not None else ("as stored", pair.before)
+        )
         figures = "".join(
             f'<figure><img src="{_overlay_png(pair.reference[axis], moved[axis])}" alt="" />'
             f"<figcaption>along {name}, {state}</figcaption></figure>"
             for axis, name in enumerate(("frames", "rows", "columns"))
-            for state, moved in (("as stored", pair.before), ("registered", pair.after))
+            for state, moved in ((first_label, first_views), ("calculated", pair.after))
         )
         rows.append(f'<h4>{html.escape(f"{a} → {b}")}</h4><div class="overlays">{figures}</div>')
     return "".join(rows)
@@ -177,9 +239,10 @@ def _camera_section(camera_id: str, camera: Mapping[str, Any], result: CameraCal
         f'<div class="scroll">{pairs}</div>'
         f'<h3>Frame positions along the scan</h3><div class="scroll">{strips}</div>'
         f'<h3>Brightest value along frames</h3><div class="previews">{pictures}</div>'
-        "<h3>Every pair, overlaid</h3><p>The first strip in green and the second in magenta, as the brightest value "
-        "along each camera axis: grey where they agree. Left as stored, right moved back by the shift found, to "
-        "the nearest binned voxel.</p>"
+        f"{'' if result is None else _all_strips_composite(result)}"
+        "<h3>Every pair, overlaid — expected vs calculated</h3>"
+        "<p>First strip in green and second in magenta on a shared normalized scale (grey/white where they agree, "
+        "no saturation). Left: expected (theoretical optics); right: calculated (calibrated shift).</p>"
         f"{'' if result is None else _pair_overlays(result.pictures)}</section>"
     )
 

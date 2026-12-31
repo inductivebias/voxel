@@ -9,6 +9,7 @@ from vxl.instrument.stage_camera import (
     calibration_strips,
     describe,
     frame_line,
+    nominal_camera_to_stage,
     phase_correlation,
     register_volumes,
     solve,
@@ -180,3 +181,26 @@ def test_solve_images_that_did_not_move_with_the_stage_are_refused() -> None:
 
     with pytest.raises(ValueError, match="did not shift with the stage"):
         solve(stage_shifts, np.zeros((3, 3)))
+
+
+def test_nominal_camera_to_stage_reconstructs_tilted_theoretical_matrix() -> None:
+    matrix = camera_to_stage()
+    exact = nominal_camera_to_stage(
+        matrix,
+        frame_pitch_um=FRAME_PITCH_UM,
+        pixel_row_um=PIXEL_UM,
+        pixel_col_um=PIXEL_UM,
+        sheet_angle_deg=SHEET_ANGLE_DEG,
+        scan_axis="x",
+    )
+    assert exact is not None
+    assert exact == pytest.approx(matrix)
+
+    shifted = nominal_camera_to_stage(
+        matrix, frame_pitch_um=1.2, pixel_row_um=0.4, pixel_col_um=0.35, sheet_angle_deg=60.0, scan_axis="x"
+    )
+    assert shifted is not None
+    geometry = describe(shifted, scan_axis="x")
+    assert geometry["frame_pitch_um"] == pytest.approx(1.2)
+    assert geometry["sensor_pixel_um"] == pytest.approx({"row": 0.4, "column": 0.35})
+    assert geometry["sheet_angle_deg"] == pytest.approx(60.0)

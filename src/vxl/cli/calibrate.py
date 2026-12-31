@@ -9,7 +9,7 @@ import datetime
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -31,6 +31,7 @@ from vxl.instrument.stage_camera import (
     calibrate_camera,
     describe,
     frame_line,
+    nominal_camera_to_stage,
 )
 from vxl.instrument.stage_camera_report import render_report
 
@@ -54,11 +55,13 @@ class CalibrationError(ValueError):
 
 @dataclass(frozen=True)
 class CalibrationFiles:
-    """A written calibration: its ID, the record file and the report beside it."""
+    """A written calibration: its ID, the record file, the report beside it, and solved camera results."""
 
     calibration_id: str
     record: Path
     report: Path
+    results: Mapping[str, CameraCalibration] = field(default_factory=dict)
+    channels: Mapping[str, str] = field(default_factory=dict)
 
 
 class _StoredFrames:
@@ -90,6 +93,7 @@ class _Strip:
     reported_um: dict[str, float] | None
     window_um: tuple[float, float] | None
     image_ids: Mapping[str, Any]
+    optics: Mapping[str, Any] = field(default_factory=dict)
 
 
 def _mapping(value: object) -> Mapping[str, Any]:
@@ -136,6 +140,7 @@ def _strips(run_dir: Path, manifest: Mapping[str, Any], task: str | None) -> tup
                 image_ids={
                     channel: _mapping(d).get("image_id") for channel, d in _mapping(volume.get("datasets")).items()
                 },
+                optics=_mapping(recorded.get("optics")),
             )
         )
     return task, strips
@@ -211,7 +216,11 @@ def _calibrate_camera(
         held = strip.reported_um or strip.commanded_um
         position = {**held, strip.scan.scan_axis: line.start_um}
         voxel = OmeZarrDataset.read_metadata(store).voxel_size
-        pixels.append((voxel.y / binning[0], voxel.x / binning[1]))
+        theo = _mapping(_mapping(strip.optics.get(camera_id)).get("theoretical_pixel_size_um"))
+        if isinstance(theo.get("row"), int | float) and isinstance(theo.get("column"), int | float):
+            pixels.append((float(theo["row"]), float(theo["column"])))
+        else:
+            pixels.append((voxel.y / binning[0], voxel.x / binning[1]))
         volumes.append(
             CameraVolume(
                 label=strip.label,
@@ -237,10 +246,21 @@ def _calibrate_camera(
             f"{camera_id}: no acquisition record in its datasets, so stored pixels are taken as sensor pixels"
         )
     channel = strips[0].scan.cameras[camera_id].channel
+    encoder_pitch = abs(float(np.mean([entry["frame_pitch_um"] for entry in entries])))
+    sheet_angle = float(nominal_angle) if isinstance(nominal_angle, int | float) else None
+    scan_axis = strips[0].scan.scan_axis
     logger.info("Stage-to-camera calibration: reading and registering %d strips of %s", len(volumes), camera_id)
     result = calibrate_camera(
         volumes,
         on_pair=None if on_pair is None else lambda a, b, pictures: on_pair(camera_id, channel, a, b, pictures),
+        expected_matrix=lambda c2s: nominal_camera_to_stage(
+            c2s,
+            frame_pitch_um=encoder_pitch,
+            pixel_row_um=pixels[0][0],
+            pixel_col_um=pixels[0][1],
+            sheet_angle_deg=sheet_angle,
+            scan_axis=scan_axis,
+        ),
         **registration,
     )
     solution = result.solution
@@ -380,7 +400,13 @@ def calibrate_run(
     }
     record = as_json(record)
     out_dir = output or run_dir / DEFAULT_OUTPUT
-    files = CalibrationFiles(calibration_id, out_dir / f"{calibration_id}.json", out_dir / f"{calibration_id}.html")
+    files = CalibrationFiles(
+        calibration_id,
+        out_dir / f"{calibration_id}.json",
+        out_dir / f"{calibration_id}.html",
+        results=results,
+        channels={cam_id: str(cam["channel"]) for cam_id, cam in cameras.items()},
+    )
     if files.record.exists() and json.loads(files.record.read_text(encoding="utf-8")).get("task") != task:
         # The ID names the run, so a second calibration task of one run would replace the first's file.
         raise CalibrationError(f"{files.record} holds another task's calibration; give this one its own --output")

@@ -144,7 +144,19 @@ function normalizeColormapPreference(preference: string, catalog: ColormapCatalo
   return catalog.some((group) => Object.hasOwn(group.colormaps, preference)) ? preference : AUTO_COLORMAP;
 }
 
-function resolveColormap(preference: string, config: ChannelConfig | undefined): string | null {
+function calibrationOverlayColor(channelName: string | undefined): string | null {
+  if (channelName?.endsWith(':cal_ref')) return '#00ff00';
+  if (channelName?.endsWith(':cal_other')) return '#ff00ff';
+  return null;
+}
+
+function baseChannelName(channelName: string | undefined): string | undefined {
+  return channelName?.replace(/:cal_(ref|other)$/, '');
+}
+
+function resolveColormap(preference: string, config: ChannelConfig | undefined, channelName?: string): string | null {
+  const overlayColor = calibrationOverlayColor(channelName);
+  if (overlayColor) return overlayColor;
   return preference === AUTO_COLORMAP ? emissionToPreviewColor(config?.emission) : preference;
 }
 
@@ -794,8 +806,9 @@ export class PreviewSession {
     if (!streamChanged && !profileChanged && !channelsChanged) {
       let changed = false;
       for (const channel of this.channels) {
-        channel.config = channel.name ? imaging.channels[channel.name] : undefined;
-        const resolved = resolveColormap(channel.preferences.colormap, channel.config);
+        const base = baseChannelName(channel.name);
+        channel.config = base ? imaging.channels[base] : undefined;
+        const resolved = resolveColormap(channel.preferences.colormap, channel.config, channel.name);
         changed ||= channel.resolvedColormap !== resolved;
         channel.resolvedColormap = resolved;
       }
@@ -827,7 +840,8 @@ export class PreviewSession {
         channel.arrivals.overview.length = 0;
         channel.arrivals.viewport.length = 0;
       }
-      channel.config = channel.name ? imaging.channels[channel.name] : undefined;
+      const base = baseChannelName(channel.name);
+      channel.config = base ? imaging.channels[base] : undefined;
       channel.baseRotationDeg = this.#detection[channel.config?.detection ?? '']?.rotation_deg ?? 0;
       if (profileChanged || nameChanged) {
         channel.signalScale = null;
@@ -838,7 +852,7 @@ export class PreviewSession {
         channel.rotationOffsetDeg = cameraPrefs.rotationOffsetDeg;
         channel.scale = cameraPrefs.scale;
       }
-      channel.resolvedColormap = resolveColormap(channel.preferences.colormap, channel.config);
+      channel.resolvedColormap = resolveColormap(channel.preferences.colormap, channel.config, channel.name);
       if (!channel.name) continue;
     }
     this.zoomModel.value = 1 / this.#zoomExtent(this.viewport);
@@ -873,7 +887,11 @@ export class PreviewSession {
       channel.sensorHeight = frame.source.sensor_height;
       channel.overviewFrame = metadata;
       if (frame.histogram) channel.latestHistogram = frame.histogram;
-      if (
+      if (calibrationOverlayColor(channel.name)) {
+        // Calibration overlay pairs arrive pre-normalized on one shared scale to prevent additive saturation.
+        channel.levelsAppliedDeliveryStreamId = String(this.#streamRevision);
+        this.#setCurrentLevels(channel, 0, 1);
+      } else if (
         channel.levelsAppliedDeliveryStreamId !== String(this.#streamRevision) ||
         (prevValidBits !== undefined && prevValidBits !== frame.source.valid_bits)
       ) {

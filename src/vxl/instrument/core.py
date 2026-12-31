@@ -1947,19 +1947,13 @@ class Instrument:
             logger.error("Stage-to-camera calibrations are solved from local storage, not %r", run_dir)
             return
         loop = asyncio.get_running_loop()
-        blink: asyncio.Task[None] | None = None
-
-        async def show(channel_id: str, pictures: PairPictures) -> None:
-            """Blink the pair in the FOV view: still when the registration is good, jumping when it is not."""
-            nonlocal blink
-            if blink is not None:
-                blink.cancel()
-            blink = asyncio.create_task(self._blink_pair(channel_id, pictures))
 
         def on_pair(camera_id: str, channel_id: str, a: str, b: str, pictures: PairPictures) -> None:
-            # Called on the solver's thread; the pair blinks while the next one is being registered.
+            # Called on the solver's thread; emit the live two-color calculated overlap as pairs arrive.
             logger.info("Stage-to-camera calibration: %s registered %s → %s", camera_id, a, b)
-            asyncio.run_coroutine_threadsafe(show(channel_id, pictures), loop)
+            asyncio.run_coroutine_threadsafe(
+                self._emit_calibration_overlay(channel_id, pictures.reference[0], pictures.after[0]), loop
+            )
 
         for task_id in tasks:
             try:
@@ -1967,20 +1961,53 @@ class Instrument:
                     calibrate_run, run_dir, task=task_id, output=self._stage_camera_dir, on_pair=on_pair
                 )
                 logger.info("Stage-to-camera calibration %s → %s", files.calibration_id, files.record)
+                await self._show_expected_vs_calculated(files.results, files.channels)
             except Exception:
                 logger.exception("Could not solve the stage-to-camera calibration of task %s", task_id)
-        if blink is not None:
-            # Let the last pair finish blinking before the instrument goes idle.
-            await asyncio.gather(blink, return_exceptions=True)
 
-    async def _blink_pair(
-        self, channel_id: str, pictures: PairPictures, *, cycles: int = 4, hold_s: float = 0.4
+    @staticmethod
+    def _normalize_pair_u16(reference: np.ndarray, other: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Scale two 2D images onto one shared (1%, 99.8%) uint16 range so additive green+magenta never saturates."""
+        low, high = (float(v) for v in np.percentile(np.stack([reference, other]), (1.0, 99.8)))
+        span = max(high - low, 1e-9)
+
+        def scale(image: np.ndarray) -> np.ndarray:
+            return np.clip((image - low) / span * 65535.0, 0.0, 65535.0).astype(np.uint16)
+
+        return scale(reference), scale(other)
+
+    async def _emit_calibration_overlay(self, channel_id: str, reference: np.ndarray, other: np.ndarray) -> None:
+        """Emit two normalized channels (green ref + magenta other) into Voxel's additive WebGPU preview."""
+        overlay_channels = (f"{channel_id}:cal_ref", f"{channel_id}:cal_other")
+        if self._activity.value.kind == "capture":
+            current = self._capture_activity()
+            if current.channels != overlay_channels:
+                await self._activity.set(current.model_copy(update={"channels": overlay_channels}))
+        ref_u16, other_u16 = self._normalize_pair_u16(reference, other)
+        self._schedule_output_preview(overlay_channels[0], ref_u16, stream_id="stage-camera-calibration")
+        self._schedule_output_preview(overlay_channels[1], other_u16, stream_id="stage-camera-calibration")
+
+    async def _show_expected_vs_calculated(
+        self,
+        results: Mapping[str, Any],
+        channels: Mapping[str, str],
+        *,
+        expected_hold_s: float = 0.9,
+        calculated_hold_s: float = 1.1,
     ) -> None:
-        """Alternate a pair's first strip and its registered second in the FOV view, along frames."""
-        for _ in range(cycles):
-            for picture in (pictures.reference[0], pictures.after[0]):
-                self._schedule_output_preview(channel_id, picture, stream_id="stage-camera-calibration")
-                await asyncio.sleep(hold_s)
+        """Step through each camera's primary strip pairs in WebGPU: expected (theoretical) then calculated overlap."""
+        for camera_id, result in results.items():
+            channel_id = channels.get(camera_id)
+            if not channel_id or not result.pictures:
+                continue
+            origin_pairs = [(k, v) for k, v in result.pictures.items() if k[0] == "origin"]
+            chosen = origin_pairs or list(result.pictures.items())[:4]
+            for _, pictures in chosen:
+                first = pictures.expected[0] if pictures.expected is not None else pictures.before[0]
+                await self._emit_calibration_overlay(channel_id, pictures.reference[0], first)
+                await asyncio.sleep(expected_hold_s)
+                await self._emit_calibration_overlay(channel_id, pictures.reference[0], pictures.after[0])
+                await asyncio.sleep(calculated_hold_s)
 
     async def update_task(
         self,
@@ -3870,10 +3897,11 @@ class Instrument:
         if frame.ndim != 2 or not frame.size:
             return
         arr = frame if frame.dtype == np.uint16 else np.clip(np.round(frame), 0, 65535).astype(np.uint16)
+        base_channel_id = channel_id.split(":cal_", 1)[0]
         cam_id = (
-            self._channel_config(channel_id).detection
-            if channel_id in self._store.value.imaging.channels
-            else channel_id
+            self._channel_config(base_channel_id).detection
+            if base_channel_id in self._store.value.imaging.channels
+            else base_channel_id
         )
         frame_idx = int(time.monotonic() * 1000)
         packed = PreviewFrame.from_source(

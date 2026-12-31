@@ -209,8 +209,8 @@ def test_calibrate_stage_command_writes_the_matrices_and_report_named_by_when_th
     assert "cam_a: 2.00" in stdout.getvalue()
     report = (tmp_path / "stage-camera-20261230-153012.html").read_text()
     assert "origin → origin_repeat" in report
-    assert report.count("data:image/png") == 5 + 10 * 6, (
-        "a picture of every strip, and every pair overlaid along three axes, as stored and as registered"
+    assert report.count("data:image/png") == 5 + 6 + 10 * 6, (
+        "a picture of every strip, all-strips expected/calculated composites, and every pair overlaid along three axes"
     )
 
 

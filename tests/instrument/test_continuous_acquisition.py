@@ -2151,8 +2151,8 @@ async def test_stage_camera_run_keeps_the_acquired_frames_and_stays_complete_whe
     assert f"Could not solve the stage-to-camera calibration of task {task.id}" in caplog.text
     assert "did not shift with the stage" in caplog.text
     assert instrument.stage_camera_calibrations() == []
-    assert len(blinked) >= 8, "the registered pairs blinked in the FOV view while the calibration was solved"
-    assert set(blinked) == {"gfp"}
+    assert len(blinked) >= 8, "the registered pairs emitted in the FOV view while the calibration was solved"
+    assert {"gfp:cal_ref", "gfp:cal_other"} <= set(blinked)
 
 
 async def test_stage_camera_calibrations_lists_newest_first_and_reads_only_its_own_reports(

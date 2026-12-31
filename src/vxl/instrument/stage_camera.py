@@ -15,7 +15,7 @@ import math
 import os
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import cv2
@@ -399,6 +399,47 @@ def describe(camera_to_stage: np.ndarray, *, scan_axis: str = "x") -> dict[str, 
     }
 
 
+def nominal_camera_to_stage(
+    camera_to_stage: np.ndarray,
+    *,
+    frame_pitch_um: float,
+    pixel_row_um: float,
+    pixel_col_um: float,
+    sheet_angle_deg: float | None = None,
+    scan_axis: str = "x",
+) -> np.ndarray | None:
+    """Build the expected theoretical ``camera_to_stage`` matrix from nominal optics and the solved axis mapping."""
+    if not all(math.isfinite(v) and v > 0 for v in (frame_pitch_um, pixel_row_um, pixel_col_um)):
+        return None
+    scan_idx = STAGE_AXES.index(scan_axis)
+    nominal = np.zeros((3, 3), dtype=np.float64)
+    steps = (frame_pitch_um, pixel_row_um, pixel_col_um)
+    axis_0 = int(np.argmax(np.abs(camera_to_stage[:, 0])))
+    nominal[axis_0, 0] = (1.0 if camera_to_stage[axis_0, 0] >= 0 else -1.0) * steps[0]
+
+    # Whichever sensor axis has the larger solved projection onto the scan axis carries the sheet tilt.
+    tilted_col = 1 if abs(camera_to_stage[scan_idx, 1]) >= abs(camera_to_stage[scan_idx, 2]) else 2
+    other_col = 2 if tilted_col == 1 else 1
+    remaining = [idx for idx in range(3) if idx != axis_0]
+    axis_other = max(remaining, key=lambda idx: abs(float(camera_to_stage[idx, other_col])))
+    axis_tilted = next(idx for idx in remaining if idx != axis_other)
+
+    nominal[axis_other, other_col] = (1.0 if camera_to_stage[axis_other, other_col] >= 0 else -1.0) * steps[other_col]
+    theta = (
+        math.radians(float(sheet_angle_deg))
+        if sheet_angle_deg is not None and 0 < float(sheet_angle_deg) < 90
+        else math.pi / 2
+    )
+    tilted_sign = 1.0 if camera_to_stage[axis_tilted, tilted_col] >= 0 else -1.0
+    if theta < math.pi / 2 and axis_tilted != scan_idx:
+        tilt_sign = 1.0 if camera_to_stage[scan_idx, tilted_col] >= 0 else -1.0
+        nominal[axis_tilted, tilted_col] = tilted_sign * steps[tilted_col] * math.sin(theta)
+        nominal[scan_idx, tilted_col] = tilt_sign * steps[tilted_col] * math.cos(theta)
+    else:
+        nominal[axis_tilted, tilted_col] = tilted_sign * steps[tilted_col]
+    return nominal if abs(float(np.linalg.det(nominal))) > 1e-12 else None
+
+
 @dataclass(frozen=True)
 class CameraVolume:
     """One camera's view of one calibration strip.
@@ -418,28 +459,45 @@ class PairPictures:
     """Pictures for judging one registered pair of strips by eye.
 
     Each holds the binned strip's brightest value along frames, rows and columns in turn: ``reference`` the
-    first strip, ``before`` the second as stored, and ``after`` the second moved back by the shift found, to
-    the nearest binned voxel. A good registration leaves ``after`` lying on ``reference``.
+    first strip, ``before`` the second as stored, ``after`` the second moved back by the calculated shift,
+    and ``expected`` the second moved back by the theoretical nominal optics shift (when available).
     """
 
     reference: tuple[np.ndarray, ...]
     before: tuple[np.ndarray, ...]
     after: tuple[np.ndarray, ...]
+    expected: tuple[np.ndarray, ...] | None = None
 
 
-def pair_pictures(coarse_a: np.ndarray, coarse_b: np.ndarray, coarse_shift: np.ndarray) -> PairPictures:
-    """Picture a pair of binned strips whose second holds the first's content ``coarse_shift`` voxels further on."""
-    moved_back = np.full_like(coarse_b, coarse_b.min())
+def shift_volume(volume: np.ndarray, coarse_shift: np.ndarray) -> np.ndarray:
+    """Move ``volume`` back by ``coarse_shift`` binned voxels, filling uncovered margins with its minimum."""
+    moved = np.full_like(volume, volume.min())
     source, target = [], []
-    for size, shift in zip(coarse_b.shape, np.rint(coarse_shift).astype(int), strict=True):
+    for size, shift in zip(volume.shape, np.rint(coarse_shift).astype(int), strict=True):
         source.append(slice(max(0, shift), min(size, size + shift)))
         target.append(slice(max(0, -shift), min(size, size - shift)))
-    moved_back[tuple(target)] = coarse_b[tuple(source)]
+    moved[tuple(target)] = volume[tuple(source)]
+    return moved
 
-    def views(volume: np.ndarray) -> tuple[np.ndarray, ...]:
-        return tuple(volume.max(axis=axis) for axis in range(3))
 
-    return PairPictures(views(coarse_a), views(coarse_b), views(moved_back))
+def _max_views(volume: np.ndarray) -> tuple[np.ndarray, ...]:
+    return tuple(volume.max(axis=axis) for axis in range(3))
+
+
+def pair_pictures(
+    coarse_a: np.ndarray,
+    coarse_b: np.ndarray,
+    coarse_shift: np.ndarray,
+    *,
+    expected_shift: np.ndarray | None = None,
+) -> PairPictures:
+    """Picture a pair of binned strips whose second holds the first's content ``coarse_shift`` voxels further on."""
+    return PairPictures(
+        _max_views(coarse_a),
+        _max_views(coarse_b),
+        _max_views(shift_volume(coarse_b, coarse_shift)),
+        None if expected_shift is None else _max_views(shift_volume(coarse_b, expected_shift)),
+    )
 
 
 @dataclass(frozen=True)
@@ -448,13 +506,16 @@ class CameraCalibration:
 
     Each pair holds the two labels, the stage shift (um), the measured image shift with its scatter (camera
     units), the number of blocks behind it, the coarse peak height and the solution's residuals. ``previews``
-    are the binned strips' brightest values along frames, by label, and ``pictures`` each pair's, by its labels.
+    are the binned strips' brightest values along frames, by label, ``pictures`` each pair's, and
+    ``expected_composites`` / ``calculated_composites`` every strip shifted into the first strip's frame.
     """
 
     solution: Solution
     pairs: list[dict[str, Any]]
     previews: dict[str, np.ndarray]
     pictures: dict[tuple[str, str], PairPictures]
+    expected_composites: dict[str, tuple[np.ndarray, ...]] = field(default_factory=dict)
+    calculated_composites: dict[str, tuple[np.ndarray, ...]] = field(default_factory=dict)
 
 
 def calibrate_camera(
@@ -462,6 +523,7 @@ def calibrate_camera(
     *,
     coarse_size: int = 160,
     on_pair: Callable[[str, str, PairPictures], None] | None = None,
+    expected_matrix: Callable[[np.ndarray], np.ndarray | None] | None = None,
     **blocks: Any,
 ) -> CameraCalibration:
     """Register every pair of ``volumes`` and solve for the camera's matrices.
@@ -470,12 +532,15 @@ def calibrate_camera(
         volumes: The camera's strips, in acquisition order.
         coarse_size: Largest side of the binned strips, in voxels.
         on_pair: Called with each pair's labels and pictures as soon as the pair is registered.
+        expected_matrix: Optional callback returning the theoretical ``camera_to_stage`` matrix for
+            rendering expected-vs-calculated overlap pictures.
         **blocks: Block settings passed to `register_volumes`.
     """
     if len({volume.binning for volume in volumes}) != 1:
         raise ValueError("the strips were stored with different binning")
     binning = np.asarray(volumes[0].binning)
     coarse, factors = bin_volumes([volume.frames for volume in volumes], coarse_size=coarse_size)
+    scale = binning * np.asarray(factors)
     pictures: dict[tuple[str, str], PairPictures] = {}
 
     def registered(first: int, second: int) -> dict[str, Any]:
@@ -503,8 +568,38 @@ def calibrate_camera(
     )
     for pair, residual, residual_um in zip(pairs, solution.residual_camera, solution.residual_um, strict=True):
         pair["residual_camera"], pair["residual_um"] = residual, residual_um
+
+    expected_s2c: np.ndarray | None = None
+    if expected_matrix is not None and (expected_c2s := expected_matrix(solution.camera_to_stage)) is not None:
+        expected_s2c = np.linalg.inv(expected_c2s)
+        for first, second in order:
+            a, b = volumes[first], volumes[second]
+            exp_shift = (-expected_s2c @ (b.position_um - a.position_um)) / scale
+            existing = pictures[a.label, b.label]
+            pictures[a.label, b.label] = PairPictures(
+                existing.reference,
+                existing.before,
+                existing.after,
+                _max_views(shift_volume(coarse[second], exp_shift)),
+            )
+
+    origin_pos = volumes[0].position_um
+    calculated_composites = {
+        vol.label: _max_views(
+            shift_volume(vol_coarse, (-solution.stage_to_camera @ (vol.position_um - origin_pos)) / scale)
+        )
+        for vol, vol_coarse in zip(volumes, coarse, strict=True)
+    }
+    expected_composites = (
+        {
+            vol.label: _max_views(shift_volume(vol_coarse, (-expected_s2c @ (vol.position_um - origin_pos)) / scale))
+            for vol, vol_coarse in zip(volumes, coarse, strict=True)
+        }
+        if expected_s2c is not None
+        else {}
+    )
     previews = {volume.label: binned.max(axis=0) for volume, binned in zip(volumes, coarse, strict=True)}
-    return CameraCalibration(solution, pairs, previews, pictures)
+    return CameraCalibration(solution, pairs, previews, pictures, expected_composites, calculated_composites)
 
 
 def as_json(value: Any) -> Any:
