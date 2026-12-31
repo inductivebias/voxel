@@ -8,6 +8,7 @@ import type {
   LineScan,
   Point2D,
   ScanStrip,
+  SensorROI,
   XYDefinition
 } from './types';
 
@@ -98,6 +99,114 @@ export function effectiveFrameAreaUm(
     return { x: (areaUm.x * cal.col_um) / sensorPx.x, y: (areaUm.y * cal.row_um) / sensorPx.y };
   }
   return { x: areaUm.x / det.magnification, y: areaUm.y / det.magnification };
+}
+
+export interface PreviewChannelAlignment {
+  /** Unrotated physical centre offset (µm) along reference camera +col (right) and +row (down). */
+  offsetXUm: number;
+  offsetYUm: number;
+  /** Clockwise in-plane rotation (degrees) in screen (x right, y down) coordinates relative to reference camera. */
+  fineRotationDeg: number;
+}
+
+function pinv3x2(m: readonly (readonly number[])[]): [[number, number, number], [number, number, number]] | null {
+  if (m.length !== 3 || m.some((row) => row.length !== 2)) return null;
+  const g00 = m[0][0] * m[0][0] + m[1][0] * m[1][0] + m[2][0] * m[2][0];
+  const g01 = m[0][0] * m[0][1] + m[1][0] * m[1][1] + m[2][0] * m[2][1];
+  const g11 = m[0][1] * m[0][1] + m[1][1] * m[1][1] + m[2][1] * m[2][1];
+  const det = g00 * g11 - g01 * g01;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return null;
+  const i00 = g11 / det;
+  const i01 = -g01 / det;
+  const i11 = g00 / det;
+  return [
+    [i00 * m[0][0] + i01 * m[0][1], i00 * m[1][0] + i01 * m[1][1], i00 * m[2][0] + i01 * m[2][1]],
+    [i01 * m[0][0] + i11 * m[0][1], i01 * m[1][0] + i11 * m[1][1], i01 * m[2][0] + i11 * m[2][1]]
+  ];
+}
+
+function roiCenterShiftPx(
+  roi: SensorROI | null | undefined,
+  sensor: { x: number; y: number } | null | undefined
+): { dr: number; dc: number } {
+  if (!roi || !sensor || sensor.x <= 0 || sensor.y <= 0) return { dr: 0, dc: 0 };
+  return {
+    dr: roi.y + roi.h / 2 - sensor.y / 2,
+    dc: roi.x + roi.w / 2 - sensor.x / 2
+  };
+}
+
+/**
+ * Compute per-camera 2D physical preview alignment (centre offset in µm + small relative roll) from accepted
+ * multi-camera calibration records, accounting for each camera's active sensor ROI.
+ */
+export function calibratedPreviewAlignment(
+  activeIds: readonly string[],
+  detection: Readonly<Record<string, Pick<DetectionAssemblyConfig, 'calibrated_pixel_size_um'> | undefined>>,
+  sensorInfo: (cameraId: string) => { roi?: SensorROI | null; sensorSizePx?: { x: number; y: number } | null }
+): Map<string, PreviewChannelAlignment> {
+  const result = new Map<string, PreviewChannelAlignment>();
+  for (const id of activeIds) result.set(id, { offsetXUm: 0, offsetYUm: 0, fineRotationDeg: 0 });
+  if (activeIds.length < 2) return result;
+
+  const activeSet = new Set(activeIds);
+  const refsWithChildren = new Set<string>();
+  for (const id of activeIds) {
+    const cal = detection[id]?.calibrated_pixel_size_um;
+    const refId = cal?.reference_camera;
+    if (!refId || !activeSet.has(refId) || !cal?.offset_center_um || cal.offset_center_um.length !== 3) continue;
+    const refCal = detection[refId]?.calibrated_pixel_size_um;
+    const pinvRef = refCal?.sensor_to_stage ? pinv3x2(refCal.sensor_to_stage) : null;
+    if (!refCal || !pinvRef) continue;
+    refsWithChildren.add(refId);
+
+    const { dr: drB, dc: dcB } = roiCenterShiftPx(sensorInfo(id).roi, sensorInfo(id).sensorSizePx);
+    const aB = cal.sensor_to_stage;
+    const hasAB = aB != null && aB.length === 3 && aB.every((row) => row.length === 2);
+    const dp = [
+      cal.offset_center_um[0] + (hasAB ? aB[0][0] * drB + aB[0][1] * dcB : 0),
+      cal.offset_center_um[1] + (hasAB ? aB[1][0] * drB + aB[1][1] * dcB : 0),
+      cal.offset_center_um[2] + (hasAB ? aB[2][0] * drB + aB[2][1] * dcB : 0)
+    ];
+    const drA = pinvRef[0][0] * dp[0] + pinvRef[0][1] * dp[1] + pinvRef[0][2] * dp[2];
+    const dcA = pinvRef[1][0] * dp[0] + pinvRef[1][1] * dp[1] + pinvRef[1][2] * dp[2];
+
+    let fineRotationDeg = 0;
+    if (hasAB && cal.row_um > 0 && cal.col_um > 0 && refCal.row_um > 0 && refCal.col_um > 0) {
+      // M_px = pinvRef @ A_b maps (dr_b, dc_b) -> (dr_a, dc_a); convert to physical (x=col_um, y=row_um) Jacobian J.
+      const m00 = pinvRef[0][0] * aB[0][0] + pinvRef[0][1] * aB[1][0] + pinvRef[0][2] * aB[2][0];
+      const m01 = pinvRef[0][0] * aB[0][1] + pinvRef[0][1] * aB[1][1] + pinvRef[0][2] * aB[2][1];
+      const m10 = pinvRef[1][0] * aB[0][0] + pinvRef[1][1] * aB[1][0] + pinvRef[1][2] * aB[2][0];
+      const m11 = pinvRef[1][0] * aB[0][1] + pinvRef[1][1] * aB[1][1] + pinvRef[1][2] * aB[2][1];
+      const j00 = (refCal.col_um * m11) / cal.col_um;
+      const j01 = (refCal.col_um * m10) / cal.row_um;
+      const j10 = (refCal.row_um * m01) / cal.col_um;
+      const j11 = (refCal.row_um * m00) / cal.row_um;
+      const detJ = j00 * j11 - j01 * j10;
+      const thetaDeg = (Math.atan2(j10 - j01, j00 + j11) * 180) / Math.PI;
+      if (detJ > 0 && Number.isFinite(thetaDeg) && Math.abs(thetaDeg) <= 15) {
+        fineRotationDeg = thetaDeg;
+      }
+    }
+
+    result.set(id, {
+      offsetXUm: dcA * refCal.col_um,
+      offsetYUm: drA * refCal.row_um,
+      fineRotationDeg
+    });
+  }
+
+  for (const refId of refsWithChildren) {
+    const refCal = detection[refId]?.calibrated_pixel_size_um;
+    if (!refCal) continue;
+    const { dr, dc } = roiCenterShiftPx(sensorInfo(refId).roi, sensorInfo(refId).sensorSizePx);
+    result.set(refId, {
+      offsetXUm: dc * refCal.col_um,
+      offsetYUm: dr * refCal.row_um,
+      fineRotationDeg: 0
+    });
+  }
+  return result;
 }
 
 /** The MOBI oblique rig's reference sampling; seeds the first edit, never applied unless saved on the task. */

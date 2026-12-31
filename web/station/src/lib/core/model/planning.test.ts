@@ -3,6 +3,7 @@ import { test } from 'node:test';
 
 import {
   buildCalibrationStrips,
+  calibratedPreviewAlignment,
   calibrationOffsets,
   calibrationOpticsMismatch,
   DEFAULT_FREE_RUN_DWELL_MS,
@@ -233,4 +234,52 @@ test('effectiveScanMode respects per-task override and forcedFreeRunCameras dete
   };
   assert.deepEqual(forcedFreeRunCameras(hal, ['camera_1', 'camera_2']), ['camera_1']);
   assert.deepEqual(forcedFreeRunCameras(hal, ['camera_2']), []);
+});
+
+test('calibratedPreviewAlignment projects 3D inter-camera offset, ROI shift, and relative roll into 2D preview space', () => {
+  const detection = {
+    camera_1: {
+      calibrated_pixel_size_um: {
+        row_um: 0.18187,
+        col_um: 0.17338,
+        sensor_to_stage: [
+          [0.072376, -0.0048],
+          [-0.011366, 0.173312],
+          [0.16646, -0.000705]
+        ]
+      }
+    },
+    camera_2: {
+      calibrated_pixel_size_um: {
+        row_um: 0.31678,
+        col_um: 0.29941,
+        sensor_to_stage: [
+          [0.125019, -0.00438],
+          [-0.029111, 0.299281],
+          [0.289605, 0.007567]
+        ],
+        reference_camera: 'camera_1',
+        offset_center_um: [10.0995, 4.5634, 24.4149]
+      }
+    }
+  };
+  const sensors: Record<
+    string,
+    { roi: { x: number; y: number; w: number; h: number }; sensorSizePx: { x: number; y: number } }
+  > = {
+    camera_1: { roi: { x: 0, y: 0, w: 4608, h: 3072 }, sensorSizePx: { x: 4608, y: 3072 } },
+    camera_2: { roi: { x: 0, y: 856, w: 3200, h: 1400 }, sensorSizePx: { x: 3200, y: 3200 } }
+  };
+
+  // Single-camera preview stays centered.
+  const single = calibratedPreviewAlignment(['camera_2'], detection, (id) => sensors[id]);
+  assert.deepEqual(single.get('camera_2'), { offsetXUm: 0, offsetYUm: 0, fineRotationDeg: 0 });
+
+  // Dual-camera preview applies whole-sensor offset + Kinetix ROI shift (-44 px) + ~+1.77 deg CW roll.
+  const dual = calibratedPreviewAlignment(['camera_1', 'camera_2'], detection, (id) => sensors[id]);
+  assert.deepEqual(dual.get('camera_1'), { offsetXUm: 0, offsetYUm: 0, fineRotationDeg: 0 });
+  const c2 = dual.get('camera_2')!;
+  assert.ok(Math.abs(c2.offsetXUm - 6.64) < 0.05, `expected ~6.64, got ${c2.offsetXUm}`);
+  assert.ok(Math.abs(c2.offsetYUm - 12.66) < 0.05, `expected ~12.66, got ${c2.offsetYUm}`);
+  assert.ok(Math.abs(c2.fineRotationDeg - 1.77) < 0.05, `expected ~1.77 deg, got ${c2.fineRotationDeg}`);
 });

@@ -5,7 +5,7 @@ import { getWebGPUDevice } from '$lib/core/utils/wgpu';
 import PREVIEW_SHADER from './preview.wgsl?raw';
 import type { DecodedPreviewFrame, PreviewSourceHeader } from './protocol';
 
-const PREVIEW_UNIFORM_FLOATS = 36;
+const PREVIEW_UNIFORM_FLOATS = 40;
 const PREVIEW_UNIFORM_BYTES = PREVIEW_UNIFORM_FLOATS * Float32Array.BYTES_PER_ELEMENT;
 const EPSILON = 1e-6;
 const BLACK = '#000000';
@@ -36,6 +36,7 @@ interface PreviewShaderUniforms {
   hasDetail: boolean;
   levelsMin: number;
   levelsMax: number;
+  fineInv: [number, number, number, number];
 }
 
 function packPreviewUniforms(value: PreviewShaderUniforms): Float32Array {
@@ -69,7 +70,8 @@ function packPreviewUniforms(value: PreviewShaderUniforms): Float32Array {
     value.levelsMin,
     value.levelsMax,
     0,
-    0
+    0,
+    ...value.fineInv
   ]);
 }
 
@@ -95,10 +97,14 @@ export function toDisplayViewport(sensorRect: PreviewViewport, rotationDeg: numb
   return toSensorViewport(sensorRect, -rotationDeg);
 }
 
-function scaleChannelViewport(viewport: PreviewViewport, scaleX = 1, scaleY = 1): PreviewViewport | null {
+function scaleChannelViewport(
+  viewport: PreviewViewport,
+  scaleX = 1,
+  scaleY = 1,
+  offsetX = (1 - scaleX) / 2,
+  offsetY = (1 - scaleY) / 2
+): PreviewViewport | null {
   if (scaleX <= 0 || scaleY <= 0) return null;
-  const offsetX = (1 - scaleX) / 2;
-  const offsetY = (1 - scaleY) / 2;
   const left = Math.max(0, (viewport.x - offsetX) / scaleX);
   const top = Math.max(0, (viewport.y - offsetY) / scaleY);
   const right = Math.min(1, (viewport.x + viewport.w - offsetX) / scaleX);
@@ -113,10 +119,12 @@ export function viewportFrameCovers(
   viewport: PreviewViewport,
   rotationDeg = 0,
   scaleX = 1,
-  scaleY = 1
+  scaleY = 1,
+  offsetX = (1 - scaleX) / 2,
+  offsetY = (1 - scaleY) / 2
 ): boolean {
   if (!header || header.layer !== 'viewport' || isFullViewport(viewport)) return false;
-  const scaledViewport = scaleChannelViewport(viewport, scaleX, scaleY);
+  const scaledViewport = scaleChannelViewport(viewport, scaleX, scaleY, offsetX, offsetY);
   if (!scaledViewport || isFullViewport(scaledViewport)) return false;
   const sensorViewport = toSensorViewport(scaledViewport, rotationDeg);
   const rect = header.source_rect_px;
@@ -174,6 +182,11 @@ export interface PreviewRenderChannel {
   displayWidth?: number;
   /** Unrotated physical display height (e.g. sample-space µm); falls back to `sensorHeight` when unset. */
   displayHeight?: number;
+  /** Unrotated physical centre offset (µm) along +col (right) and +row (down) in the shared display plane. */
+  displayOffsetX?: number;
+  displayOffsetY?: number;
+  /** Clockwise fine in-plane rotation (degrees) relative to the reference camera. */
+  fineRotationDeg?: number;
   levelsMin: number;
   levelsMax: number;
   resolvedColormap: string | null;
@@ -326,7 +339,8 @@ export class PreviewGpuRenderer {
   ): PreviewPixelSample[] {
     if (!Number.isFinite(canvasAspect) || canvasAspect <= 0) return [];
     const visible = channels.filter((channel) => channel.visible && channel.name && this.#channels.has(channel.name));
-    const { maxW, maxH, physical } = channelBoundingBox(visible);
+    const box = channelBoundingBox(visible);
+    const { maxW, maxH } = box;
     if (maxW <= 0 || maxH <= 0) return [];
 
     const bounds = fittedDrawBounds(canvasAspect, viewport, maxW / maxH);
@@ -344,17 +358,23 @@ export class PreviewGpuRenderer {
       const stored = this.#channels.get(name);
       if (!stored) continue;
       const rotation = normalizedQuarterTurns(channel.rotationDeg);
-      const swapped = rotation % 2 !== 0;
-      const scale = normalizeChannelScale(channel.scale);
-      const { width, height } = channelBoxSize(channel, physical);
-      const scaleX = ((swapped ? height : width) / maxW) * scale;
-      const scaleY = ((swapped ? width : height) / maxH) * scale;
-      const channelX = (boundingX - (1 - scaleX) / 2) / scaleX;
-      const channelY = (boundingY - (1 - scaleY) / 2) / scaleY;
+      const { offsetX, offsetY, scaleX, scaleY, fineInv } = channelPlacement(channel, box);
+      const cx = (boundingX - offsetX) / scaleX - 0.5;
+      const cy = (boundingY - offsetY) / scaleY - 0.5;
+      const channelX = fineInv[0] * cx + fineInv[1] * cy + 0.5;
+      const channelY = fineInv[2] * cx + fineInv[3] * cy + 0.5;
       if (channelX < 0 || channelX >= 1 || channelY < 0 || channelY >= 1) continue;
 
       const [sensorX, sensorY] = toSensorPoint(channelX, channelY, rotation);
-      const detail = viewportFrameCovers(stored.viewport?.header, viewport, channel.rotationDeg, scaleX, scaleY)
+      const detail = viewportFrameCovers(
+        stored.viewport?.header,
+        viewport,
+        channel.rotationDeg,
+        scaleX,
+        scaleY,
+        offsetX,
+        offsetY
+      )
         ? stored.viewport
         : undefined;
       const overview = stored.overview;
@@ -399,7 +419,8 @@ export class PreviewGpuRenderer {
     });
     pass.setPipeline(resources.pipeline);
 
-    const { maxW, maxH, physical } = channelBoundingBox(visible);
+    const box = channelBoundingBox(visible);
+    const { maxW, maxH } = box;
     if (maxW > 0 && maxH > 0) {
       const bounds = fittedDrawBounds(canvas.width / canvas.height, viewport, maxW / maxH);
       const drawWidth = bounds.w * canvas.width;
@@ -414,13 +435,17 @@ export class PreviewGpuRenderer {
         this.#updateLut(resources, stored, channel.resolvedColormap, catalog);
         const bindGroup = this.#bindGroup(resources, stored);
         const rotation = normalizedQuarterTurns(channel.rotationDeg);
-        const swapped = rotation % 2 !== 0;
-        const scale = normalizeChannelScale(channel.scale);
-        const { width, height } = channelBoxSize(channel, physical);
-        const scaleX = ((swapped ? height : width) / maxW) * scale;
-        const scaleY = ((swapped ? width : height) / maxH) * scale;
+        const { offsetX, offsetY, scaleX, scaleY, fineInv } = channelPlacement(channel, box);
         const overview = stored.overview;
-        const detail = viewportFrameCovers(stored.viewport?.header, viewport, channel.rotationDeg, scaleX, scaleY)
+        const detail = viewportFrameCovers(
+          stored.viewport?.header,
+          viewport,
+          channel.rotationDeg,
+          scaleX,
+          scaleY,
+          offsetX,
+          offsetY
+        )
           ? stored.viewport
           : undefined;
         const validBits = overview?.header.valid_bits ?? detail?.header.valid_bits ?? 16;
@@ -436,8 +461,8 @@ export class PreviewGpuRenderer {
           viewportY: viewport.y,
           viewportWidth: viewport.w,
           viewportHeight: viewport.h,
-          channelOffsetX: (1 - scaleX) / 2,
-          channelOffsetY: (1 - scaleY) / 2,
+          channelOffsetX: offsetX,
+          channelOffsetY: offsetY,
           channelScaleX: scaleX,
           channelScaleY: scaleY,
           rotationQuarterTurns: rotation,
@@ -449,7 +474,8 @@ export class PreviewGpuRenderer {
           detailSize: [detail?.header.width ?? 1, detail?.header.height ?? 1],
           hasDetail: detail !== undefined,
           levelsMin: channel.levelsMin,
-          levelsMax: channel.levelsMax
+          levelsMax: channel.levelsMax,
+          fineInv
         });
         resources.device.queue.writeBuffer(stored.uniform, 0, uniforms.buffer as ArrayBuffer);
         pass.setBindGroup(0, bindGroup);
@@ -655,25 +681,111 @@ export function channelBoxSize(
   return { width: channel.sensorWidth, height: channel.sensorHeight };
 }
 
-/** Bounding-box extents across visible channels in stage orientation. */
+function rotateDisplayOffset(dx: number, dy: number, rotationDeg: number): { x: number; y: number } {
+  switch (normalizedQuarterTurns(rotationDeg)) {
+    case 1:
+      return { x: -dy, y: dx };
+    case 2:
+      return { x: -dx, y: -dy };
+    case 3:
+      return { x: dy, y: -dx };
+    default:
+      return { x: dx, y: dy };
+  }
+}
+
+function fineInverseMatrix(fineRotationDeg: number | undefined, aspect: number): [number, number, number, number] {
+  if (!fineRotationDeg || !Number.isFinite(fineRotationDeg) || Math.abs(fineRotationDeg) < 1e-6 || aspect <= 0) {
+    return [1, 0, 0, 1];
+  }
+  const rad = (fineRotationDeg * Math.PI) / 180;
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+  return [c, s / aspect, -s * aspect, c];
+}
+
+export interface ChannelBoundingBox {
+  minX: number;
+  minY: number;
+  maxW: number;
+  maxH: number;
+  physical: boolean;
+}
+
+/** Bounding-box extents across visible channels in stage orientation, including any calibrated offsets. */
 export function channelBoundingBox(
   channels: readonly Pick<
     PreviewRenderChannel,
-    'visible' | 'rotationDeg' | 'sensorWidth' | 'sensorHeight' | 'displayWidth' | 'displayHeight'
+    | 'visible'
+    | 'rotationDeg'
+    | 'sensorWidth'
+    | 'sensorHeight'
+    | 'displayWidth'
+    | 'displayHeight'
+    | 'displayOffsetX'
+    | 'displayOffsetY'
+    | 'fineRotationDeg'
   >[]
-): { maxW: number; maxH: number; physical: boolean } {
+): ChannelBoundingBox {
   const physical = useDisplayDimensions(channels);
-  let maxW = 0;
-  let maxH = 0;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
   for (const channel of channels) {
     if (!channel.visible) continue;
     const { width, height } = channelBoxSize(channel, physical);
     if (width <= 0 || height <= 0) continue;
     const swapped = normalizedQuarterTurns(channel.rotationDeg) % 2 !== 0;
-    maxW = Math.max(maxW, swapped ? height : width);
-    maxH = Math.max(maxH, swapped ? width : height);
+    const rw = swapped ? height : width;
+    const rh = swapped ? width : height;
+    const rad = ((channel.fineRotationDeg ?? 0) * Math.PI) / 180;
+    const c = Math.abs(Math.cos(rad));
+    const s = Math.abs(Math.sin(rad));
+    const envW = physical ? c * rw + s * rh : rw;
+    const envH = physical ? s * rw + c * rh : rh;
+    const ctr = physical
+      ? rotateDisplayOffset(channel.displayOffsetX ?? 0, channel.displayOffsetY ?? 0, channel.rotationDeg)
+      : { x: 0, y: 0 };
+    minX = Math.min(minX, ctr.x - envW / 2);
+    maxX = Math.max(maxX, ctr.x + envW / 2);
+    minY = Math.min(minY, ctr.y - envH / 2);
+    maxY = Math.max(maxY, ctr.y + envH / 2);
   }
-  return { maxW, maxH, physical };
+  if (!Number.isFinite(minX)) return { minX: 0, minY: 0, maxW: 0, maxH: 0, physical };
+  return { minX, minY, maxW: maxX - minX, maxH: maxY - minY, physical };
+}
+
+/** Normalized placement and inverse fine-rotation matrix of one channel inside `box`. */
+export function channelPlacement(
+  channel: Pick<
+    PreviewRenderChannel,
+    | 'rotationDeg'
+    | 'scale'
+    | 'sensorWidth'
+    | 'sensorHeight'
+    | 'displayWidth'
+    | 'displayHeight'
+    | 'displayOffsetX'
+    | 'displayOffsetY'
+    | 'fineRotationDeg'
+  >,
+  box: ChannelBoundingBox
+): { offsetX: number; offsetY: number; scaleX: number; scaleY: number; fineInv: [number, number, number, number] } {
+  const swapped = normalizedQuarterTurns(channel.rotationDeg) % 2 !== 0;
+  const scale = normalizeChannelScale(channel.scale);
+  const { width, height } = channelBoxSize(channel, box.physical);
+  const rw = swapped ? height : width;
+  const rh = swapped ? width : height;
+  const scaleX = (rw / box.maxW) * scale;
+  const scaleY = (rh / box.maxH) * scale;
+  const ctr = box.physical
+    ? rotateDisplayOffset(channel.displayOffsetX ?? 0, channel.displayOffsetY ?? 0, channel.rotationDeg)
+    : { x: 0, y: 0 };
+  const offsetX = (ctr.x - box.minX) / box.maxW - scaleX / 2;
+  const offsetY = (ctr.y - box.minY) / box.maxH - scaleY / 2;
+  const fineInv = box.physical ? fineInverseMatrix(channel.fineRotationDeg, rh > 0 ? rw / rh : 1) : [1, 0, 0, 1];
+  return { offsetX, offsetY, scaleX, scaleY, fineInv: fineInv as [number, number, number, number] };
 }
 
 function createLutTexture(device: GPUDevice, stops: string[]): GPUTexture {
