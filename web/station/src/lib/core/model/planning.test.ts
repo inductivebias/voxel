@@ -7,7 +7,9 @@ import {
   calibrationOpticsMismatch,
   DEFAULT_FREE_RUN_DWELL_MS,
   effectiveFrameAreaUm,
+  effectiveScanMode,
   effectiveSensorPixelSizeUm,
+  forcedFreeRunCameras,
   freeRunTiming,
   recommendedFreeRunDwellMs,
   roundScanEnd,
@@ -208,4 +210,27 @@ test('effectiveSensorPixelSizeUm prefers calibrated pixel sizes and detects opti
   // Frame area scales by calibrated pixel size rather than theoretical magnification.
   const area = effectiveFrameAreaUm({ x: 5500, y: 5500 }, { x: 5.5, y: 5.5 }, calibratedDet);
   assert.ok(area && Math.abs(area.x - 173.9) < 1e-6 && Math.abs(area.y - 180.4) < 1e-6);
+});
+
+test('effectiveScanMode respects per-task override and forcedFreeRunCameras detects free_run init', () => {
+  assert.equal(effectiveScanMode({ mode: null }, { mode: 'free_run' }), 'free_run');
+  assert.equal(effectiveScanMode({ mode: 'triggered' }, { mode: 'free_run' }), 'triggered');
+  assert.equal(effectiveScanMode({ mode: 'free_run' }, { mode: 'triggered' }), 'free_run');
+  assert.equal(effectiveScanMode(undefined, undefined), 'triggered');
+
+  const hal = {
+    devices: {},
+    nodes: {
+      cam_node_1: {
+        kind: 'subprocess' as const,
+        devices: { camera_1: { target: 'tucsen', init: { free_run: true } } }
+      },
+      cam_node_2: {
+        kind: 'subprocess' as const,
+        devices: { camera_2: { target: 'kinetix', init: {} } }
+      }
+    }
+  };
+  assert.deepEqual(forcedFreeRunCameras(hal, ['camera_1', 'camera_2']), ['camera_1']);
+  assert.deepEqual(forcedFreeRunCameras(hal, ['camera_2']), []);
 });

@@ -1910,6 +1910,7 @@ class Instrument:
             kind=TaskKind.STAGE_CAMERA_CALIBRATION,
             xy=XYDefinition(mode=XYMode.EXPLICIT_POINTS, points=[Point2D(x=position["x"], y=position["y"])]),
             scan=LineScan(
+                mode="free_run",
                 start=first.x_start,
                 end=first.x_end,
                 spacing=spacing_um,
@@ -3141,8 +3142,7 @@ class Instrument:
             y_directions: dict[int, Literal[1, -1]] = {}
             if task.scan is not None and task.scan.y_stack is not None:
                 positions = [Point2D(x=task.xy.points[0].x, y=y) for y in task.scan.y_stack.positions]
-                scan_cfg = self._hal.topology.continuous_scan
-                can_reverse = task.scan.overview or (scan_cfg is not None and scan_cfg.mode == "free_run")
+                can_reverse = task.scan.overview or self._scan_is_free_run(task.scan)
                 if task.scan.y_stack.serpentine and can_reverse:
                     y_directions = {i: (-1 if i % 2 else 1) for i in range(len(positions))}
             resolved = [
@@ -4190,6 +4190,15 @@ class Instrument:
             if self._free_runs(volume) and volume.scan is not None and self._free_run_dwell_ms(volume.scan) is None:
                 found[f"Task '{volume.task}': free-run line scans need dwell_time_ms or target_frame_rate_hz"] = None
                 continue
+            if not self._free_runs(volume):
+                profile = self._store.value.imaging.profiles[volume.profile]
+                if forced := self._forced_free_run_cameras(profile):
+                    cams = ", ".join(forced)
+                    found[
+                        f"Task '{volume.task}' / profile '{volume.profile}': "
+                        f"TTL-triggered mode is unavailable because {cams} has free_run=true in config.yaml"
+                    ] = None
+                    continue
             # Camera timing must be queried after this volume's profile has been applied.
             if volume.scan is not None and self._needs_applied_timing(volume):
                 scan = self._hal.topology.continuous_scan
@@ -4280,10 +4289,29 @@ class Instrument:
             return self._free_run_dwell_ms(volume.scan) is not None
         return volume.scan.target_frame_rate_hz is None and volume.scan.camera_rate_fraction is not None
 
+    def _scan_is_free_run(self, scan: LineScan | None) -> bool:
+        """Whether ``scan`` runs in free-run mode (per-task override, else ``hal.continuous_scan.mode``)."""
+        hw = self._hal.topology.continuous_scan
+        if scan is None or hw is None:
+            return False
+        effective = scan.mode if scan.mode is not None else hw.mode
+        return effective == "free_run"
+
     def _free_runs(self, volume: PlannedVolume) -> bool:
-        """Line tasks on a free-run instrument free-run; legacy Z volumes always stay triggered."""
-        scan = self._hal.topology.continuous_scan
-        return volume.scan is not None and scan is not None and scan.mode == "free_run"
+        """Line tasks follow their effective scan mode; legacy Z volumes always stay triggered."""
+        return self._scan_is_free_run(volume.scan)
+
+    def _forced_free_run_cameras(self, profile: ProfileConfig) -> list[str]:
+        """Cameras in ``profile`` configured with ``init.free_run=True`` (cannot run TTL-triggered)."""
+        topo = self._hal.topology
+        all_devices = {
+            **topo.devices,
+            **{uid: cfg for node in topo.nodes.values() for uid, cfg in node.devices.items()},
+        }
+        cam_ids = sorted({self._channel_config(ch_id).detection for ch_id in profile.channels})
+        return [
+            cid for cid in cam_ids if (dev := all_devices.get(cid)) is not None and dev.init.get("free_run") is True
+        ]
 
     def _volume_scan_axis(self, volume: PlannedVolume) -> ContinuousAxisHandle:
         return getattr(self._hal.stage, volume.scan.axis if volume.scan else "z")
@@ -4430,6 +4458,10 @@ class Instrument:
         if self._free_runs(volume):
             return await self._plan_free_run_pass(volume, scan, profile)
         violations = await self._hold_violations(volume)
+        if forced := self._forced_free_run_cameras(profile):
+            violations.append(
+                f"TTL-triggered mode is unavailable because {', '.join(forced)} has free_run=true in config.yaml"
+            )
         camera_rate = volume.scan.target_frame_rate_hz if volume.scan is not None else None
         if volume.scan is not None and camera_rate is None and volume.scan.camera_rate_fraction is not None:
             camera_rate, timing_errors = await self._camera_scan_rate(

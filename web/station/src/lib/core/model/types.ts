@@ -325,6 +325,8 @@ export interface ScanStrip {
 
 export interface LineScan {
   axis: 'x' | 'y' | 'z';
+  /** Per-task scan clocking override; null/undefined inherits `hal.continuous_scan.mode`. */
+  mode?: 'free_run' | 'triggered' | null;
   start: number;
   end: number;
   spacing: number;
