@@ -112,7 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar=("FRAMES", "ROWS", "COLUMNS"),
         help="shape, in stored voxels, of the full-resolution blocks that refine each registration",
     )
-    calibrate.add_argument("--max-blocks", type=int, default=12, help="most blocks used per pair of strips")
+    calibrate.add_argument("--max-blocks", type=int, default=24, help="most blocks used per pair of strips")
     calibrate.add_argument(
         "--cache-gb",
         type=float,

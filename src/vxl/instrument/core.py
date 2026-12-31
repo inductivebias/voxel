@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import getpass
+import hashlib
 import io
 import json
 import logging
@@ -857,6 +858,10 @@ class Instrument:
             meta["pixel_size_source"] = "calibrated"
             if cal.calibration_id is not None:
                 meta["calibration_id"] = cal.calibration_id
+            if cal.sha256 is not None:
+                meta["calibration_sha256"] = cal.sha256
+            if cal.sensor_to_stage is not None:
+                meta["sensor_to_stage"] = cal.sensor_to_stage
             if cal.accepted_at is not None:
                 meta["calibration_accepted_at"] = cal.accepted_at
             if (optics is not None and cal.o3 is not None and cal.o3 != optics.o3) or (
@@ -932,7 +937,10 @@ class Instrument:
             self._ensure_not_busy("accept calibration")
             if calibration_id not in {path.stem for path in self._stage_camera_dir.glob("stage-camera-*.json")}:
                 raise FileNotFoundError(f"Stage-to-camera calibration '{calibration_id}' not found")
-            record = json.loads((self._stage_camera_dir / f"{calibration_id}.json").read_text(encoding="utf-8"))
+            cal_path = self._stage_camera_dir / f"{calibration_id}.json"
+            raw_bytes = cal_path.read_bytes()
+            sha256 = hashlib.sha256(raw_bytes).hexdigest()
+            record = json.loads(raw_bytes.decode("utf-8"))
             cameras = record.get("cameras")
             if not isinstance(cameras, dict) or not cameras:
                 raise OperationRejectedError(f"Calibration '{calibration_id}' contains no solved cameras.")
@@ -957,6 +965,22 @@ class Instrument:
                     raise OperationRejectedError(
                         f"Calibration '{calibration_id}' has no measured sensor_pixel_um for '{cam_id}'."
                     )
+                sensor_to_stage = None
+                if isinstance(cam_record, dict):
+                    raw_s2s = cam_record.get("sensor_to_stage")
+                    raw_c2s = cam_record.get("camera_to_stage")
+                    if (
+                        isinstance(raw_s2s, list)
+                        and len(raw_s2s) == 3
+                        and all(isinstance(r, list) and len(r) == 2 for r in raw_s2s)
+                    ):
+                        sensor_to_stage = [[float(r[0]), float(r[1])] for r in raw_s2s]
+                    elif (
+                        isinstance(raw_c2s, list)
+                        and len(raw_c2s) == 3
+                        and all(isinstance(r, list) and len(r) == 3 for r in raw_c2s)
+                    ):
+                        sensor_to_stage = [[float(r[1]), float(r[2])] for r in raw_c2s]
                 det = new_detection[cam_id]
                 new_detection[cam_id] = det.model_copy(
                     update={
@@ -964,6 +988,8 @@ class Instrument:
                             row_um=float(px["row"]),
                             col_um=float(px["column"]),
                             calibration_id=calibration_id,
+                            sha256=sha256,
+                            sensor_to_stage=sensor_to_stage,
                             accepted_at=accepted_at,
                             o3=o3_id,
                             tube_lens=det.tube_lens,
@@ -1841,18 +1867,25 @@ class Instrument:
         self,
         *,
         volume_um: float = 500.0,
-        shift_um: float = 100.0,
+        shift_um: float | None = None,
+        shift_x_um: float = 100.0,
+        shift_y_um: float = 220.0,
+        shift_z_um: float = 90.0,
         spacing_um: float = 1.0,
         dwell_time_ms: float = 20.0,
     ) -> AcquisitionTask:
         """Add a stage-to-camera calibration task around the stage's current position, for the active profile.
 
-        The task acquires the target under the objective as five short X strips: one centred on it, one shifted
-        along each of Y, Z and X, and the first again. Running it solves and reports the calibration.
+        The task acquires the target under the objective as five short X strips: one centred on it
+        (``x ± volume_um / 2``), one shifted along each of Y, Z and X, and the first again. Running it solves
+        and reports the calibration.
 
         Args:
             volume_um: Length of each strip along X, rounded up to whole ``spacing_um``.
-            shift_um: Shift along each stage axis.
+            shift_um: Optional uniform shift along all three stage axes (overrides per-axis shifts when given).
+            shift_x_um: Shift along X for the ``x`` strip when ``shift_um`` is not given.
+            shift_y_um: Shift along Y for the ``y`` strip when ``shift_um`` is not given.
+            shift_z_um: Shift along Z for the ``z`` strip when ``shift_um`` is not given.
             spacing_um: Plane spacing along X.
             dwell_time_ms: Time the stage takes to cross one ``spacing_um`` on a free-run instrument.
         """
@@ -1862,7 +1895,12 @@ class Instrument:
         position = await self._stage_position()
         try:
             strips = calibration_strips(
-                **position, volume_um=math.ceil(volume_um / spacing_um - 1e-9) * spacing_um, shift_um=shift_um
+                **position,
+                volume_um=math.ceil(volume_um / spacing_um - 1e-9) * spacing_um,
+                shift_um=shift_um,
+                shift_x_um=shift_x_um,
+                shift_y_um=shift_y_um,
+                shift_z_um=shift_z_um,
             )
         except ValueError as error:
             raise OperationRejectedError(str(error)) from error

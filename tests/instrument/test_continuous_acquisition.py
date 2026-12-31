@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import io
 import json
 import math
@@ -2091,6 +2092,28 @@ async def test_add_stage_camera_task_plans_five_strips_around_where_the_stage_is
     assert {v.scan.end - v.scan.start for v in volumes if v.scan is not None} == {480}
 
 
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "free_run": {}}], indirect=True)
+async def test_add_stage_camera_task_defaults_center_500um_with_independent_offsets(
+    opened_instrument: Instrument,
+) -> None:
+    instrument = opened_instrument
+    stage = instrument._hal.stage
+    await asyncio.gather(stage.x.move_abs(5000, wait=True), stage.y.move_abs(300, wait=True))
+    await stage.z.move_abs(40, wait=True)
+
+    await instrument.add_stage_camera_task(spacing_um=10, dwell_time_ms=100)
+
+    volumes = instrument.planned_volumes.value
+    assert [(v.x, v.y, v.z_start) for v in volumes] == [
+        (4750, 300, 40),
+        (4750, 520, 40),
+        (4750, 300, 130),
+        (4850, 300, 40),
+        (4750, 300, 40),
+    ]
+    assert {v.scan.end - v.scan.start for v in volumes if v.scan is not None} == {500}
+
+
 async def test_add_stage_camera_task_instrument_that_does_not_scan_x_is_refused(opened_instrument: Instrument) -> None:
     with pytest.raises(OperationRejectedError, match="continuous X scans"):
         await opened_instrument.add_stage_camera_task()
@@ -2195,18 +2218,22 @@ async def test_accept_and_clear_stage_camera_calibration_overrides_pixel_sizes_a
     theo_row = before_meta["theoretical_pixel_size_um"]["row"]
     theo_col = before_meta["theoretical_pixel_size_um"]["column"]
     measured_row, measured_col = theo_row * 1.12, theo_col * 1.05
-    (folder / f"{cal_id}.json").write_text(
+    sensor_to_stage = [[0.07, 0.0], [0.0, -measured_col], [measured_row, 0.0]]
+    cal_file = folder / f"{cal_id}.json"
+    cal_file.write_text(
         json.dumps(
             {
                 "calibration_id": cal_id,
                 "cameras": {
                     cam_id: {
+                        "sensor_to_stage": sensor_to_stage,
                         "geometry": {"sensor_pixel_um": {"row": measured_row, "column": measured_col}},
                     }
                 },
             }
         )
     )
+    expected_sha = hashlib.sha256(cal_file.read_bytes()).hexdigest()
 
     updated = await instrument.accept_stage_camera_calibration(cal_id)
     cal = updated.detection[cam_id].calibrated_pixel_size_um
@@ -2214,6 +2241,8 @@ async def test_accept_and_clear_stage_camera_calibration_overrides_pixel_sizes_a
     assert cal.row_um == pytest.approx(measured_row)
     assert cal.col_um == pytest.approx(measured_col)
     assert cal.calibration_id == cal_id
+    assert cal.sha256 == expected_sha
+    assert cal.sensor_to_stage == sensor_to_stage
 
     after_meta = instrument._camera_optics_metadata(cam_id)
     assert after_meta["pixel_size_source"] == "calibrated"
@@ -2224,6 +2253,8 @@ async def test_accept_and_clear_stage_camera_calibration_overrides_pixel_sizes_a
     }
     assert after_meta["effective_pixel_size_um"] == after_meta["measured_pixel_size_um"]
     assert after_meta["calibration_id"] == cal_id
+    assert after_meta["calibration_sha256"] == expected_sha
+    assert after_meta["sensor_to_stage"] == sensor_to_stage
 
     after_fov = await instrument.fov.get()
     assert after_fov != before_fov

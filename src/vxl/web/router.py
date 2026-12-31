@@ -181,7 +181,10 @@ class _SnapshotRequest(BaseModel):
 
 class _StageCameraTaskRequest(BaseModel):
     volume_um: float = Field(default=500.0, gt=0, allow_inf_nan=False)
-    shift_um: float = Field(default=100.0, gt=0, allow_inf_nan=False)
+    shift_um: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    shift_x_um: float = Field(default=100.0, gt=0, allow_inf_nan=False)
+    shift_y_um: float = Field(default=220.0, gt=0, allow_inf_nan=False)
+    shift_z_um: float = Field(default=90.0, gt=0, allow_inf_nan=False)
     spacing_um: float = Field(default=1.0, gt=0, allow_inf_nan=False)
     dwell_time_ms: float = Field(default=20.0, gt=0, allow_inf_nan=False)
 

@@ -66,6 +66,8 @@ export interface CalibratedPixelSizeConfig {
   row_um: number;
   col_um: number;
   calibration_id?: string | null;
+  sha256?: string | null;
+  sensor_to_stage?: number[][] | null;
   accepted_at?: string | null;
   o3?: string | null;
   tube_lens?: string | null;
@@ -360,7 +362,10 @@ export interface AcquisitionTask {
 /** The strips of a stage-to-camera calibration task: their length along X, the shift per stage axis, and the scan. */
 export interface StageCameraTaskRequest {
   volume_um: number;
-  shift_um: number;
+  shift_um?: number;
+  shift_x_um?: number;
+  shift_y_um?: number;
+  shift_z_um?: number;
   spacing_um: number;
   dwell_time_ms: number;
 }

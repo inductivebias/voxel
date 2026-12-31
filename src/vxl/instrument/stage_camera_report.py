@@ -136,30 +136,113 @@ def _pair_overlays(pictures: Mapping[tuple[str, str], PairPictures]) -> str:
     return "".join(rows)
 
 
+def _with_se(value: object, se: object, digits: int = 4, suffix: str = "") -> str:
+    base = _number(value, digits)
+    if isinstance(se, int | float):
+        return f"{base} ± {_number(se, digits)}{suffix}"
+    return f"{base}{suffix}"
+
+
+def _keystone_section(keystone: Mapping[str, Any] | None) -> str:
+    if not isinstance(keystone, Mapping):
+        return ""
+    rms_no_px = keystone.get("rms_without_keystone_px") or {}
+    rms_yes_px = keystone.get("rms_with_keystone_px") or {}
+    grid = keystone.get("displacement_grid") or {}
+    kpis = [
+        _kpi(
+            "Block RMS, affine only",
+            f"{_number(keystone.get('rms_without_keystone_um'), 3)} µm",
+            f"row {_number(rms_no_px.get('row'), 2)}, col {_number(rms_no_px.get('column'), 2)} px",
+        ),
+        _kpi(
+            "Block RMS, with keystone",
+            f"{_number(keystone.get('rms_with_keystone_um'), 3)} µm",
+            f"row {_number(rms_yes_px.get('row'), 2)}, col {_number(rms_yes_px.get('column'), 2)} px",
+        ),
+        _kpi(
+            "Corner displacement",
+            f"{_number(keystone.get('corner_max_displacement_px'), 2)} px",
+            f"{keystone.get('blocks_used', '-')} blocks across sensor",
+        ),
+        _kpi(
+            "Displacement grid",
+            " x ".join(str(v) for v in (grid.get("shape_yx") or [])),
+            f"max bilinear error {_number(grid.get('max_interpolation_error_px'), 4)} px",
+        ),
+    ]
+    terms = keystone.get("terms") or ["u^2", "u*v", "v^2"]
+    r_c, r_se = keystone.get("row_coeffs_px") or [], keystone.get("row_coeffs_se_px") or []
+    c_c, c_se = keystone.get("col_coeffs_px") or [], keystone.get("col_coeffs_se_px") or []
+    coeff_table = _table(
+        ["term", "row coeff (px)", "column coeff (px)"],
+        [
+            [
+                html.escape(str(term)),
+                _with_se(r_c[i] if i < len(r_c) else None, r_se[i] if i < len(r_se) else None, 3),
+                _with_se(c_c[i] if i < len(c_c) else None, c_se[i] if i < len(c_se) else None, 3),
+            ]
+            for i, term in enumerate(terms)
+        ],
+    )
+    center = _vector(keystone.get("center_yx_px"), 1)
+    convention = str(keystone.get("convention", "corrected_yx = observed_yx + displacement_yx"))
+    return (
+        "<h3>Field scale / sensor-plane keystone</h3>"
+        f"<p>Quadratic displacement about sensor centre ({center}) px in whole-sensor pixels "
+        f"(<code>{html.escape(convention)}</code>).</p>"
+        f'<div class="kpis">{"".join(kpis)}</div>'
+        f'<div class="scroll">{coeff_table}</div>'
+    )
+
+
 def _camera_section(camera_id: str, camera: Mapping[str, Any], result: CameraCalibration | None) -> str:
     previews = {} if result is None else result.previews
     geometry, nominal = camera["geometry"], camera["nominal"]
     pixel, nominal_pixel = geometry["sensor_pixel_um"], nominal.get("sensor_pixel_um") or {}
+    uncertainty = camera.get("uncertainty") or {}
+    pixel_se = uncertainty.get("sensor_pixel_se_um") or {}
+    frame_check = camera.get("frame_step_check") or {}
+    timing = camera.get("timing_model") or {}
     follows = ", ".join(
         f"{name} → {'+' if axis['sign'] > 0 else '-'}{axis['stage_axis']}" for name, axis in geometry["follows"].items()
     )
+    frame_note = f"encoder: {_number(nominal.get('encoder_frame_pitch_um'), 4)} µm"
+    if isinstance(frame_check.get("image_implied_um"), int | float):
+        diff_pct = frame_check.get("diff_pct")
+        diff_str = f" ({diff_pct:+.2f}%)" if isinstance(diff_pct, int | float) else ""
+        frame_note = f"pinned to encoder; images: {_number(frame_check['image_implied_um'], 4)} µm{diff_str}"
+    timing_bits = []
+    if timing:
+        lt = timing.get("line_time_s")
+        lt_us = f"{lt * 1e6:.2f} µs/row" if isinstance(lt, int | float) else "-"
+        timing_bits.append(f"line time {lt_us} ({timing.get('line_time_source', '?')})")
+        timing_bits.append(str(timing.get("readout_order", "top_down")))
+        shutter_label = (
+            "rolling shutter compensated"
+            if timing.get("rolling_shutter_compensated")
+            else "rolling shutter uncompensated"
+        )
+        timing_bits.append(shutter_label)
     kpis = [
         _kpi(
             "Travel per frame",
             f"{_number(geometry['frame_pitch_um'], 4)} µm",
-            f"encoder: {_number(nominal.get('encoder_frame_pitch_um'), 4)} µm",
+            frame_note,
         ),
         _kpi(
-            "Sensor pixel, rows", f"{_number(pixel['row'], 4)} µm", f"nominal: {_number(nominal_pixel.get('row'), 4)}"
+            "Sensor pixel, rows",
+            _with_se(pixel["row"], pixel_se.get("row"), 4, " µm"),
+            f"nominal: {_number(nominal_pixel.get('row'), 4)}",
         ),
         _kpi(
             "Sensor pixel, columns",
-            f"{_number(pixel['column'], 4)} µm",
+            _with_se(pixel["column"], pixel_se.get("column"), 4, " µm"),
             f"nominal: {_number(nominal_pixel.get('column'), 4)}",
         ),
         _kpi(
             "Sheet angle to scan",
-            f"{_number(geometry['sheet_angle_deg'], 2)}°",
+            _with_se(geometry["sheet_angle_deg"], uncertainty.get("sheet_angle_se_deg"), 2, "°"),
             f"configured: {_number(nominal.get('sheet_angle_deg'), 2)}",
         ),
         _kpi("Rows to columns", f"{_number(geometry['row_column_angle_deg'], 2)}°", "90 when the pixels are square-on"),
@@ -226,15 +309,18 @@ def _camera_section(camera_id: str, camera: Mapping[str, Any], result: CameraCal
         f'<figure><img src="{_png(picture)}" alt="" /><figcaption>{html.escape(label)}</figcaption></figure>'
         for label, picture in previews.items()
     )
+    timing_html = f"<p>Timing: {html.escape(' • '.join(timing_bits))}</p>" if timing_bits else ""
     return (
         f"<section><h2>{html.escape(camera_id)}</h2>"
         f"<p>Channel <code>{html.escape(str(camera['channel']))}</code> &bull; {html.escape(follows)} &bull; "
         f"{'right' if geometry['right_handed'] else 'left'}-handed</p>"
+        f"{timing_html}"
         f'<div class="kpis">{"".join(kpis)}</div>'
         "<h3>Camera to stage (µm per frame or sensor pixel)</h3>"
         f'<div class="scroll">{_matrix(camera["camera_to_stage"], stage_rows, CAMERA_AXES, 5)}</div>'
         "<h3>Stage to camera (frames or sensor pixels per µm)</h3>"
         f'<div class="scroll">{_matrix(camera["stage_to_camera"], CAMERA_AXES, stage_columns, 5)}</div>'
+        f"{_keystone_section(camera.get('keystone'))}"
         f"<h3>Every pair of strips</h3><p>Scatter is the spread between blocks, in {', '.join(_CAMERA_UNITS)}.</p>"
         f'<div class="scroll">{pairs}</div>'
         f'<h3>Frame positions along the scan</h3><div class="scroll">{strips}</div>'

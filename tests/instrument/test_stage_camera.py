@@ -1,9 +1,11 @@
 import numpy as np
 import pytest
 
+import vxl.instrument.stage_camera as sc
 from vxl.instrument.stage_camera import (
     STRIP_LABELS,
     CameraVolume,
+    TimingModel,
     bin_volumes,
     calibrate_camera,
     calibration_strips,
@@ -13,6 +15,7 @@ from vxl.instrument.stage_camera import (
     phase_correlation,
     register_volumes,
     solve,
+    solve_keystone,
 )
 
 SHEET_ANGLE_DEG = 40.0
@@ -204,3 +207,235 @@ def test_nominal_camera_to_stage_reconstructs_tilted_theoretical_matrix() -> Non
     assert geometry["frame_pitch_um"] == pytest.approx(1.2)
     assert geometry["sensor_pixel_um"] == pytest.approx({"row": 0.4, "column": 0.35})
     assert geometry["sheet_angle_deg"] == pytest.approx(60.0)
+
+
+def test_calibration_strips_defaults_center_500um_with_independent_axis_offsets() -> None:
+    strips = calibration_strips(x=1000.0, y=200.0, z=30.0)
+
+    starts = {label: (strip.x_start, strip.x_end, strip.y, strip.z) for label, strip in strips.items()}
+    assert starts == {
+        "origin": (750.0, 1250.0, 200.0, 30.0),
+        "y": (750.0, 1250.0, 420.0, 30.0),
+        "z": (750.0, 1250.0, 200.0, 120.0),
+        "x": (850.0, 1350.0, 200.0, 30.0),
+        "origin_repeat": (750.0, 1250.0, 200.0, 30.0),
+    }
+
+
+def test_solve_encoder_pinned_fixes_frame_column_and_computes_uncertainties_and_check() -> None:
+    rng = np.random.default_rng(seed=21)
+    true_matrix = camera_to_stage()
+    stage_shifts = rng.uniform(-100.0, 100.0, size=(10, 3))
+    # Slightly perturb frame shifts (~+0.5%) + small measurement noise on all axes.
+    s2c = np.linalg.inv(true_matrix)
+    cam_shifts = -stage_shifts @ s2c.T
+    cam_shifts[:, 0] *= 1.005
+    cam_shifts += rng.normal(scale=0.05, size=cam_shifts.shape)
+
+    solution = solve(stage_shifts, cam_shifts, encoder_frame_pitch_um=FRAME_PITCH_UM, scan_axis="x")
+
+    assert solution.camera_to_stage[:, 0] == pytest.approx([FRAME_PITCH_UM, 0.0, 0.0], abs=1e-12)
+    assert solution.sensor_to_stage == pytest.approx(true_matrix[:, 1:3], abs=0.005)
+    assert solution.stage_to_camera @ solution.camera_to_stage == pytest.approx(np.eye(3), abs=1e-9)
+    assert solution.camera_to_stage_se is not None
+    assert solution.sensor_to_stage_se is not None
+    assert np.all(solution.camera_to_stage_se[:, 0] == 0.0)
+    assert np.all(solution.sensor_to_stage_se > 0.0)
+    assert solution.pixel_size_se_um is not None
+    assert all(se > 0.0 for se in solution.pixel_size_se_um)
+    assert solution.sheet_angle_se_deg is not None
+    assert solution.sheet_angle_se_deg > 0.0
+    assert solution.frame_step_check_um is not None
+    assert solution.frame_step_diff_pct == pytest.approx(-0.5, abs=0.15)
+
+
+def test_rolling_shutter_compensation_makes_sensor_to_stage_speed_invariant() -> None:
+    """When line_time_s > 0, compensating row readout delay yields identical optics at 50 um/s and 250 um/s."""
+    rng = np.random.default_rng(seed=7)
+    true_matrix = camera_to_stage()
+    line_time_s = 1.5e-4  # 150 us/row so rolling-shutter skew is clearly visible on a compact synthetic volume
+    shape = (48, 80, 80)
+    target = Target(rng, shape, margin_um=25.0)
+    strips = calibration_strips(x=0.0, y=0.0, z=0.0, volume_um=72.0, shift_um=8.0)
+    origin = strips["origin"]
+
+    def render_with_rolling_shutter(start_um: np.ndarray, speed_um_s: float) -> np.ndarray:
+        frames, rows, cols = (np.arange(size, dtype=np.float64) for size in shape)
+        f_g, r_g, c_g = np.meshgrid(frames, rows, cols, indexing="ij")
+        grid = np.stack([f_g, r_g, c_g], axis=-1).reshape(-1, 3)
+        points = start_um + grid @ true_matrix.T
+        # Stage moves along +x during row readout delay r * line_time_s.
+        points[:, 0] += speed_um_s * (grid[:, 1] * line_time_s)
+        out = np.full(len(points), 100.0)
+        for centre, width, height in zip(target.centres, target.widths, target.heights, strict=True):
+            out += height * np.exp(-np.sum((points - centre) ** 2, axis=1) / (2 * width**2))
+        return out.reshape(shape).astype(np.float32)
+
+    compensated = []
+    uncompensated = []
+    for speed in (50.0, 250.0):
+        vols = [
+            CameraVolume(
+                label,
+                render_with_rolling_shutter(np.array([strip.x_start - origin.x_start, strip.y, strip.z]), speed),
+                np.array([strip.x_start - origin.x_start, strip.y, strip.z]),
+            )
+            for label, strip in strips.items()
+        ]
+        comp = calibrate_camera(
+            vols,
+            coarse_size=24,
+            block_shape=(16, 24, 24),
+            encoder_frame_pitch_um=FRAME_PITCH_UM,
+            timing_model=TimingModel(
+                line_time_s=line_time_s,
+                line_time_source="measured",
+                readout_order="top_down",
+                stage_speed_um_s=speed,
+                rolling_shutter_compensated=True,
+            ),
+            sensor_shape_yx=(shape[1], shape[2]),
+        )
+        raw = calibrate_camera(
+            vols,
+            coarse_size=24,
+            block_shape=(16, 24, 24),
+            encoder_frame_pitch_um=FRAME_PITCH_UM,
+            timing_model=TimingModel(stage_speed_um_s=speed),
+            sensor_shape_yx=(shape[1], shape[2]),
+        )
+        compensated.append(comp.solution.sensor_to_stage)
+        uncompensated.append(raw.solution.sensor_to_stage)
+
+    # Uncompensated row-to-x component drifts directly with speed * line_time_s.
+    assert abs(uncompensated[1][0, 0] - uncompensated[0][0, 0]) > 0.02
+    # Compensated optics matrix matches true optics at both speeds.
+    assert compensated[0] == pytest.approx(true_matrix[:, 1:3], abs=0.01)
+    assert compensated[1] == pytest.approx(true_matrix[:, 1:3], abs=0.01)
+
+
+def test_solve_keystone_recovers_quadratic_sensor_displacement_and_grid_error_bound() -> None:
+    rng = np.random.default_rng(seed=42)
+    sensor_shape = (1600, 4608)
+    center_r, center_c = sensor_shape[0] / 2.0, sensor_shape[1] / 2.0
+    true_m = np.array([[0.5, 0.07, 0.0], [0.0, 0.0, -0.175], [0.0, 0.165, 0.0]])
+    true_s = np.linalg.inv(true_m)
+    true_row_k = np.array([12.0, -4.5, 2.0])  # [u^2, u*v, v^2] in px
+    true_col_k = np.array([-3.0, 14.0, -6.5])
+
+    def quad(r: np.ndarray, c: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        u = (r - center_r) / center_r
+        v = (c - center_c) / center_c
+        basis = np.column_stack([u**2, u * v, v**2])
+        return basis @ true_row_k, basis @ true_col_k
+
+    # Generate 96 synthetic block observations across 4 pairs with distinct Y/Z shifts.
+    pair_moves = [
+        np.array([0.0, 220.0, 0.0]),
+        np.array([0.0, 0.0, 90.0]),
+        np.array([100.0, 0.0, 0.0]),
+        np.array([0.0, -220.0, 90.0]),
+    ]
+    stage_list, centers_list, shifts_list = [], [], []
+    for move in pair_moves:
+        ra = rng.uniform(150.0, sensor_shape[0] - 150.0, size=24)
+        ca = rng.uniform(300.0, sensor_shape[1] - 300.0, size=24)
+        ideal_shift = -true_s @ move
+        # Fixed-point iteration for observed shift satisfying (cam_b + d(b)) - (cam_a + d(a)) = ideal_shift.
+        dr_a, dc_a = quad(ra, ca)
+        rb, cb = ra + ideal_shift[1], ca + ideal_shift[2]
+        for _ in range(8):
+            dr_b, dc_b = quad(rb, cb)
+            rb = ra + ideal_shift[1] - (dr_b - dr_a)
+            cb = ca + ideal_shift[2] - (dc_b - dc_a)
+        df = np.full_like(ra, ideal_shift[0])
+        noise = rng.normal(scale=0.05, size=(24, 3))
+        stage_list.append(np.repeat(move[None, :], 24, axis=0))
+        centers_list.append(np.column_stack([ra, ca]))
+        shifts_list.append(np.column_stack([df, rb - ra, cb - ca]) + noise)
+
+    # Inject one stray outlier corner block to verify MAD trimming protects the fit.
+    shifts_all = np.vstack(shifts_list)
+    shifts_all[0, 1] += 25.0
+
+    keystone = solve_keystone(
+        np.vstack(stage_list),
+        np.vstack(centers_list),
+        shifts_all,
+        sensor_shape_yx=sensor_shape,
+        encoder_frame_pitch_um=0.5,
+        scan_axis="x",
+    )
+
+    assert keystone is not None
+    assert keystone.blocks_used == 95
+    assert keystone.row_coeffs_px == pytest.approx(true_row_k, abs=0.2)
+    assert keystone.col_coeffs_px == pytest.approx(true_col_k, abs=0.2)
+    assert keystone.joint_sensor_to_stage == pytest.approx(true_m[:, 1:3], abs=5e-4)
+    assert keystone.rms_with_keystone_px[0] < 0.1 * keystone.rms_without_keystone_px[0]
+    assert keystone.rms_with_keystone_px[1] < 0.1 * keystone.rms_without_keystone_px[1]
+    assert keystone.grid_shape_yx == (17, 17)
+    # Verify bilinear interpolation of displacement_grid stays within stated error bound at random points.
+    grid = keystone.displacement_grid_yx_px
+    sp_r, sp_c = keystone.grid_spacing_yx_px
+    test_r = rng.uniform(0.0, sensor_shape[0] - 1.0, size=50)
+    test_c = rng.uniform(0.0, sensor_shape[1] - 1.0, size=50)
+    exact_dr, exact_dc = quad(test_r, test_c)
+    ir = np.minimum(15, (test_r / sp_r).astype(int))
+    ic = np.minimum(15, (test_c / sp_c).astype(int))
+    fr = test_r / sp_r - ir
+    fc = test_c / sp_c - ic
+    interp = (
+        (1 - fr)[:, None] * (1 - fc)[:, None] * grid[ir, ic]
+        + (1 - fr)[:, None] * fc[:, None] * grid[ir, ic + 1]
+        + fr[:, None] * (1 - fc)[:, None] * grid[ir + 1, ic]
+        + fr[:, None] * fc[:, None] * grid[ir + 1, ic + 1]
+    )
+    # Fitted coefficients have small estimation noise; compare grid bilinear interp against fitted quadratic.
+    u_t = (test_r - center_r) / center_r
+    v_t = (test_c - center_c) / center_c
+    basis_t = np.column_stack([u_t**2, u_t * v_t, v_t**2])
+    fit_dr = basis_t @ keystone.row_coeffs_px
+    fit_dc = basis_t @ keystone.col_coeffs_px
+    assert float(np.abs(interp[:, 0] - fit_dr).max()) <= keystone.grid_max_interpolation_error_px + 1e-9
+    assert float(np.abs(interp[:, 1] - fit_dc).max()) <= keystone.grid_max_interpolation_error_px + 1e-9
+    assert np.allclose(np.column_stack([exact_dr, exact_dc]), interp, atol=0.3)
+
+
+def test_calibrate_camera_recovers_pair_from_false_coarse_peak_via_cycle_closure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A single pair hitting a false coarse correlation peak is detected via 2-hop loop closure and re-refined."""
+    rng = np.random.default_rng(seed=7)
+    target = Target(rng, (48, 80, 80), margin_um=25.0)
+    strips = calibration_strips(x=0.0, y=0.0, z=0.0, volume_um=72.0, shift_um=8.0)
+    origin = strips["origin"]
+    volumes = [
+        CameraVolume(
+            label,
+            target.volume(np.array([strip.x_start - origin.x_start, strip.y, strip.z])),
+            np.array([strip.x_start - origin.x_start, strip.y, strip.z]),
+        )
+        for label, strip in strips.items()
+    ]
+
+    real_register = sc.register_volumes
+    corrupted = False
+
+    def flaky_register(a, b, coarse_a, coarse_b, factors, *, initial_shift=None, **kwargs):
+        nonlocal corrupted
+        # Corrupt the first unseeded registration of pair (0, 2) = (origin, z) with a bogus shift.
+        if initial_shift is None and not corrupted and a is volumes[0].frames and b is volumes[2].frames:
+            corrupted = True
+            return sc.Registration(np.array([-15.0, 25.0, 40.0]), np.array([1.0, 1.0, 1.0]), 3, 20.0)
+        return real_register(a, b, coarse_a, coarse_b, factors, initial_shift=initial_shift, **kwargs)
+
+    monkeypatch.setattr(sc, "register_volumes", flaky_register)
+    result = calibrate_camera(volumes, coarse_size=24, block_shape=(16, 24, 24), encoder_frame_pitch_um=FRAME_PITCH_UM)
+
+    assert corrupted
+    oz = next(p for p in result.pairs if (p["a"], p["b"]) == ("origin", "z"))
+    assert oz.get("recovered") is True
+    assert not oz.get("excluded")
+    assert result.solution.camera_to_stage == pytest.approx(camera_to_stage(), abs=0.01)
+    assert np.abs(result.solution.residual_um).max() < 0.15

@@ -163,9 +163,25 @@ class CalibratedPixelSize(FrozenModel):
         ..., gt=0, allow_inf_nan=False, description="Measured sample-space size of one sensor column (µm)"
     )
     calibration_id: str | None = Field(default=None, description="ID of the calibration record this came from")
+    sha256: str | None = Field(default=None, description="SHA-256 hex digest of the accepted calibration JSON file")
+    sensor_to_stage: list[list[float]] | None = Field(
+        default=None,
+        description="3x2 calibrated sensor (row, column) to stage (x, y, z) matrix in µm per sensor pixel",
+    )
     accepted_at: str | None = Field(default=None, description="UTC ISO-8601 timestamp when accepted")
     o3: str | None = Field(default=None, description="Installed O3 objective ID when the calibration was accepted")
     tube_lens: str | None = Field(default=None, description="Installed tube lens ID when the calibration was accepted")
+
+    @field_validator("sensor_to_stage")
+    @classmethod
+    def _validate_sensor_to_stage(cls, value: list[list[float]] | None) -> list[list[float]] | None:
+        if value is None:
+            return None
+        if len(value) != 3 or any(len(row) != 2 for row in value):
+            raise ValueError("sensor_to_stage must be a 3x2 matrix")
+        if any(not math.isfinite(entry) for row in value for entry in row):
+            raise ValueError("sensor_to_stage entries must be finite")
+        return value
 
 
 class DetectionAssembly(OpticalAssembly):

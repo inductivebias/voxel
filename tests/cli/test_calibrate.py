@@ -192,7 +192,20 @@ def test_calibrate_stage_command_writes_the_matrices_and_report_named_by_when_th
     assert np.array(camera["camera_to_stage"]) == pytest.approx(np.array(_CAMERA_TO_STAGE), abs=0.005), (
         "um per frame and per sensor pixel, from the reported positions"
     )
+    assert np.array(camera["sensor_to_stage"]).shape == (3, 2)
+    assert np.array(camera["sensor_to_stage"]) == pytest.approx(np.array(_CAMERA_TO_STAGE)[:, 1:3], abs=0.005)
+    assert np.array(camera["camera_to_stage"])[:, 0] == pytest.approx([2.0, 0.0, 0.0], abs=1e-9), (
+        "frame axis pinned identically to the encoder line"
+    )
     assert np.array(camera["stage_to_camera"]) @ np.array(camera["camera_to_stage"]) == pytest.approx(np.eye(3))
+    assert camera["timing_model"]["line_time_s"] == 0.0
+    assert camera["timing_model"]["line_time_source"] == "default_zero"
+    assert camera["timing_model"]["rolling_shutter_compensated"] is False
+    assert camera["frame_step_check"]["encoder_um"] == pytest.approx(2.0)
+    assert camera["frame_step_check"]["image_implied_um"] == pytest.approx(2.0, abs=0.02)
+    assert camera["uncertainty"] is not None
+    assert np.array(camera["uncertainty"]["sensor_to_stage_se"]).shape == (3, 2)
+    assert all("block_shifts" in pair for pair in camera["pairs"])
     assert camera["geometry"]["sensor_pixel_um"] == pytest.approx({"row": 0.5, "column": 0.5}, abs=0.005)
     assert camera["nominal"] == {
         "encoder_frame_pitch_um": pytest.approx(2.0),
@@ -209,6 +222,8 @@ def test_calibrate_stage_command_writes_the_matrices_and_report_named_by_when_th
     assert "cam_a: 2.00" in stdout.getvalue()
     report = (tmp_path / "stage-camera-20261230-153012.html").read_text()
     assert "origin → origin_repeat" in report
+    assert "pinned to encoder" in report
+    assert "Timing:" in report
     assert report.count("data:image/png") == 5 + 6 + 10 * 6, (
         "a picture of every strip, all-strips expected/calculated composites, and every pair overlaid along three axes"
     )

@@ -710,7 +710,9 @@
     const spacingUm = 1;
     const task = await target.addStageCameraTask({
       volume_um: 500,
-      shift_um: 100,
+      shift_x_um: 100,
+      shift_y_um: 220,
+      shift_z_um: 90,
       spacing_um: spacingUm,
       dwell_time_ms: target.recommendedFreeRunDwellMs([currentProfile], spacingUm, 'x')
     });

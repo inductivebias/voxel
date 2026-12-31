@@ -27,6 +27,7 @@ from vxl.instrument.stage_camera import (
     CameraCalibration,
     CameraVolume,
     PairPictures,
+    TimingModel,
     as_json,
     calibrate_camera,
     describe,
@@ -183,6 +184,72 @@ def _frame_positions(scan: FreeRunPass, camera: CameraEvents) -> np.ndarray:
     return np.interp(middle, times, positions, left=np.nan, right=np.nan)
 
 
+def _sensor_geometry(record: Mapping[str, Any] | None) -> tuple[tuple[int, int] | None, tuple[int, int]]:
+    """Whole-sensor ``(rows, cols)`` and ROI ``offset_yx`` from ``acquisition.json``, if present."""
+    if record is None:
+        return None, (0, 0)
+    cam = _mapping(record.get("camera"))
+    shape = cam.get("sensor_shape_yx")
+    sensor_shape = (
+        (int(shape[0]), int(shape[1]))
+        if isinstance(shape, Sequence) and len(shape) == 2 and all(isinstance(v, int | float) for v in shape)
+        else None
+    )
+    region = next((step for step in record.get("steps") or [] if _mapping(step).get("kind") == "sensor_region"), None)
+    raw_offset = _mapping(region).get("offset_yx")
+    offset = (
+        (int(raw_offset[0]), int(raw_offset[1]))
+        if isinstance(raw_offset, Sequence)
+        and len(raw_offset) == 2
+        and all(isinstance(v, int | float) for v in raw_offset)
+        else (0, 0)
+    )
+    return sensor_shape, offset
+
+
+def _timing_model(
+    scan: FreeRunPass,
+    camera_id: str,
+    binning_row: int,
+    record: Mapping[str, Any] | None,
+) -> TimingModel:
+    """Build the explicit row/exposure timing model assumed by the calibration solve."""
+    events = scan.cameras[camera_id]
+    cam_entry = _mapping(_mapping(scan.free_run.get("cameras")).get(camera_id))
+    cal = _mapping(cam_entry.get("calibration"))
+    sources = _mapping(cal.get("sources"))
+    fallback_source = str(cal.get("source") or events.calibration_source or "nominal")
+
+    # Prefer sensor-row line_time_s from acquisition.json camera_mode step when reported; else unbin stored line_time_s.
+    cam_mode = (
+        next((step for step in record.get("steps") or [] if _mapping(step).get("kind") == "camera_mode"), None)
+        if record is not None
+        else None
+    )
+    raw_mode_line = _mapping(cam_mode).get("line_time_s")
+    if isinstance(raw_mode_line, int | float) and raw_mode_line > 0:
+        line_time_s = float(raw_mode_line)
+        line_time_source = str(sources.get("line_time_s") or "reported")
+    else:
+        line_time_s = float(events.line_time_s) / max(1, binning_row)
+        line_time_source = str(sources.get("line_time_s") or fallback_source)
+    if line_time_s == 0.0 and line_time_source in ("nominal", ""):
+        line_time_source = "default_zero"
+
+    raw_speed = scan.free_run.get("stage_speed_um_s")
+    stage_speed = float(raw_speed) if isinstance(raw_speed, int | float) else None
+    return TimingModel(
+        line_time_s=line_time_s,
+        line_time_source=line_time_source,
+        readout_order=events.readout_order,
+        readout_order_source=str(sources.get("readout_order") or fallback_source),
+        delta_s=float(events.delta_s),
+        delta_s_source=str(sources.get("delta_s") or fallback_source),
+        stage_speed_um_s=stage_speed,
+        rolling_shutter_compensated=line_time_s > 0.0 and stage_speed is not None,
+    )
+
+
 # Told of each registered pair: the camera, its channel, the two strips' labels and the pair's pictures.
 OnPair = Callable[[str, str, str, str, PairPictures], None]
 
@@ -246,9 +313,12 @@ def _calibrate_camera(
             f"{camera_id}: no acquisition record in its datasets, so stored pixels are taken as sensor pixels"
         )
     channel = strips[0].scan.cameras[camera_id].channel
-    encoder_pitch = abs(float(np.mean([entry["frame_pitch_um"] for entry in entries])))
+    signed_encoder_pitch = float(np.mean([entry["frame_pitch_um"] for entry in entries]))
+    encoder_pitch = abs(signed_encoder_pitch)
     sheet_angle = float(nominal_angle) if isinstance(nominal_angle, int | float) else None
     scan_axis = strips[0].scan.scan_axis
+    sensor_shape_yx, sensor_offset_yx = _sensor_geometry(record)
+    timing = _timing_model(strips[0].scan, camera_id, binning[0], record)
     logger.info("Stage-to-camera calibration: reading and registering %d strips of %s", len(volumes), camera_id)
     result = calibrate_camera(
         volumes,
@@ -261,17 +331,52 @@ def _calibrate_camera(
             sheet_angle_deg=sheet_angle,
             scan_axis=scan_axis,
         ),
+        encoder_frame_pitch_um=signed_encoder_pitch,
+        scan_axis=scan_axis,
+        timing_model=timing,
+        sensor_shape_yx=sensor_shape_yx,
+        sensor_offset_yx=sensor_offset_yx,
         **registration,
     )
     solution = result.solution
     for pair in result.pairs:
+        if pair.get("excluded"):
+            warnings.append(
+                f"{camera_id}: {pair['a']} → {pair['b']} failed cycle-consistency and was excluded from the fit"
+            )
+        elif pair.get("recovered"):
+            warnings.append(
+                f"{camera_id}: {pair['a']} → {pair['b']} hit a false coarse peak and was re-refined from loop closure"
+            )
         if not pair["blocks"]:
             warnings.append(f"{camera_id}: {pair['a']} → {pair['b']} rests on the binned strips alone; no block agreed")
     lengths = np.linalg.norm(solution.residual_um, axis=1)
+    rms_um = float(np.sqrt(np.mean(lengths**2)))
+    if rms_um > 5.0:
+        warnings.append(f"{camera_id}: high fit residual ({rms_um:.2f} um RMS); inspect pair overlays before accepting")
     repeat = next(
         (pair for pair in result.pairs if (pair["a"], pair["b"]) == (STRIP_LABELS[0], STRIP_LABELS[-1])), None
     )
     events = strips[0].scan.cameras[camera_id]
+    uncertainty = (
+        {
+            "camera_to_stage_se": solution.camera_to_stage_se,
+            "sensor_to_stage_se": solution.sensor_to_stage_se,
+            "sensor_pixel_se_um": (
+                None
+                if solution.pixel_size_se_um is None
+                else {"row": solution.pixel_size_se_um[0], "column": solution.pixel_size_se_um[1]}
+            ),
+            "sheet_angle_se_deg": solution.sheet_angle_se_deg,
+        }
+        if solution.camera_to_stage_se is not None
+        else None
+    )
+    frame_step_check = {
+        "encoder_um": encoder_pitch,
+        "image_implied_um": solution.frame_step_check_um,
+        "diff_pct": solution.frame_step_diff_pct,
+    }
     return (
         {
             "channel": events.channel,
@@ -280,13 +385,18 @@ def _calibrate_camera(
             if record is None
             else next((step for step in record.get("steps") or [] if step.get("kind") == "sensor_region"), None),
             "stored_binning_yx": list(binning),
-            "line_time_s": events.line_time_s,
-            "readout_order": events.readout_order,
+            "line_time_s": timing.line_time_s,
+            "readout_order": timing.readout_order,
+            "timing_model": timing.as_dict(),
             "camera_to_stage": solution.camera_to_stage,
+            "sensor_to_stage": solution.sensor_to_stage,
             "stage_to_camera": solution.stage_to_camera,
+            "uncertainty": uncertainty,
+            "frame_step_check": frame_step_check,
+            "keystone": None if result.keystone is None else result.keystone.as_dict(),
             "geometry": describe(solution.camera_to_stage, scan_axis=strips[0].scan.scan_axis),
             "nominal": {
-                "encoder_frame_pitch_um": abs(float(np.mean([entry["frame_pitch_um"] for entry in entries]))),
+                "encoder_frame_pitch_um": encoder_pitch,
                 "sensor_pixel_um": {"row": pixels[0][0], "column": pixels[0][1]},
                 "sheet_angle_deg": nominal_angle if isinstance(nominal_angle, int | float) else None,
             },
@@ -309,7 +419,7 @@ def calibrate_run(
     task: str | None = None,
     coarse_size: int = 160,
     block_shape: tuple[int, int, int] = (64, 256, 256),
-    max_blocks: int = 12,
+    max_blocks: int = 24,
     cache_gb: float = 8.0,
     on_pair: OnPair | None = None,
 ) -> CalibrationFiles:

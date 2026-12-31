@@ -39,20 +39,38 @@ class Volume(Protocol):
     def __getitem__(self, key: tuple[slice, ...], /) -> np.ndarray: ...
 
 
-def calibration_strips(*, x: float, y: float, z: float, volume_um: float, shift_um: float) -> dict[str, ScanStrip]:
+def calibration_strips(
+    *,
+    x: float,
+    y: float,
+    z: float,
+    volume_um: float = 500.0,
+    shift_um: float | None = None,
+    shift_x_um: float = 100.0,
+    shift_y_um: float = 220.0,
+    shift_z_um: float = 90.0,
+) -> dict[str, ScanStrip]:
     """Plan the calibration's X strips around the target at ``(x, y, z)``, by label, in acquisition order.
 
-    The first strip is centred on the target. One strip is shifted by ``shift_um`` along each stage axis,
-    each from that first strip, and the last repeats the first so drift over the calibration is measured.
+    The first strip is centred on the target (``x ± volume_um / 2``). One strip is shifted along each stage
+    axis from that first strip, and the last repeats the first so drift over the calibration is measured.
+    Passing ``shift_um`` sets all three axes to that shift; otherwise ``shift_x_um``, ``shift_y_um``, and
+    ``shift_z_um`` apply independently.
     """
-    if not 0 < shift_um < volume_um:
-        raise ValueError(f"shift ({shift_um:g} um) must be positive and smaller than the volume ({volume_um:g} um)")
+    dx = shift_um if shift_um is not None else shift_x_um
+    dy = shift_um if shift_um is not None else shift_y_um
+    dz = shift_um if shift_um is not None else shift_z_um
+    if not (0 < dx < volume_um and dy > 0 and dz > 0):
+        raise ValueError(
+            f"shifts ({dx:g}, {dy:g}, {dz:g} um) must be positive and "
+            f"X shift smaller than the volume ({volume_um:g} um)"
+        )
     start = x - volume_um / 2
 
-    def strip(dx: float = 0.0, dy: float = 0.0, dz: float = 0.0) -> ScanStrip:
-        return ScanStrip(y=y + dy, z=z + dz, x_start=start + dx, x_end=start + dx + volume_um)
+    def strip(sx: float = 0.0, sy: float = 0.0, sz: float = 0.0) -> ScanStrip:
+        return ScanStrip(y=y + sy, z=z + sz, x_start=start + sx, x_end=start + sx + volume_um)
 
-    strips = (strip(), strip(dy=shift_um), strip(dz=shift_um), strip(dx=shift_um), strip())
+    strips = (strip(), strip(sy=dy), strip(sz=dz), strip(sx=dx), strip())
     return dict(zip(STRIP_LABELS, strips, strict=True))
 
 
@@ -235,18 +253,69 @@ def _overlap(a_shape: Sequence[int], b_shape: Sequence[int], shift: np.ndarray) 
 
 
 @dataclass(frozen=True)
+class BlockShift:
+    """One full-resolution block's centre in volume ``a`` and its measured shift in ``b`` (stored voxels)."""
+
+    center: np.ndarray
+    shift: np.ndarray
+
+
+@dataclass(frozen=True)
 class Registration:
     """How far one volume's content is shifted from another's, in stored voxels along (frame, row, column).
 
     ``scatter`` is the spread of the full-resolution blocks' answers about their median, and ``blocks`` how
     many agreed; with no blocks the shift is the binned volumes' estimate alone and ``scatter`` is NaN.
     ``peak`` is the binned volumes' correlation peak, in units of the correlation surface's spread.
+    ``block_shifts`` keeps every surviving block's centre and shift for spatial field/keystone fitting.
     """
 
     shift: np.ndarray
     scatter: np.ndarray
     blocks: int
     peak: float
+    block_shifts: tuple[BlockShift, ...] = ()
+
+
+def _select_stratified_corners(
+    corners: Sequence[np.ndarray],
+    low: np.ndarray,
+    high: np.ndarray,
+    block: np.ndarray,
+    structure: Callable[[np.ndarray], float],
+    max_blocks: int,
+) -> list[np.ndarray]:
+    """Spread block selection across the sensor (row, col) field, picking the highest-variance block per cell."""
+    if len(corners) <= max_blocks:
+        return sorted(corners, key=structure, reverse=True)
+    # Partition sensor (row, col) into a balanced grid targeting ~max_blocks cells so corners & edges are covered.
+    span_r = max(1.0, float(high[1] - low[1]))
+    span_c = max(1.0, float(high[2] - low[2]))
+    n_r = max(1, min(int(max(1, (high[1] - low[1]) // block[1])), round(math.sqrt(max_blocks * span_r / span_c))))
+    n_c = max(1, min(int(max(1, (high[2] - low[2]) // block[2])), max(1, max_blocks // n_r)))
+    cells: dict[tuple[int, int], list[tuple[float, np.ndarray]]] = {}
+    for corner in corners:
+        center = corner + block / 2.0
+        ir = min(n_r - 1, max(0, int((center[1] - low[1]) / span_r * n_r)))
+        ic = min(n_c - 1, max(0, int((center[2] - low[2]) / span_c * n_c)))
+        cells.setdefault((ir, ic), []).append((structure(corner), corner))
+    for entries in cells.values():
+        entries.sort(key=lambda item: item[0], reverse=True)
+    chosen: list[np.ndarray] = []
+    # Round-robin across spatial cells: best block in every cell first, then second-best if budget remains.
+    tier = 0
+    while len(chosen) < max_blocks:
+        added = False
+        for key in sorted(cells):
+            if tier < len(cells[key]):
+                chosen.append(cells[key][tier][1])
+                added = True
+                if len(chosen) >= max_blocks:
+                    break
+        if not added:
+            break
+        tier += 1
+    return chosen
 
 
 def register_volumes(
@@ -257,27 +326,24 @@ def register_volumes(
     factors: Sequence[int],
     *,
     block_shape: tuple[int, int, int] = (64, 256, 256),
-    max_blocks: int = 12,
+    max_blocks: int = 24,
     max_residual: float = 4.0,
+    initial_shift: np.ndarray | None = None,
 ) -> Registration:
     """Find how far ``b``'s content is shifted from ``a``'s.
 
-    The binned volumes are correlated whole and then over their overlap for a first estimate, which
-    full-resolution blocks from the most structured parts of the overlap then refine.
-
-    Args:
-        a: The reference volume.
-        b: The volume holding the same target, moved.
-        coarse_a: ``a`` as `bin_volumes` binned it.
-        coarse_b: ``b`` binned with it.
-        factors: The bin factor along each axis.
-        block_shape: Shape of each full-resolution block; clipped to the overlap.
-        max_blocks: Most blocks correlated.
-        max_residual: A block whose answer differs from the first estimate by more than this many binned
-            voxels on any axis has locked on to something else and is dropped.
+    The binned volumes are correlated whole and then over their overlap for a first estimate (unless
+    ``initial_shift`` in stored voxels is supplied, e.g. from cycle-closure recovery), which full-resolution
+    blocks spread across the overlap then refine.
     """
     scale = np.asarray(factors)
-    coarse_shift, peak = phase_correlation(coarse_a, coarse_b)
+    if initial_shift is None:
+        # Heavier coarse low-pass damps high-frequency keystone decoherence on full-field volumes without
+        # starving tiny coarse boxes of frequency bins.
+        coarse_smoothing = 2.0 if min(coarse_a.shape) >= 64 else 1.0
+        coarse_shift, peak = phase_correlation(coarse_a, coarse_b, smoothing=coarse_smoothing)
+    else:
+        coarse_shift, peak = np.asarray(initial_shift, dtype=np.float64) / scale, float("nan")
     low, high = _overlap(coarse_a.shape, coarse_b.shape, coarse_shift)
     if np.all(high - low >= 8):
         settled = _converged_shift(coarse_a, coarse_b, low, high - low, coarse_shift)
@@ -286,7 +352,7 @@ def register_volumes(
 
     low, high = _overlap(a.shape[-3:], b.shape[-3:], first)
     block = np.minimum(block_shape, high - low)
-    estimates: list[np.ndarray] = []
+    block_shifts: list[BlockShift] = []
     if np.all(block >= 8):
         corners = [low + np.array(index) * block for index in np.ndindex(*((high - low) // block))]
 
@@ -296,16 +362,23 @@ def register_volumes(
             )
             return float(coarse_a[window].var())
 
+        selected = _select_stratified_corners(corners, low, high, block, structure, max_blocks)
         block_correlator = _Correlator(tuple(int(size) for size in block))
-        for corner in sorted(corners, key=structure, reverse=True)[:max_blocks]:
+        for corner in selected:
             found = _converged_shift(a, b, corner, block, first, correlator=block_correlator)
             if found is not None and np.all(np.abs(found - first) <= max_residual * scale):
-                estimates.append(found)
-    if not estimates:
+                block_shifts.append(BlockShift(center=corner + block / 2.0, shift=found))
+    if not block_shifts:
         return Registration(first, np.full(3, np.nan), 0, peak)
-    stack = np.stack(estimates)
+    stack = np.stack([item.shift for item in block_shifts])
     shift = np.median(stack, axis=0)
-    return Registration(shift, 1.4826 * np.median(np.abs(stack - shift), axis=0), len(estimates), peak)
+    return Registration(
+        shift,
+        1.4826 * np.median(np.abs(stack - shift), axis=0),
+        len(block_shifts),
+        peak,
+        tuple(block_shifts),
+    )
 
 
 @dataclass(frozen=True)
@@ -332,44 +405,417 @@ def frame_line(frames: np.ndarray, positions_um: np.ndarray) -> FrameLine:
 
 
 @dataclass(frozen=True)
+class TimingModel:
+    """Row- and frame-timing assumptions used when solving a calibration (``line_time_s`` per sensor row)."""
+
+    line_time_s: float = 0.0
+    line_time_source: str = "default_zero"
+    readout_order: str = "top_down"
+    readout_order_source: str = "nominal"
+    delta_s: float = 0.0
+    delta_s_source: str = "nominal"
+    stage_speed_um_s: float | None = None
+    rolling_shutter_compensated: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "line_time_s": self.line_time_s,
+            "line_time_source": self.line_time_source,
+            "readout_order": self.readout_order,
+            "readout_order_source": self.readout_order_source,
+            "delta_s": self.delta_s,
+            "delta_s_source": self.delta_s_source,
+            "stage_speed_um_s": self.stage_speed_um_s,
+            "rolling_shutter_compensated": self.rolling_shutter_compensated,
+        }
+
+
+def row_delay_s(row: float, sensor_rows: int, line_time_s: float, readout_order: str) -> float:
+    """Rolling-shutter readout delay (seconds) of whole-sensor ``row`` relative to frame start."""
+    if line_time_s <= 0.0 or sensor_rows <= 0:
+        return 0.0
+    if readout_order == "bottom_up":
+        return (sensor_rows - 1 - row) * line_time_s
+    if readout_order == "center_out":
+        return abs(row - (sensor_rows - 1) / 2.0) * line_time_s
+    return row * line_time_s
+
+
+@dataclass(frozen=True)
 class Solution:
-    """One camera's matrices and how well each registered pair fits them.
+    """One camera's matrices, uncertainties, and how well each registered pair fits them.
 
     ``camera_to_stage`` has a column per camera axis (frame, sensor row, sensor column) giving the stage-space
-    step in um, along (x, y, z), of one step on that axis; ``stage_to_camera`` is its inverse. The residuals
-    are each pair's measured image shift less the shift the matrices predict, in camera units and in um.
+    step in um, along (x, y, z), of one step on that axis; ``stage_to_camera`` is its inverse. When solved
+    with the encoder frame step pinned, column 0 of ``camera_to_stage`` equals the encoder step identically,
+    ``sensor_to_stage`` holds the six fitted sensor numbers (3x2), and ``frame_step_check_um`` holds the
+    unconstrained image-implied frame step as a cross-check.
     """
 
     camera_to_stage: np.ndarray
     stage_to_camera: np.ndarray
     residual_camera: np.ndarray
     residual_um: np.ndarray
+    camera_to_stage_se: np.ndarray | None = None
+    pixel_size_se_um: tuple[float, float] | None = None
+    sheet_angle_se_deg: float | None = None
+    frame_step_check_um: float | None = None
+    frame_step_diff_pct: float | None = None
+
+    @property
+    def sensor_to_stage(self) -> np.ndarray:
+        """The 3x2 optics affine mapping (sensor_row, sensor_column) to stage (x, y, z) in um."""
+        return self.camera_to_stage[:, 1:3]
+
+    @property
+    def sensor_to_stage_se(self) -> np.ndarray | None:
+        return None if self.camera_to_stage_se is None else self.camera_to_stage_se[:, 1:3]
 
 
-def solve(stage_shifts_um: np.ndarray, camera_shifts: np.ndarray) -> Solution:
-    """Solve for the matrices from pairs of volumes.
+def _propagate_uncertainty(
+    camera_to_stage: np.ndarray,
+    stage_to_camera_cov: np.ndarray,
+    *,
+    scan_axis: str = "x",
+) -> tuple[np.ndarray, tuple[float, float], float]:
+    """First-order uncertainty propagation from ``stage_to_camera`` covariance to ``camera_to_stage`` & geometry.
 
-    Args:
-        stage_shifts_um: ``(pairs, 3)`` second volume's start position less the first's, along (x, y, z).
-        camera_shifts: ``(pairs, 3)`` how far the second volume's content is shifted from the first's, along
-            (frame, sensor row, sensor column).
+    ``stage_to_camera_cov`` has shape ``(3, 3, 3)``: for each row ``i`` of ``stage_to_camera``, the ``(3, 3)``
+    covariance matrix of ``stage_to_camera[i, :]`` (with 0 variance on pinned entries).
+    """
+    m = camera_to_stage
+    # dM = -M @ dS @ M => dM[r, c] = -sum_i sum_j M[r, i] * M[j, c] * dS[i, j].
+    # Since rows i of S are independent fits, Var(M[r, c]) = sum_i M[r, i]^2 * (M[:, c]^T @ Cov(S[i, :]) @ M[:, c]).
+    var_m = np.zeros((3, 3), dtype=np.float64)
+    for i in range(3):
+        cov_i = stage_to_camera_cov[i]
+        for c in range(3):
+            v = m[:, c]
+            q = float(v @ cov_i @ v)
+            var_m[:, c] += (m[:, i] ** 2) * max(q, 0.0)
+    se_m = np.sqrt(var_m)
 
-    Raises:
-        ValueError: The stage shifts do not span all three axes, or the images did not shift with them.
+    # Pixel size SE: |col_k| = norm(m[:, k]), d|col_k|/dm[:, k] = unit_k.
+    px_se = []
+    for k in (1, 2):
+        step = float(np.linalg.norm(m[:, k]))
+        u = m[:, k] / max(step, 1e-12)
+        var_step = 0.0
+        for i in range(3):
+            coeff = float(u @ m[:, i])
+            v = m[:, k]
+            var_step += (coeff**2) * max(float(v @ stage_to_camera_cov[i] @ v), 0.0)
+        px_se.append(math.sqrt(max(var_step, 0.0)))
+
+    # Sheet angle SE via finite-difference Jacobian over the 6 sensor entries of S.
+    eps = 1e-7
+    base_angle = describe(m, scan_axis=scan_axis)["sheet_angle_deg"]
+    s_mat = np.linalg.inv(m)
+    var_angle = 0.0
+    for i in range(3):
+        grad_i = np.zeros(3, dtype=np.float64)
+        for j in range(3):
+            if stage_to_camera_cov[i, j, j] <= 0.0:
+                continue
+            s_pert = s_mat.copy()
+            s_pert[i, j] += eps
+            grad_i[j] = (describe(np.linalg.inv(s_pert), scan_axis=scan_axis)["sheet_angle_deg"] - base_angle) / eps
+        var_angle += max(float(grad_i @ stage_to_camera_cov[i] @ grad_i), 0.0)
+    return se_m, (px_se[0], px_se[1]), math.sqrt(max(var_angle, 0.0))
+
+
+def solve(
+    stage_shifts_um: np.ndarray,
+    camera_shifts: np.ndarray,
+    *,
+    encoder_frame_pitch_um: float | None = None,
+    scan_axis: str = "x",
+) -> Solution:
+    """Solve for the matrices and uncertainties from pairs of volumes.
+
+    When ``encoder_frame_pitch_um`` is supplied (signed um/frame along ``scan_axis``), the frame column of
+    ``camera_to_stage`` is pinned identically to the encoder and only the six sensor entries are fitted, while
+    the unconstrained 3x3 frame step is reported in ``frame_step_check_um`` as a cross-check.
     """
     spread = np.linalg.svd(stage_shifts_um, compute_uv=False)
     if spread.size < 3 or spread[-1] < _MIN_SHIFT_SPREAD * spread[0]:
         raise ValueError("the stage shifts do not span all three stage axes")
-    # A point fixed in the sample satisfies start + camera_to_stage @ q = constant in every volume, so the
-    # image moves by -stage_to_camera @ (stage shift). The registration errors are in the image shifts.
-    moved_per_um = np.linalg.lstsq(stage_shifts_um, camera_shifts, rcond=None)[0].T
-    stage_to_camera = -moved_per_um
-    moved = np.linalg.svd(moved_per_um, compute_uv=False)
+
+    # Unconstrained 3x3 fit (used directly when no encoder pitch is given, and as a cross-check when pinned).
+    unconstrained_moved = np.linalg.lstsq(stage_shifts_um, camera_shifts, rcond=None)[0].T
+    moved = np.linalg.svd(unconstrained_moved, compute_uv=False)
     if moved[-1] < _MIN_SHIFT_SPREAD * moved[0] or moved[0] == 0:
         raise ValueError("the images did not shift with the stage along all three axes; is the target in view?")
+    unconstrained_c2s = np.linalg.inv(-unconstrained_moved)
+    unconstrained_pitch = float(np.linalg.norm(unconstrained_c2s[:, 0]))
+
+    n_obs = stage_shifts_um.shape[0]
+    cov_s = np.zeros((3, 3, 3), dtype=np.float64)
+
+    if encoder_frame_pitch_um is not None and math.isfinite(encoder_frame_pitch_um) and abs(encoder_frame_pitch_um) > 0:
+        scan_idx = STAGE_AXES.index(scan_axis)
+        other_idx = [idx for idx in range(3) if idx != scan_idx]
+        # Pinning column 0 of camera_to_stage to encoder_frame_pitch_um * e_scan fixes column scan_idx of
+        # stage_to_camera to (1 / encoder_frame_pitch_um, 0, 0), leaving 6 linear unknowns in the other 2 columns.
+        stage_to_camera = np.zeros((3, 3), dtype=np.float64)
+        stage_to_camera[0, scan_idx] = 1.0 / encoder_frame_pitch_um
+        target = camera_shifts.astype(np.float64).copy()
+        target[:, 0] += stage_shifts_um[:, scan_idx] / encoder_frame_pitch_um
+        x_other = stage_shifts_um[:, other_idx]
+        fitted = np.linalg.lstsq(x_other, target, rcond=None)[0].T  # (3, 2) = -stage_to_camera[:, other_idx]
+        stage_to_camera[:, other_idx] = -fitted
+        camera_to_stage = np.linalg.inv(stage_to_camera)
+        residual = camera_shifts + stage_shifts_um @ stage_to_camera.T
+        dof = max(1, n_obs - 2)
+        xtx_inv = np.linalg.pinv(x_other.T @ x_other)
+        for i in range(3):
+            var_i = float(np.sum(residual[:, i] ** 2)) / dof
+            sub_cov = xtx_inv * var_i
+            for a_i, col_a in enumerate(other_idx):
+                for b_i, col_b in enumerate(other_idx):
+                    cov_s[i, col_a, col_b] = sub_cov[a_i, b_i]
+        se_m, px_se, angle_se = _propagate_uncertainty(camera_to_stage, cov_s, scan_axis=scan_axis)
+        diff_pct = (unconstrained_pitch - abs(encoder_frame_pitch_um)) / abs(encoder_frame_pitch_um) * 100.0
+        return Solution(
+            camera_to_stage,
+            stage_to_camera,
+            residual,
+            residual @ camera_to_stage.T,
+            camera_to_stage_se=se_m,
+            pixel_size_se_um=px_se,
+            sheet_angle_se_deg=angle_se,
+            frame_step_check_um=unconstrained_pitch,
+            frame_step_diff_pct=float(diff_pct),
+        )
+
+    stage_to_camera = -unconstrained_moved
+    camera_to_stage = unconstrained_c2s
+    residual = camera_shifts - stage_shifts_um @ unconstrained_moved.T
+    dof = max(1, n_obs - 3)
+    xtx_inv = np.linalg.pinv(stage_shifts_um.T @ stage_shifts_um)
+    for i in range(3):
+        cov_s[i] = xtx_inv * (float(np.sum(residual[:, i] ** 2)) / dof)
+    se_m, px_se, angle_se = _propagate_uncertainty(camera_to_stage, cov_s, scan_axis=scan_axis)
+    return Solution(
+        camera_to_stage,
+        stage_to_camera,
+        residual,
+        residual @ camera_to_stage.T,
+        camera_to_stage_se=se_m,
+        pixel_size_se_um=px_se,
+        sheet_angle_se_deg=angle_se,
+        frame_step_check_um=unconstrained_pitch,
+    )
+
+
+@dataclass(frozen=True)
+class KeystoneModel:
+    """Quadratic sensor-plane keystone displacement field solved jointly with the encoder-pinned optics affine.
+
+    For whole-sensor coordinates ``(r, c)`` with ``u = (r - center_row) / scale_row`` and
+    ``v = (c - center_col) / scale_col``, the keystone-corrected sensor coordinate is::
+
+        r' = r + row_coeffs[0]*u^2 + row_coeffs[1]*u*v + row_coeffs[2]*v^2
+        c' = c + col_coeffs[0]*u^2 + col_coeffs[1]*u*v + col_coeffs[2]*v^2
+
+    where ``row_coeffs = (k_rr, k_rc, k_cc)`` and ``col_coeffs = (m_rr, m_rc, m_cc)`` are in whole-sensor pixels.
+    """
+
+    center_yx_px: tuple[float, float]
+    scale_yx_px: tuple[float, float]
+    sensor_shape_yx: tuple[int, int]
+    row_coeffs_px: np.ndarray
+    col_coeffs_px: np.ndarray
+    row_coeffs_se_px: np.ndarray
+    col_coeffs_se_px: np.ndarray
+    joint_sensor_to_stage: np.ndarray
+    joint_sensor_to_stage_se: np.ndarray
+    blocks_used: int
+    rms_without_keystone_px: tuple[float, float]
+    rms_with_keystone_px: tuple[float, float]
+    rms_without_keystone_um: float
+    rms_with_keystone_um: float
+    corner_max_displacement_px: float
+    grid_shape_yx: tuple[int, int]
+    grid_spacing_yx_px: tuple[float, float]
+    grid_max_interpolation_error_px: float
+    displacement_grid_yx_px: np.ndarray  # (grid_r, grid_c, 2): [dr, dc] in whole-sensor pixels
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "model": "quadratic_sensor_plane",
+            "convention": "corrected_yx = observed_yx + displacement_yx",
+            "units": "whole_sensor_pixels",
+            "center_yx_px": list(self.center_yx_px),
+            "scale_yx_px": list(self.scale_yx_px),
+            "sensor_shape_yx": list(self.sensor_shape_yx),
+            "terms": ["u^2", "u*v", "v^2"],
+            "row_coeffs_px": self.row_coeffs_px,
+            "col_coeffs_px": self.col_coeffs_px,
+            "row_coeffs_se_px": self.row_coeffs_se_px,
+            "col_coeffs_se_px": self.col_coeffs_se_px,
+            "joint_sensor_to_stage": self.joint_sensor_to_stage,
+            "joint_sensor_to_stage_se": self.joint_sensor_to_stage_se,
+            "blocks_used": self.blocks_used,
+            "rms_without_keystone_px": {
+                "row": self.rms_without_keystone_px[0],
+                "column": self.rms_without_keystone_px[1],
+            },
+            "rms_with_keystone_px": {
+                "row": self.rms_with_keystone_px[0],
+                "column": self.rms_with_keystone_px[1],
+            },
+            "rms_without_keystone_um": self.rms_without_keystone_um,
+            "rms_with_keystone_um": self.rms_with_keystone_um,
+            "corner_max_displacement_px": self.corner_max_displacement_px,
+            "displacement_grid": {
+                "shape_yx": list(self.grid_shape_yx),
+                "spacing_yx_px": list(self.grid_spacing_yx_px),
+                "max_interpolation_error_px": self.grid_max_interpolation_error_px,
+                "displacement_yx_px": self.displacement_grid_yx_px,
+            },
+        }
+
+
+def _sample_keystone_grid(
+    sensor_shape_yx: tuple[int, int],
+    center_yx: tuple[float, float],
+    scale_yx: tuple[float, float],
+    row_coeffs: np.ndarray,
+    col_coeffs: np.ndarray,
+    grid_size: int,
+) -> tuple[np.ndarray, float, float]:
+    """Sample the quadratic keystone field on a ``grid_size x grid_size`` whole-sensor grid."""
+    grid_r = np.linspace(0.0, float(sensor_shape_yx[0]), grid_size)
+    grid_c = np.linspace(0.0, float(sensor_shape_yx[1]), grid_size)
+    ug = (grid_r[:, None] - center_yx[0]) / scale_yx[0]
+    vg = (grid_c[None, :] - center_yx[1]) / scale_yx[1]
+    dr = row_coeffs[0] * ug**2 + row_coeffs[1] * ug * vg + row_coeffs[2] * vg**2
+    dc = col_coeffs[0] * ug**2 + col_coeffs[1] * ug * vg + col_coeffs[2] * vg**2
+    grid = np.stack([dr, dc], axis=-1).astype(np.float64)
+    # Bilinear interpolation error bound on a quadratic polynomial over cell size (hu, hv).
+    h = 2.0 / max(grid_size - 1, 1)
+    interp_err = max(
+        0.125 * h**2 * (abs(2 * row_coeffs[0]) + abs(2 * row_coeffs[2])) + 0.25 * h**2 * abs(row_coeffs[1]),
+        0.125 * h**2 * (abs(2 * col_coeffs[0]) + abs(2 * col_coeffs[2])) + 0.25 * h**2 * abs(col_coeffs[1]),
+    )
+    corners = np.hypot(grid[[0, 0, -1, -1], [0, -1, 0, -1], 0], grid[[0, 0, -1, -1], [0, -1, 0, -1], 1])
+    return grid, float(interp_err), float(corners.max())
+
+
+def solve_keystone(
+    block_stage_shifts_um: np.ndarray,
+    block_centers_a_yx: np.ndarray,
+    block_shifts_frc: np.ndarray,
+    *,
+    sensor_shape_yx: tuple[int, int],
+    encoder_frame_pitch_um: float,
+    scan_axis: str = "x",
+    grid_size: int = 17,
+) -> KeystoneModel | None:
+    """Jointly fit the encoder-pinned 6-parameter optics affine and quadratic sensor-plane keystone field.
+
+    Returns ``None`` when there are too few blocks or insufficient spatial spread across the sensor.
+    """
+    n_blocks = block_shifts_frc.shape[0]
+    if n_blocks < 12 or sensor_shape_yx[0] <= 0 or sensor_shape_yx[1] <= 0 or abs(encoder_frame_pitch_um) <= 0:
+        return None
+    scan_idx = STAGE_AXES.index(scan_axis)
+    other_idx = [idx for idx in range(3) if idx != scan_idx]
+    center_r, center_c = sensor_shape_yx[0] / 2.0, sensor_shape_yx[1] / 2.0
+    scale_r, scale_c = max(center_r, 1.0), max(center_c, 1.0)
+
+    ua = (block_centers_a_yx[:, 0] - center_r) / scale_r
+    va = (block_centers_a_yx[:, 1] - center_c) / scale_c
+    ub = (block_centers_a_yx[:, 0] + block_shifts_frc[:, 1] - center_r) / scale_r
+    vb = (block_centers_a_yx[:, 1] + block_shifts_frc[:, 2] - center_c) / scale_c
+
+    x_other = block_stage_shifts_um[:, other_idx]
+    q_diff = np.column_stack([ub**2 - ua**2, ub * vb - ua * va, vb**2 - va**2])
+    design = np.column_stack([-x_other, -q_diff])
+
+    def _well_conditioned(mat: np.ndarray) -> bool:
+        svals = np.linalg.svd(mat, compute_uv=False)
+        return svals.size >= 5 and bool(svals[-1] >= 1e-4 * svals[0])
+
+    if not _well_conditioned(design):
+        return None
+
+    p_row = np.linalg.lstsq(design, block_shifts_frc[:, 1], rcond=None)[0]
+    p_col = np.linalg.lstsq(design, block_shifts_frc[:, 2], rcond=None)[0]
+    err = np.hypot(block_shifts_frc[:, 1] - design @ p_row, block_shifts_frc[:, 2] - design @ p_col)
+    mad = 1.4826 * float(np.median(np.abs(err - np.median(err))))
+    inliers = err <= max(4.0 * mad, 3.0)
+    if int(inliers.sum()) >= 12 and not bool(np.all(inliers)):
+        block_stage_shifts_um = block_stage_shifts_um[inliers]
+        block_shifts_frc = block_shifts_frc[inliers]
+        x_other, design, n_blocks = x_other[inliers], design[inliers], int(inliers.sum())
+        if not _well_conditioned(design):
+            return None
+        p_row = np.linalg.lstsq(design, block_shifts_frc[:, 1], rcond=None)[0]
+        p_col = np.linalg.lstsq(design, block_shifts_frc[:, 2], rcond=None)[0]
+
+    frame_target = block_shifts_frc[:, 0] + block_stage_shifts_um[:, scan_idx] / encoder_frame_pitch_um
+    s0_other = -np.linalg.lstsq(x_other, frame_target, rcond=None)[0]
+    res_f = frame_target + x_other @ s0_other
+    res_r_no = block_shifts_frc[:, 1] - x_other @ np.linalg.lstsq(x_other, block_shifts_frc[:, 1], rcond=None)[0]
+    res_c_no = block_shifts_frc[:, 2] - x_other @ np.linalg.lstsq(x_other, block_shifts_frc[:, 2], rcond=None)[0]
+    res_r_yes = block_shifts_frc[:, 1] - design @ p_row
+    res_c_yes = block_shifts_frc[:, 2] - design @ p_col
+
+    stage_to_camera = np.zeros((3, 3), dtype=np.float64)
+    stage_to_camera[0, scan_idx] = 1.0 / encoder_frame_pitch_um
+    stage_to_camera[0, other_idx] = s0_other
+    stage_to_camera[1, other_idx] = p_row[:2]
+    stage_to_camera[2, other_idx] = p_col[:2]
+    if abs(float(np.linalg.det(stage_to_camera))) < 1e-12:
+        return None
     camera_to_stage = np.linalg.inv(stage_to_camera)
-    residual = camera_shifts - stage_shifts_um @ moved_per_um.T
-    return Solution(camera_to_stage, stage_to_camera, residual, residual @ camera_to_stage.T)
+
+    xtx_inv_f = np.linalg.pinv(x_other.T @ x_other)
+    dtd_inv = np.linalg.pinv(design.T @ design)
+    var_f = float(np.sum(res_f**2)) / max(1, n_blocks - 2)
+    var_r = float(np.sum(res_r_yes**2)) / max(1, n_blocks - 5)
+    var_c = float(np.sum(res_c_yes**2)) / max(1, n_blocks - 5)
+    row_se = np.sqrt(np.maximum(np.diag(dtd_inv)[2:] * var_r, 0.0))
+    col_se = np.sqrt(np.maximum(np.diag(dtd_inv)[2:] * var_c, 0.0))
+
+    cov_s = np.zeros((3, 3, 3), dtype=np.float64)
+    for row_i, sub_cov in ((0, xtx_inv_f * var_f), (1, dtd_inv[:2, :2] * var_r), (2, dtd_inv[:2, :2] * var_c)):
+        for a_i, col_a in enumerate(other_idx):
+            for b_i, col_b in enumerate(other_idx):
+                cov_s[row_i, col_a, col_b] = sub_cov[a_i, b_i]
+    se_m, _, _ = _propagate_uncertainty(camera_to_stage, cov_s, scan_axis=scan_axis)
+
+    res_no_um = np.column_stack([res_f, res_r_no, res_c_no]) @ camera_to_stage.T
+    res_yes_um = np.column_stack([res_f, res_r_yes, res_c_yes]) @ camera_to_stage.T
+    grid, interp_err, corner_max = _sample_keystone_grid(
+        sensor_shape_yx, (center_r, center_c), (scale_r, scale_c), p_row[2:], p_col[2:], grid_size
+    )
+    return KeystoneModel(
+        center_yx_px=(center_r, center_c),
+        scale_yx_px=(scale_r, scale_c),
+        sensor_shape_yx=sensor_shape_yx,
+        row_coeffs_px=p_row[2:],
+        col_coeffs_px=p_col[2:],
+        row_coeffs_se_px=row_se,
+        col_coeffs_se_px=col_se,
+        joint_sensor_to_stage=camera_to_stage[:, 1:3],
+        joint_sensor_to_stage_se=se_m[:, 1:3],
+        blocks_used=n_blocks,
+        rms_without_keystone_px=(float(np.sqrt(np.mean(res_r_no**2))), float(np.sqrt(np.mean(res_c_no**2)))),
+        rms_with_keystone_px=(float(np.sqrt(np.mean(res_r_yes**2))), float(np.sqrt(np.mean(res_c_yes**2)))),
+        rms_without_keystone_um=float(np.sqrt(np.mean(np.sum(res_no_um**2, axis=1)))),
+        rms_with_keystone_um=float(np.sqrt(np.mean(np.sum(res_yes_um**2, axis=1)))),
+        corner_max_displacement_px=corner_max,
+        grid_shape_yx=(grid_size, grid_size),
+        grid_spacing_yx_px=(
+            float(sensor_shape_yx[0]) / max(grid_size - 1, 1),
+            float(sensor_shape_yx[1]) / max(grid_size - 1, 1),
+        ),
+        grid_max_interpolation_error_px=interp_err,
+        displacement_grid_yx_px=grid,
+    )
 
 
 def describe(camera_to_stage: np.ndarray, *, scan_axis: str = "x") -> dict[str, Any]:
@@ -516,6 +962,75 @@ class CameraCalibration:
     pictures: dict[tuple[str, str], PairPictures]
     expected_composites: dict[str, tuple[np.ndarray, ...]] = field(default_factory=dict)
     calculated_composites: dict[str, tuple[np.ndarray, ...]] = field(default_factory=dict)
+    keystone: KeystoneModel | None = None
+
+
+def _cycle_consensus(
+    n_volumes: int,
+    order: Sequence[tuple[int, int]],
+    shifts: Sequence[np.ndarray],
+) -> dict[tuple[int, int], tuple[np.ndarray, float]]:
+    """For each pair ``(i, j)``, compute the median 2-hop loop-closure prediction and its spread."""
+    if n_volumes < 4:
+        return {}
+    lookup: dict[tuple[int, int], np.ndarray] = {}
+    for (i, j), shift in zip(order, shifts, strict=True):
+        lookup[i, j] = shift
+        lookup[j, i] = -shift
+    out: dict[tuple[int, int], tuple[np.ndarray, float]] = {}
+    for i, j in order:
+        preds = np.stack([lookup[i, k] + lookup[k, j] for k in range(n_volumes) if k not in (i, j)])
+        med = np.median(preds, axis=0)
+        spread = float(np.median(np.linalg.norm(preds - med, axis=1)))
+        out[i, j] = (med, spread)
+    return out
+
+
+def _repair_inconsistent_pairs(
+    n_volumes: int,
+    order: Sequence[tuple[int, int]],
+    pairs: list[dict[str, Any]],
+    binning: np.ndarray,
+    register_pair: Callable[[int, int, np.ndarray | None], dict[str, Any]],
+) -> None:
+    """Repair or exclude pairs that locked onto a false coarse peak, detected via 2-hop loop closure."""
+    consensus = _cycle_consensus(n_volumes, order, [pair["camera_shift"] for pair in pairs])
+    for idx, (first, second) in enumerate(order):
+        if (first, second) not in consensus:
+            continue
+        expected_shift, loop_spread = consensus[first, second]
+        discrepancy = float(np.linalg.norm(pairs[idx]["camera_shift"] - expected_shift))
+        if discrepancy > max(20.0, 5.0 * loop_spread) and loop_spread < 0.25 * discrepancy:
+            repaired = register_pair(first, second, expected_shift / binning)
+            repaired_err = float(np.linalg.norm(repaired["camera_shift"] - expected_shift))
+            if repaired["blocks"] > 0 and repaired_err <= max(20.0, 5.0 * loop_spread):
+                repaired["recovered"] = True
+                pairs[idx] = repaired
+            else:
+                pairs[idx]["excluded"] = True
+
+
+def _keystone_from_pairs(
+    pairs: Sequence[Mapping[str, Any]],
+    *,
+    sensor_shape_yx: tuple[int, int],
+    encoder_frame_pitch_um: float,
+    scan_axis: str,
+) -> KeystoneModel | None:
+    active = [pair for pair in pairs if not pair.get("excluded")]
+    blk_stage = [pair["stage_shift_um"] for pair in active for _ in pair["block_shifts"]]
+    blk_centers = [entry["center"][1:3] for pair in active for entry in pair["block_shifts"]]
+    blk_shifts = [entry["shift"] for pair in active for entry in pair["block_shifts"]]
+    if not blk_shifts:
+        return None
+    return solve_keystone(
+        np.stack(blk_stage),
+        np.stack(blk_centers),
+        np.stack(blk_shifts),
+        sensor_shape_yx=sensor_shape_yx,
+        encoder_frame_pitch_um=encoder_frame_pitch_um,
+        scan_axis=scan_axis,
+    )
 
 
 def calibrate_camera(
@@ -524,50 +1039,112 @@ def calibrate_camera(
     coarse_size: int = 160,
     on_pair: Callable[[str, str, PairPictures], None] | None = None,
     expected_matrix: Callable[[np.ndarray], np.ndarray | None] | None = None,
+    encoder_frame_pitch_um: float | None = None,
+    scan_axis: str = "x",
+    timing_model: TimingModel | None = None,
+    sensor_shape_yx: tuple[int, int] | None = None,
+    sensor_offset_yx: tuple[int, int] = (0, 0),
     **blocks: Any,
 ) -> CameraCalibration:
-    """Register every pair of ``volumes`` and solve for the camera's matrices.
-
-    Args:
-        volumes: The camera's strips, in acquisition order.
-        coarse_size: Largest side of the binned strips, in voxels.
-        on_pair: Called with each pair's labels and pictures as soon as the pair is registered.
-        expected_matrix: Optional callback returning the theoretical ``camera_to_stage`` matrix for
-            rendering expected-vs-calculated overlap pictures.
-        **blocks: Block settings passed to `register_volumes`.
-    """
+    """Register every pair of ``volumes`` and solve for the camera's matrices and keystone field."""
     if len({volume.binning for volume in volumes}) != 1:
         raise ValueError("the strips were stored with different binning")
     binning = np.asarray(volumes[0].binning)
     coarse, factors = bin_volumes([volume.frames for volume in volumes], coarse_size=coarse_size)
     scale = binning * np.asarray(factors)
     pictures: dict[tuple[str, str], PairPictures] = {}
+    inferred_sensor = sensor_shape_yx or (
+        round(float(volumes[0].frames.shape[-2] * binning[1])) + sensor_offset_yx[0],
+        round(float(volumes[0].frames.shape[-1] * binning[2])) + sensor_offset_yx[1],
+    )
+    offset_yx = np.array([float(sensor_offset_yx[0]), float(sensor_offset_yx[1])], dtype=np.float64)
+    shutter_active = (
+        timing_model is not None
+        and timing_model.line_time_s > 0.0
+        and timing_model.stage_speed_um_s is not None
+        and encoder_frame_pitch_um is not None
+        and abs(encoder_frame_pitch_um) > 0
+    )
 
-    def registered(first: int, second: int) -> dict[str, Any]:
+    def shutter_frame_correction(row_a: float, row_b: float) -> float:
+        """Add back rolling-shutter scan travel between ``row_a`` and ``row_b`` so optics affine is speed-invariant."""
+        if (
+            not shutter_active
+            or timing_model is None
+            or timing_model.stage_speed_um_s is None
+            or encoder_frame_pitch_um is None
+        ):
+            return 0.0
+        dt = row_delay_s(row_b, inferred_sensor[0], timing_model.line_time_s, timing_model.readout_order) - row_delay_s(
+            row_a, inferred_sensor[0], timing_model.line_time_s, timing_model.readout_order
+        )
+        # Signed velocity and signed encoder pitch share scan_direction, so v / pitch = frame_rate_hz > 0.
+        return (abs(timing_model.stage_speed_um_s) * dt) / abs(encoder_frame_pitch_um)
+
+    def registered(first: int, second: int, initial_shift: np.ndarray | None = None) -> dict[str, Any]:
         a, b = volumes[first], volumes[second]
-        found = register_volumes(a.frames, b.frames, coarse[first], coarse[second], factors, **blocks)
+        found = register_volumes(
+            a.frames, b.frames, coarse[first], coarse[second], factors, initial_shift=initial_shift, **blocks
+        )
         pictures[a.label, b.label] = pair_pictures(coarse[first], coarse[second], found.shift / factors)
         if on_pair is not None:
             on_pair(a.label, b.label, pictures[a.label, b.label])
+        cam_shift = found.shift * binning
+        block_entries = []
+        for item in found.block_shifts:
+            center_sensor = item.center * binning
+            center_sensor[1:3] += offset_yx
+            shift_sensor = item.shift * binning
+            if shutter_active:
+                shift_sensor = shift_sensor.copy()
+                shift_sensor[0] += shutter_frame_correction(center_sensor[1], center_sensor[1] + shift_sensor[1])
+            block_entries.append({"center": center_sensor, "shift": shift_sensor})
+        if shutter_active:
+            mid_row = inferred_sensor[0] / 2.0
+            cam_shift = cam_shift.copy()
+            cam_shift[0] += shutter_frame_correction(mid_row, mid_row + cam_shift[1])
         return {
             "a": a.label,
             "b": b.label,
             "stage_shift_um": b.position_um - a.position_um,
-            "camera_shift": found.shift * binning,
+            "camera_shift": cam_shift,
             "scatter": found.scatter * binning,
             "blocks": found.blocks,
             "peak": found.peak,
+            "block_shifts": block_entries,
         }
 
     order = [(first, second) for first in range(len(volumes)) for second in range(first + 1, len(volumes))]
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
         pairs = list(pool.map(lambda pair: registered(*pair), order))
+
+    _repair_inconsistent_pairs(len(volumes), order, pairs, binning, registered)
+
     pictures = {(pair["a"], pair["b"]): pictures[pair["a"], pair["b"]] for pair in pairs}
+    fit_pairs = [pair for pair in pairs if not pair.get("excluded")]
+    if len(fit_pairs) < 3:
+        fit_pairs = pairs
     solution = solve(
-        np.stack([pair["stage_shift_um"] for pair in pairs]), np.stack([pair["camera_shift"] for pair in pairs])
+        np.stack([pair["stage_shift_um"] for pair in fit_pairs]),
+        np.stack([pair["camera_shift"] for pair in fit_pairs]),
+        encoder_frame_pitch_um=encoder_frame_pitch_um,
+        scan_axis=scan_axis,
     )
-    for pair, residual, residual_um in zip(pairs, solution.residual_camera, solution.residual_um, strict=True):
-        pair["residual_camera"], pair["residual_um"] = residual, residual_um
+    for pair in pairs:
+        res_cam = pair["camera_shift"] + solution.stage_to_camera @ pair["stage_shift_um"]
+        pair["residual_camera"], pair["residual_um"] = res_cam, solution.camera_to_stage @ res_cam
+
+    pitch_for_keystone = (
+        encoder_frame_pitch_um
+        if encoder_frame_pitch_um is not None
+        else float(solution.camera_to_stage[STAGE_AXES.index(scan_axis), 0])
+    )
+    keystone = _keystone_from_pairs(
+        pairs,
+        sensor_shape_yx=inferred_sensor,
+        encoder_frame_pitch_um=pitch_for_keystone,
+        scan_axis=scan_axis,
+    )
 
     expected_s2c: np.ndarray | None = None
     if expected_matrix is not None and (expected_c2s := expected_matrix(solution.camera_to_stage)) is not None:
@@ -599,7 +1176,7 @@ def calibrate_camera(
         else {}
     )
     previews = {volume.label: binned.max(axis=0) for volume, binned in zip(volumes, coarse, strict=True)}
-    return CameraCalibration(solution, pairs, previews, pictures, expected_composites, calculated_composites)
+    return CameraCalibration(solution, pairs, previews, pictures, expected_composites, calculated_composites, keystone)
 
 
 def as_json(value: Any) -> Any:
