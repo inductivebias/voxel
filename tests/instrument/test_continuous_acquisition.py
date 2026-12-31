@@ -1380,6 +1380,42 @@ async def test_continuous_capture_disables_lasers_before_window_disarm(
 
 
 @pytest.mark.parametrize("scan_options", [{"axis": "x"}], indirect=True)
+async def test_overlapped_y_pre_move_runs_with_close_stacks_after_lasers_off(
+    opened_instrument, records, writer, monkeypatch
+):
+    instrument = opened_instrument
+    await _add_y_stack(instrument)
+    close_started = asyncio.Event()
+    y_moved_during_close = asyncio.Event()
+    y_moves: list[float] = []
+    original_close = instrument._close_stacks
+    original_move_y = instrument._hal.stage.y.move_abs
+
+    async def tracked_close(chans):
+        if not y_moves:
+            close_started.set()
+            await asyncio.wait_for(y_moved_during_close.wait(), timeout=5)
+        return await original_close(chans)
+
+    async def tracked_move_y(target, **kwargs):
+        assert not await instrument._hal.lasers["laser_488"].props.get_value("is_output_enabled")
+        y_moves.append(target)
+        await original_move_y(target, **kwargs)
+        if close_started.is_set():
+            y_moved_during_close.set()
+
+    monkeypatch.setattr(instrument, "_close_stacks", tracked_close)
+    monkeypatch.setattr(instrument._hal.stage.y, "move_abs", tracked_move_y)
+    started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=15)
+    manifest = await records.acquisitions.get(started.id)
+    assert manifest.status is AcquisitionStatus.COMPLETED, manifest.failure
+    assert y_moved_during_close.is_set()
+    assert y_moves == [100]
+    assert writer.batches == [2, 2]
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x"}], indirect=True)
 async def test_xyz_stack_completes_y_strips_before_stepping_z(opened_instrument, records, writer, monkeypatch):
     instrument = opened_instrument
     await _add_y_stack(instrument)

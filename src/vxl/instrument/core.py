@@ -3260,6 +3260,15 @@ class Instrument:
             context=telemetry_context,
         )
 
+    @staticmethod
+    def _premove_target(
+        manifest: AcquisitionManifest, volume_index: int, *, closing_darkfield: bool
+    ) -> PlannedVolume | None:
+        if closing_darkfield or volume_index + 1 >= len(manifest.volumes):
+            return None
+        candidate = manifest.volumes[volume_index + 1]
+        return candidate if candidate.scan is not None and not candidate.scan.overview else None
+
     async def _execute_acquisition(self, manifest: AcquisitionManifest) -> None:  # noqa: C901
         """Execute every volume in a running manifest and finalize the acquisition."""
         diagnostics: list[dict[str, Any]] = []
@@ -3288,8 +3297,13 @@ class Instrument:
                     continue
                 key = (vol.task, vol.profile)
                 tracker = await self._ensure_darkfield_started(manifest, vol, volume_index, trackers)
+                next_volume = self._premove_target(
+                    manifest, volume_index, closing_darkfield=key in trackers and volume_index == last_vol[key]
+                )
                 try:
-                    manifest = await self._execute_volume(manifest, volume_index, darkfield=tracker)
+                    manifest = await self._execute_volume(
+                        manifest, volume_index, darkfield=tracker, next_volume=next_volume
+                    )
                     if tracker is not None:
                         tracker.completed_volumes.append(volume_index)
                 except Exception as error:
@@ -3667,6 +3681,7 @@ class Instrument:
         volume_index: int,
         *,
         darkfield: _DarkfieldTracker | None = None,
+        next_volume: PlannedVolume | None = None,
     ) -> AcquisitionManifest:
         """Execute and persist the complete lifecycle of one manifest volume.
 
@@ -3746,7 +3761,13 @@ class Instrument:
         except BaseException as error:
             capture_error = capture_error or error
         finally:
-            cleanup = asyncio.create_task(self._teardown_capture(list(channels.values()), scanning_axis, progress))
+            stopping_or_paused = active is not None and (
+                active.pause_requested or active.phase is AcquisitionPhase.STOPPING
+            )
+            pre_move_target = next_volume if capture_error is None and not stopping_or_paused else None
+            cleanup = asyncio.create_task(
+                self._teardown_capture(list(channels.values()), scanning_axis, progress, next_volume=pre_move_target)
+            )
             try:
                 cleanup_errors = await settle(cleanup)
             except asyncio.CancelledError as error:
@@ -5016,7 +5037,11 @@ class Instrument:
         return errors
 
     async def _teardown_capture(
-        self, chans: list[Channel], scanning_axis: ContinuousAxisHandle, progress: "_PassProgress | None" = None
+        self,
+        chans: list[Channel],
+        scanning_axis: ContinuousAxisHandle,
+        progress: "_PassProgress | None" = None,
+        next_volume: PlannedVolume | None = None,
     ) -> list[Exception]:
         """Inhibit output, stop DAQ, reset the stepper, then drain and close every writer.
 
@@ -5071,7 +5096,34 @@ class Instrument:
             pass
         except Exception as error:
             errors.append(error)
+        # Only overlap next-strip Y/Z pre-move with stack closing once lasers are off, window disarmed, and DAQ stopped.
+        if next_volume is not None and next_volume.scan is not None and not errors:
+            return errors + await self._close_stacks_and_premove(chans, next_volume)
         return errors + await self._close_stacks(chans)
+
+    async def _close_stacks_and_premove(self, chans: list[Channel], next_volume: PlannedVolume) -> list[Exception]:
+        pre_move_progress = _PassProgress()
+        pre_move = asyncio.create_task(self._position_stack_axes(next_volume, pre_move_progress))
+        try:
+            close_errors = await self._close_stacks(chans)
+        except BaseException:
+            if not pre_move.done():
+                pre_move.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await pre_move
+            await self._halt_stack_axes(pre_move_progress)
+            raise
+        try:
+            await pre_move
+        except asyncio.CancelledError:
+            await self._halt_stack_axes(pre_move_progress)
+            raise
+        except Exception as error:
+            logger.warning(
+                "Overlapped Y/Z pre-move before next strip failed; next strip will retry positioning: %s",
+                error,
+            )
+        return close_errors
 
     async def _close_stacks(self, chans: list[Channel]) -> list[Exception]:
         errors: list[Exception] = []

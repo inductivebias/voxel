@@ -7,6 +7,7 @@ import { createContext, onDestroy, untrack } from 'svelte';
 
 import { effectiveFrameAreaUm, type Instrument, resolveInstrumentView, Station } from '$lib/core/model';
 import { issues } from '$lib/features/issues';
+import { gpuBinSignalScale } from '$lib/features/preview/levels';
 import { channelCameraKey, PreviewSession } from '$lib/features/preview/session.svelte';
 import { RegionSelection } from '$lib/features/stage/region.svelte';
 
@@ -90,18 +91,26 @@ export function provideStationContext(): Station {
         const cam = instrument.cameras.get(id);
         return Boolean(effectiveFrameAreaUm(cam?.frameAreaUm, cam?.pixelSizeUm, detection[id]));
       });
-    const geometries = new Map<string, { width: number; height: number; rotationDeg?: number }>();
+    const geometries = new Map<string, { width: number; height: number; rotationDeg?: number; signalScale: number }>();
     for (const id of activeIds) {
       const cam = instrument.cameras.get(id);
       const det = detection[id];
+      const signalScale = gpuBinSignalScale(
+        cam?.getProp('gpu_bin_mode')?.value,
+        cam?.getProp('gpu_bin_x')?.value,
+        cam?.getProp('gpu_bin_y')?.value
+      );
       const sampleArea = usePhysical ? effectiveFrameAreaUm(cam?.frameAreaUm, cam?.pixelSizeUm, det) : null;
       if (sampleArea) {
-        geometries.set(id, { width: sampleArea.x, height: sampleArea.y, rotationDeg: det?.rotation_deg });
+        geometries.set(id, { width: sampleArea.x, height: sampleArea.y, rotationDeg: det?.rotation_deg, signalScale });
       } else {
         const px = cam?.frameSizePx ?? cam?.sensorSizePx;
-        if (px && px.x > 0 && px.y > 0) {
-          geometries.set(id, { width: px.x, height: px.y, rotationDeg: det?.rotation_deg });
-        }
+        geometries.set(id, {
+          width: px && px.x > 0 ? px.x : 0,
+          height: px && px.y > 0 ? px.y : 0,
+          rotationDeg: det?.rotation_deg,
+          signalScale
+        });
       }
     }
     untrack(() => session.syncChannelGeometry((id) => geometries.get(id) ?? null));
