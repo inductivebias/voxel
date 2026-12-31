@@ -128,6 +128,30 @@
 
   const isCalibration = $derived(task?.kind === 'stage_camera_calibration');
   const calOffsets = $derived(isCalibration ? calibrationOffsets(task?.scan?.strips) : null);
+  const canCenterCalibration = $derived(
+    isCalibration &&
+      !!task?.scan &&
+      !!currentPosition &&
+      instrument?.stage.z.position?.value != null &&
+      Number.isFinite(instrument.stage.z.position.value)
+  );
+
+  function centerCalibrationOnStage(): void {
+    const z = instrument?.stage.z.position?.value;
+    if (!task?.scan || !isCalibration || !currentPosition || z == null || !Number.isFinite(z)) return;
+    const length = Math.max(task.scan.spacing, task.scan.end - task.scan.start);
+    const start = currentPosition.x - length / 2;
+    const end = roundScanEnd(start, start + length, task.scan.spacing);
+    const strips = buildCalibrationStrips(
+      { xStart: start, xEnd: end, y: currentPosition.y, z },
+      calibrationOffsets(task.scan.strips)
+    );
+    patchTask({
+      xy: { ...task.xy, points: [{ x: currentPosition.x, y: currentPosition.y }] },
+      z: { type: 'fixed', start: z, end: z },
+      scan: { ...task.scan, start, end, strips }
+    });
+  }
 
   function updateScan(patch: Partial<LineScan>, context: EditContext = {}): void {
     if (!task?.scan) return;
@@ -601,6 +625,19 @@
   <div class="flex page-body flex-col gap-4 pb-0!">
     {#if task.scan}
       <Section heading={taskKindLabel(task)} variant="bordered">
+        {#snippet trailing()}
+          {#if isCalibration}
+            <Button
+              variant="outline"
+              size="xs"
+              onclick={centerCalibrationOnStage}
+              disabled={disabled || !canCenterCalibration}
+              title="Center X window and set Origin Y, Z to the current stage position"
+            >
+              Center XYZ on stage
+            </Button>
+          {/if}
+        {/snippet}
         <div class="flex flex-col gap-3">
           <FieldRow label="Axis">
             <Select
