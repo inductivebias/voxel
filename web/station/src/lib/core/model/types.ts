@@ -71,6 +71,9 @@ export interface CalibratedPixelSizeConfig {
   accepted_at?: string | null;
   o3?: string | null;
   tube_lens?: string | null;
+  reference_camera?: string | null;
+  offset_origin_um?: number[] | null;
+  offset_center_um?: number[] | null;
 }
 
 /** A detection assembly: filter wheels + optics on top of a camera device. */
@@ -378,6 +381,8 @@ export interface StageCameraCalibration {
   acquired_at: string | null;
   run_id: string | null;
   task: string | null;
+  cameras?: string[];
+  has_offsets?: boolean;
   report_url: string | null;
 }
 

@@ -434,6 +434,8 @@ class StageCameraCalibrationInfo(FrozenModel):
     acquired_at: str | None = None
     run_id: str | None = None
     task: str | None = None
+    cameras: list[str] = Field(default_factory=list)
+    has_offsets: bool = False
     report_url: str | None = None
 
 
@@ -1968,12 +1970,18 @@ class Instrument:
         found = []
         for path in sorted(self._stage_camera_dir.glob("stage-camera-*.json"), reverse=True):
             record = json.loads(path.read_text(encoding="utf-8"))
+            raw_cameras = record.get("cameras")
+            cameras = list(raw_cameras.keys()) if isinstance(raw_cameras, dict) else []
+            raw_offsets = record.get("camera_offsets")
+            has_offsets = isinstance(raw_offsets, list) and len(raw_offsets) > 0
             found.append(
                 StageCameraCalibrationInfo(
                     calibration_id=path.stem,
                     acquired_at=record.get("acquired_at"),
                     run_id=record.get("run_id"),
                     task=record.get("task"),
+                    cameras=cameras,
+                    has_offsets=has_offsets,
                 )
             )
         return found

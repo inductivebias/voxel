@@ -2183,17 +2183,31 @@ async def test_stage_camera_calibrations_lists_newest_first_and_reads_only_its_o
 ) -> None:
     folder = instrument._stage_camera_dir
     folder.mkdir(parents=True)
-    for stamp, run_id in (("20261229-101500", "run-a"), ("20261230-153012", "run-b")):
-        record = {"acquired_at": f"at {stamp}", "run_id": run_id, "task": "stage-camera-1"}
+    for stamp, run_id, cams, offsets in (
+        ("20261229-101500", "run-a", {"camera_1": {}}, []),
+        (
+            "20261230-153012",
+            "run-b",
+            {"camera_1": {}, "camera_2": {}},
+            [{"reference": "camera_1", "camera": "camera_2"}],
+        ),
+    ):
+        record = {
+            "acquired_at": f"at {stamp}",
+            "run_id": run_id,
+            "task": "stage-camera-1",
+            "cameras": cams,
+            "camera_offsets": offsets,
+        }
         (folder / f"stage-camera-{stamp}.json").write_text(json.dumps(record))
         (folder / f"stage-camera-{stamp}.html").write_text(f"<p>{run_id}</p>")
     (tmp_path / "outside.html").write_text("not a report")
 
     listed = instrument.stage_camera_calibrations()
 
-    assert [(info.calibration_id, info.run_id) for info in listed] == [
-        ("stage-camera-20261230-153012", "run-b"),
-        ("stage-camera-20261229-101500", "run-a"),
+    assert [(info.calibration_id, info.run_id, info.cameras, info.has_offsets) for info in listed] == [
+        ("stage-camera-20261230-153012", "run-b", ["camera_1", "camera_2"], True),
+        ("stage-camera-20261229-101500", "run-a", ["camera_1"], False),
     ]
     assert instrument.get_stage_camera_report_html("stage-camera-20261229-101500") == "<p>run-a</p>"
     for unknown in ("stage-camera-20250101-000000", f"../{'../' * 6}{tmp_path.name}/outside"):
@@ -2230,12 +2244,20 @@ async def test_accept_and_clear_stage_camera_calibration_overrides_pixel_sizes_a
                         "geometry": {"sensor_pixel_um": {"row": measured_row, "column": measured_col}},
                     }
                 },
+                "camera_offsets": [
+                    {
+                        "reference": "ref_cam",
+                        "camera": cam_id,
+                        "offset_origin_um": [-80.0, -45.0, -195.0],
+                        "offset_center_um": [10.0, 4.5, 24.0],
+                    }
+                ],
             }
         )
     )
     expected_sha = hashlib.sha256(cal_file.read_bytes()).hexdigest()
 
-    updated = await instrument.accept_stage_camera_calibration(cal_id)
+    updated = await instrument.accept_stage_camera_calibration(cal_id, camera_ids=[cam_id])
     cal = updated.detection[cam_id].calibrated_pixel_size_um
     assert cal is not None
     assert cal.row_um == pytest.approx(measured_row)
@@ -2243,6 +2265,9 @@ async def test_accept_and_clear_stage_camera_calibration_overrides_pixel_sizes_a
     assert cal.calibration_id == cal_id
     assert cal.sha256 == expected_sha
     assert cal.sensor_to_stage == sensor_to_stage
+    assert cal.reference_camera == "ref_cam"
+    assert cal.offset_origin_um == [-80.0, -45.0, -195.0]
+    assert cal.offset_center_um == [10.0, 4.5, 24.0]
 
     after_meta = instrument._camera_optics_metadata(cam_id)
     assert after_meta["pixel_size_source"] == "calibrated"
@@ -2255,6 +2280,9 @@ async def test_accept_and_clear_stage_camera_calibration_overrides_pixel_sizes_a
     assert after_meta["calibration_id"] == cal_id
     assert after_meta["calibration_sha256"] == expected_sha
     assert after_meta["sensor_to_stage"] == sensor_to_stage
+    assert after_meta["reference_camera"] == "ref_cam"
+    assert after_meta["offset_origin_um"] == [-80.0, -45.0, -195.0]
+    assert after_meta["offset_center_um"] == [10.0, 4.5, 24.0]
 
     after_fov = await instrument.fov.get()
     assert after_fov != before_fov

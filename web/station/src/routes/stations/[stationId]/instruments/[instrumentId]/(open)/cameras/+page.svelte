@@ -335,10 +335,16 @@
             </span>
           </div>
           {#if calPx}
+            {@const refCamId = calPx.reference_camera ?? null}
+            {@const refCalId = refCamId
+              ? (instrument.hal.detection[refCamId]?.calibrated_pixel_size_um?.calibration_id ?? null)
+              : null}
+            {@const offsetRefMismatch =
+              refCamId != null && calPx.calibration_id != null && refCalId !== calPx.calibration_id}
             <div
               class={cn(
                 'flex flex-wrap items-center justify-between gap-2 rounded-sm border px-2 py-1 text-xs',
-                calMismatch
+                calMismatch || offsetRefMismatch
                   ? 'border-warning-fg/40 bg-warning-tint text-warning-fg'
                   : 'border-control-line bg-element-bg text-fg-muted'
               )}
@@ -354,10 +360,20 @@
                     <span class="font-mono tabular-nums">{fixed(theoPxX, 4)} µm/px</span>
                   {/if}.
                 {:else}
-                  Calibrated pixel size active (<span class="font-mono tabular-nums"
+                  Calibrated (<span class="font-mono tabular-nums"
                     >{fixed(calPx.row_um, 4)}×{fixed(calPx.col_um, 4)} µm/px</span
-                  >{#if theoPxX != null}; theoretical
-                    <span class="font-mono tabular-nums">{fixed(theoPxX, 4)} µm/px</span>{/if}).
+                  >{#if calPx.calibration_id}, <span class="font-mono">{calPx.calibration_id}</span
+                    >{/if}{#if theoPxX != null}; theoretical <span class="font-mono tabular-nums"
+                      >{fixed(theoPxX, 4)} µm/px</span
+                    >{/if}).
+                {/if}
+                {#if refCamId && calPx.offset_center_um?.length === 3}
+                  <span class="block font-mono tabular-nums">
+                    Offset vs {displayName(refCamId)}: ({calPx.offset_center_um.map((v) => fixed(v, 2)).join(', ')}) µm
+                    {#if offsetRefMismatch}
+                      — {displayName(refCamId)} is using {refCalId ?? 'theoretical optics'}
+                    {/if}
+                  </span>
                 {/if}
               </span>
               <Button
