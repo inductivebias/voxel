@@ -81,6 +81,29 @@ class _StoredFrames:
 
 
 @dataclass(frozen=True)
+class _TriggeredCamera:
+    """One camera's stored channel and per-frame encoder positions from a TTL-triggered pass."""
+
+    channel: str
+    positions_um: np.ndarray
+
+
+@dataclass(frozen=True)
+class _TriggeredPass:
+    """A TTL-triggered continuous pass loaded from ``scan.json`` and its dataset records."""
+
+    directory: Path
+    scan_axis: str
+    scan_direction: int
+    cameras: Mapping[str, _TriggeredCamera]
+    stage_speed_um_s: float | None
+    plane_spacing_um: float | None
+
+
+type _CalibrationPass = FreeRunPass | _TriggeredPass
+
+
+@dataclass(frozen=True)
 class _Strip:
     """One strip of the task: its label, volume folder and pass, and what the run recorded of its position.
 
@@ -89,7 +112,7 @@ class _Strip:
 
     label: str
     volume: str
-    scan: FreeRunPass
+    scan: _CalibrationPass
     commanded_um: dict[str, float]
     reported_um: dict[str, float] | None
     window_um: tuple[float, float] | None
@@ -99,6 +122,54 @@ class _Strip:
 
 def _mapping(value: object) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
+
+
+def _load_triggered_pass(
+    folder: Path,
+    recorded: Mapping[str, Any],
+    manifest: Mapping[str, Any],
+    volume: Mapping[str, Any],
+) -> _TriggeredPass:
+    """Load a TTL-triggered continuous pass from ``scan.json`` (using recorded per-frame encoder positions)."""
+    line_scan = _mapping(recorded.get("line_scan"))
+    plan = _mapping(recorded.get("plan"))
+    low, high = line_scan.get("start"), line_scan.get("end")
+    spacing = line_scan.get("spacing") or plan.get("z_step")
+    if not isinstance(spacing, int | float) or spacing <= 0:
+        raise CalibrationError(f"{folder / 'scan.json'} is neither a free-run pass nor a continuous line scan")
+    scan_axis = str(line_scan.get("axis") or "x")
+    direction = -1 if isinstance(low, int | float) and isinstance(high, int | float) and high < low else 1
+    speed = plan.get("speed")
+    rec_frames = _mapping(_mapping(recorded.get("recorded")).get("frames"))
+    manifest_channels = _mapping(_mapping(_mapping(manifest.get("state_snapshot")).get("imaging")).get("channels"))
+
+    cameras: dict[str, _TriggeredCamera] = {}
+    for channel in _mapping(volume.get("datasets")):
+        store = _frames_store(folder, str(channel))
+        _, acq = _sensor_to_store(store)
+        cam_id = _mapping(_mapping(acq).get("camera")).get("id") if acq is not None else None
+        if not isinstance(cam_id, str) or not cam_id:
+            cam_id = _mapping(manifest_channels.get(channel)).get("detection")
+        if not isinstance(cam_id, str) or not cam_id:
+            continue
+        raw_entries = rec_frames.get(cam_id)
+        if isinstance(raw_entries, list) and len(raw_entries) >= 2:
+            positions = np.array([float(_mapping(item)["position"]) for item in raw_entries], dtype=np.float64)
+        else:
+            n_frames = TSArrayReader(store / "0", cache_bytes=1 << 20).shape[-3]
+            start_pos = float(low) if isinstance(low, int | float) else float(plan.get("z_start") or 0.0)
+            positions = start_pos + float(direction) * float(spacing) * np.arange(n_frames, dtype=np.float64)
+        cameras[cam_id] = _TriggeredCamera(channel=str(channel), positions_um=positions)
+    if not cameras:
+        raise CalibrationError(f"{folder} holds no camera datasets for a triggered pass")
+    return _TriggeredPass(
+        directory=folder,
+        scan_axis=scan_axis,
+        scan_direction=direction,
+        cameras=cameras,
+        stage_speed_um_s=float(speed) if isinstance(speed, int | float) else None,
+        plane_spacing_um=float(spacing),
+    )
 
 
 def _planned_strips(manifest: Mapping[str, Any], task: str) -> bool:
@@ -124,10 +195,17 @@ def _strips(run_dir: Path, manifest: Mapping[str, Any], task: str | None) -> tup
         name = f"{index:06d}"
         folder = run_dir / "volumes" / name / str(volume["profile"])
         try:
-            scan = load_free_run_pass(folder)
+            recorded = json.loads((folder / "scan.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise CalibrationError(f"volume {name} has no readable scan.json: {error}") from error
+        try:
+            scan: _CalibrationPass = (
+                load_free_run_pass(folder)
+                if recorded.get("mode") == "free_run"
+                else _load_triggered_pass(folder, recorded, manifest, volume)
+            )
         except (OSError, ValueError, KeyError) as error:
-            raise CalibrationError(f"volume {name} has no readable free-run pass: {error}") from error
-        recorded = json.loads((folder / "scan.json").read_text(encoding="utf-8"))
+            raise CalibrationError(f"volume {name} has no readable continuous pass: {error}") from error
         reported, line_scan = recorded.get("stage_position_um"), _mapping(recorded.get("line_scan"))
         low, high = line_scan.get("start"), line_scan.get("end")
         strips.append(
@@ -208,12 +286,34 @@ def _sensor_geometry(record: Mapping[str, Any] | None) -> tuple[tuple[int, int] 
 
 
 def _timing_model(
-    scan: FreeRunPass,
+    scan: _CalibrationPass,
     camera_id: str,
     binning_row: int,
     record: Mapping[str, Any] | None,
 ) -> TimingModel:
     """Build the explicit row/exposure timing model assumed by the calibration solve."""
+    cam_mode = (
+        next((step for step in record.get("steps") or [] if _mapping(step).get("kind") == "camera_mode"), None)
+        if record is not None
+        else None
+    )
+    raw_mode_line = _mapping(cam_mode).get("line_time_s")
+    if isinstance(scan, _TriggeredPass):
+        line_time_s = float(raw_mode_line) if isinstance(raw_mode_line, int | float) and raw_mode_line > 0 else 0.0
+        line_time_source = "reported" if line_time_s > 0.0 else "default_zero"
+        readout_order = str(_mapping(cam_mode).get("readout_order") or "top_down")
+        readout_order_source = "reported" if _mapping(cam_mode).get("readout_order") else "nominal"
+        return TimingModel(
+            line_time_s=line_time_s,
+            line_time_source=line_time_source,
+            readout_order=readout_order,
+            readout_order_source=readout_order_source,
+            delta_s=0.0,
+            delta_s_source="nominal",
+            stage_speed_um_s=scan.stage_speed_um_s,
+            rolling_shutter_compensated=line_time_s > 0.0 and scan.stage_speed_um_s is not None,
+        )
+
     events = scan.cameras[camera_id]
     cam_entry = _mapping(_mapping(scan.free_run.get("cameras")).get(camera_id))
     cal = _mapping(cam_entry.get("calibration"))
@@ -221,12 +321,6 @@ def _timing_model(
     fallback_source = str(cal.get("source") or events.calibration_source or "nominal")
 
     # Prefer sensor-row line_time_s from acquisition.json camera_mode step when reported; else unbin stored line_time_s.
-    cam_mode = (
-        next((step for step in record.get("steps") or [] if _mapping(step).get("kind") == "camera_mode"), None)
-        if record is not None
-        else None
-    )
-    raw_mode_line = _mapping(cam_mode).get("line_time_s")
     if isinstance(raw_mode_line, int | float) and raw_mode_line > 0:
         line_time_s = float(raw_mode_line)
         line_time_source = str(sources.get("line_time_s") or "reported")
@@ -271,14 +365,24 @@ def _calibrate_camera(
             raise CalibrationError(f"volume {strip.volume} has no frames from {camera_id}")
         store = _frames_store(strip.scan.directory, events.channel)
         binning, record = _sensor_to_store(store)
-        positions = _frame_positions(strip.scan, events)
-        # The camera also runs while the stage speeds up and slows down, where frames are not evenly spaced.
-        low, high = strip.window_um or (-np.inf, np.inf)
-        inside = np.flatnonzero((positions >= low) & (positions < high))
-        if inside.size < 2:
-            raise CalibrationError(f"volume {strip.volume} has no {camera_id} frames inside its scan window")
-        first, last = int(inside[0]), int(inside[-1]) + 1
-        frames = _StoredFrames(store, first, last, cache_bytes)
+        if isinstance(strip.scan, FreeRunPass) and isinstance(events, CameraEvents):
+            positions = _frame_positions(strip.scan, events)
+            # The camera also runs while the stage speeds up and slows down, where frames are not evenly spaced.
+            low, high = strip.window_um or (-np.inf, np.inf)
+            inside = np.flatnonzero((positions >= low) & (positions < high))
+            if inside.size < 2:
+                raise CalibrationError(f"volume {strip.volume} has no {camera_id} frames inside its scan window")
+            first, last = int(inside[0]), int(inside[-1]) + 1
+            frames = _StoredFrames(store, first, last, cache_bytes)
+        else:
+            if not isinstance(events, _TriggeredCamera):
+                raise CalibrationError(f"volume {strip.volume} has unexpected camera pass type for {camera_id}")
+            positions = events.positions_um
+            reader = TSArrayReader(store / "0", cache_bytes=1 << 20)
+            first, last = 0, min(len(positions), reader.shape[-3])
+            if last < 2:
+                raise CalibrationError(f"volume {strip.volume} has fewer than 2 triggered frames for {camera_id}")
+            frames = _StoredFrames(store, first, last, cache_bytes)
         line = frame_line(np.arange(last - first), positions[first:last])
         held = strip.reported_um or strip.commanded_um
         position = {**held, strip.scan.scan_axis: line.start_um}
@@ -488,11 +592,16 @@ def calibrate_run(
         "stage": {"axes": list(STAGE_AXES), "unit": "micrometer", "devices": _mapping(hardware.get("stage"))},
         "camera_axes": list(CAMERA_AXES),
         "scan": {
+            "mode": "free_run" if isinstance(scan, FreeRunPass) else "triggered",
             "axis": scan.scan_axis,
             "direction": scan.scan_direction,
-            "stage_speed_um_s": scan.free_run.get("stage_speed_um_s"),
-            "dwell_time_ms": scan.free_run.get("dwell_time_ms"),
-            "plane_spacing_um": scan.free_run.get("plane_spacing_um"),
+            "stage_speed_um_s": (
+                scan.free_run.get("stage_speed_um_s") if isinstance(scan, FreeRunPass) else scan.stage_speed_um_s
+            ),
+            "dwell_time_ms": scan.free_run.get("dwell_time_ms") if isinstance(scan, FreeRunPass) else None,
+            "plane_spacing_um": (
+                scan.free_run.get("plane_spacing_um") if isinstance(scan, FreeRunPass) else scan.plane_spacing_um
+            ),
         },
         "volumes": [
             {

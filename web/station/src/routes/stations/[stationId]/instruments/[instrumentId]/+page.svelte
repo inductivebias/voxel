@@ -872,7 +872,6 @@
       variant="outline"
       disabled={!canAddPosition ||
         instrument?.stage.z.position?.value == null ||
-        instrument?.hal.continuous_scan?.mode !== 'free_run' ||
         instrument?.hal.continuous_scan?.axis !== 'x'}
       onclick={() => reportFailure(addCalibration())}
       title="5-strip offset pattern (origin, +ΔY, +ΔZ, +ΔX, origin repeat) to solve stage-to-camera mapping"

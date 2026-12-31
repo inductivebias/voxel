@@ -673,7 +673,7 @@
               {disabled}
             />
           </FieldRow>
-          {#if instrument.hal.continuous_scan && !isCalibration && !task.scan.overview}
+          {#if instrument.hal.continuous_scan && !task.scan.overview}
             <FieldRow label="Clocking">
               <Select
                 value={scanMode}

@@ -266,3 +266,93 @@ def test_calibrate_run_file_of_another_task_of_the_run_is_not_replaced(calibrati
         calibrate_run(calibration_run, output=tmp_path, **_REGISTRATION)
 
     assert json.loads(earlier.read_text()) == {"task": "stage-camera-0"}
+
+
+def test_calibrate_run_solves_ttl_triggered_strips_without_events_npz(tmp_path: Path) -> None:
+    """TTL-triggered passes (recorded encoder positions in scan.json, no scan_events.npz) calibrate cleanly."""
+    run_dir = tmp_path / "triggered-run"
+    target = _target(np.random.default_rng(seed=23))
+    shifts: list[dict[str, float]] = [{}, {"y": _SHIFT_UM}, {"z": _SHIFT_UM}, {"x": _SHIFT_UM}, {}]
+    volumes = []
+    for index, shift in enumerate(shifts, start=1):
+        actual = {axis: _ORIGIN_UM[axis] + shift.get(axis, 0.0) for axis in "xyz"}
+        corner = 16 + np.rint(
+            [(actual[axis] - _ORIGIN_UM[axis]) / um for axis, um in zip("xyz", _VOXEL_UM, strict=True)]
+        ).astype(int)
+        frames = target[tuple(slice(c, c + size) for c, size in zip(corner, _SHAPE, strict=True))]
+        folder = run_dir / "volumes" / f"{index:06d}" / "single"
+        folder.mkdir(parents=True)
+        store = folder / "green.ome.zarr"
+        WriterConfig(
+            volume_shape=UIVec3D(z=frames.shape[0], y=frames.shape[1], x=frames.shape[2]),
+            voxel_size=UVec3D(z=2.0, y=1.0, x=1.0),
+            dtype=Dtype.UINT16,
+            max_level=ScaleLevel.L0,
+        ).dataset.write_metadata(store)
+        array = TSArrayWriter()
+        array.open(store / "0")
+        try:
+            array.write_slice(0, 0, frames)
+        finally:
+            array.close()
+        acq_rec = {
+            "camera": {"id": "cam_a", "serial": "S1", "model": "Kinetix", "sensor_shape_yx": [512, 512]},
+            "steps": [
+                {"kind": "sensor_region", "offset_yx": [8, 16], "shape_yx": [128, 128]},
+                {"kind": "camera_binning", "factor_yx": [2, 2]},
+                {"kind": "software_binning", "factor_yx": [1, 1]},
+            ],
+        }
+        (store / ACQUISITION_RECORD).parent.mkdir(parents=True)
+        (store / ACQUISITION_RECORD).write_text(json.dumps(acq_rec), encoding="utf-8")
+        n_frames = frames.shape[0]
+        scan = {
+            "stage_position_um": actual,
+            "line_scan": {
+                "axis": "x",
+                "mode": "triggered",
+                "start": actual["x"],
+                "end": actual["x"] + 2.0 * n_frames,
+                "spacing": 2.0,
+            },
+            "plan": {"z_start": actual["x"], "z_step": 2.0, "speed": 200.0},
+            "recorded": {
+                "frames": {
+                    "cam_a": [
+                        {"frame": k, "sample": k * 100, "time_s": k * 0.01, "position": actual["x"] + 2.0 * k}
+                        for k in range(n_frames)
+                    ]
+                }
+            },
+        }
+        (folder / "scan.json").write_text(json.dumps(scan), encoding="utf-8")
+        volumes.append(
+            {
+                "task": "stage-camera-ttl",
+                "profile": "single",
+                "x": actual["x"],
+                "y": actual["y"],
+                "z_start": actual["z"],
+                "datasets": {"green": {"image_id": f"img-20261231-17300{index}-0123456789ab"}},
+            }
+        )
+    manifest = {
+        "instrument": "scope",
+        "created_at": "2026-12-31T17:30:00+00:00",
+        "state_snapshot": {
+            "plan": [{"id": "stage-camera-ttl", "kind": "stage_camera_calibration"}],
+            "output": {"sheet_angle_deg": 45.0},
+        },
+        "hardware_snapshot": {"stage": {"x": "x_axis", "y": "y_axis", "z": "z_axis"}},
+        "volumes": volumes,
+    }
+    (run_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    files = calibrate_run(run_dir, **_REGISTRATION)
+    record = json.loads(files.record.read_text())
+    assert record["scan"]["mode"] == "triggered"
+    assert record["scan"]["stage_speed_um_s"] == pytest.approx(200.0)
+    cam = record["cameras"]["cam_a"]
+    assert np.array(cam["camera_to_stage"]) == pytest.approx(np.array(_CAMERA_TO_STAGE), abs=0.005)
+    assert np.array(cam["sensor_to_stage"]) == pytest.approx(np.array(_CAMERA_TO_STAGE)[:, 1:3], abs=0.005)
+    assert cam["residual_max_um"] < 0.1
