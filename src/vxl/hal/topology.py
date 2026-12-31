@@ -171,6 +171,18 @@ class CalibratedPixelSize(FrozenModel):
     accepted_at: str | None = Field(default=None, description="UTC ISO-8601 timestamp when accepted")
     o3: str | None = Field(default=None, description="Installed O3 objective ID when the calibration was accepted")
     tube_lens: str | None = Field(default=None, description="Installed tube lens ID when the calibration was accepted")
+    reference_camera: str | None = Field(
+        default=None,
+        description="Reference camera ID for inter-camera offset when accepted from a multi-camera calibration",
+    )
+    offset_origin_um: list[float] | None = Field(
+        default=None,
+        description="Stage-space (x, y, z) offset in µm bringing whole-sensor origin into reference_camera's frame",
+    )
+    offset_center_um: list[float] | None = Field(
+        default=None,
+        description="Stage-space (x, y, z) offset in µm of whole-sensor centre relative to reference_camera",
+    )
 
     @field_validator("sensor_to_stage")
     @classmethod
@@ -181,6 +193,15 @@ class CalibratedPixelSize(FrozenModel):
             raise ValueError("sensor_to_stage must be a 3x2 matrix")
         if any(not math.isfinite(entry) for row in value for entry in row):
             raise ValueError("sensor_to_stage entries must be finite")
+        return value
+
+    @field_validator("offset_origin_um", "offset_center_um")
+    @classmethod
+    def _validate_offset_vec3(cls, value: list[float] | None) -> list[float] | None:
+        if value is None:
+            return None
+        if len(value) != 3 or any(not math.isfinite(entry) for entry in value):
+            raise ValueError("inter-camera offset must be a finite 3-vector (x, y, z)")
         return value
 
 

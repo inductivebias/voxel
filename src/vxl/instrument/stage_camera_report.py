@@ -10,7 +10,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .stage_camera import CAMERA_AXES, STAGE_AXES, CameraCalibration, PairPictures
+from .stage_camera import CAMERA_AXES, STAGE_AXES, CameraCalibration, CameraPairOffset, PairPictures
 
 _TEMPLATE = Template(Path(__file__).with_name("_stage_camera_report.html").read_text(encoding="utf-8"))
 _CAMERA_UNITS = ("frames", "px", "px")
@@ -56,14 +56,22 @@ def _matrix(matrix: Sequence[Sequence[float]], rows: Sequence[str], columns: Seq
     )
 
 
-def _overlay_png(reference: np.ndarray, other: np.ndarray) -> str:
-    """One picture in green and another in magenta, on one scale: grey where they agree."""
-    low, high = (float(value) for value in np.percentile(np.stack([reference, other]), (1.0, 99.8)))
+def _overlay_png(reference: np.ndarray, other: np.ndarray, *, independent_scale: bool = False) -> str:
+    """One picture in green and another in magenta: grey/white where they agree.
 
-    def scaled(picture: np.ndarray) -> np.ndarray:
+    Use ``independent_scale=True`` when comparing two different cameras with different gain or bit depth.
+    """
+
+    def scaled(picture: np.ndarray, low: float, high: float) -> np.ndarray:
         return (np.clip((picture - low) / max(high - low, 1e-9), 0.0, 1.0) * 255).astype(np.uint8)
 
-    green, magenta = scaled(reference), scaled(other)
+    if independent_scale:
+        low_r, high_r = (float(value) for value in np.percentile(reference, (1.0, 99.8)))
+        low_o, high_o = (float(value) for value in np.percentile(other, (1.0, 99.8)))
+        green, magenta = scaled(reference, low_r, high_r), scaled(other, low_o, high_o)
+    else:
+        low, high = (float(value) for value in np.percentile(np.stack([reference, other]), (1.0, 99.8)))
+        green, magenta = scaled(reference, low, high), scaled(other, low, high)
     ok, encoded = cv2.imencode(".png", np.dstack([magenta, green, magenta]))
     return f"data:image/png;base64,{base64.b64encode(encoded.tobytes()).decode('ascii')}" if ok else ""
 
@@ -333,14 +341,94 @@ def _camera_section(camera_id: str, camera: Mapping[str, Any], result: CameraCal
     )
 
 
-def render_report(record: Mapping[str, Any], results: Mapping[str, CameraCalibration]) -> str:
+def _camera_offsets_section(
+    offsets: Sequence[Mapping[str, Any]],
+    offset_results: Mapping[tuple[str, str], CameraPairOffset],
+) -> str:
+    """Inter-camera 3D stage-space offset section with repeatability table and before/after overlays."""
+    if not offsets:
+        return ""
+    blocks = []
+    for entry in offsets:
+        ref = str(entry["reference"])
+        cam = str(entry["camera"])
+        se = entry.get("offset_se_um")
+        kpis = [
+            _kpi(
+                "Sensor centre offset (x, y, z)",
+                f"{_vector(entry.get('offset_center_um'))} µm",
+                f"{cam} centre minus {ref} centre" + (f" (SE: {_vector(se)} µm)" if se else ""),
+            ),
+            _kpi(
+                "Whole-sensor origin offset (x, y, z)",
+                f"{_vector(entry.get('offset_origin_um'))} µm",
+                f"add to {cam} stage placement to match {ref}",
+            ),
+            _kpi(
+                f"Centre offset in {ref} units",
+                f"{_vector(entry.get('offset_center_reference_camera'), 2)}",
+                "frame, sensor row (px), sensor column (px)",
+            ),
+            _kpi(
+                "Strip repeatability scatter",
+                f"{_vector(entry.get('offset_scatter_um'))} µm",
+                f"MAD across {entry.get('strips_used', len(entry.get('strips') or []))} strips",
+            ),
+        ]
+        strip_table = _table(
+            ["strip", "centre offset x, y, z (µm)", "origin offset x, y, z (µm)", "peak"],
+            [
+                [
+                    html.escape(str(item["label"])),
+                    _vector(item.get("offset_center_um")),
+                    _vector(item.get("offset_origin_um")),
+                    _number(item.get("peak"), 1),
+                ]
+                for item in entry.get("strips") or []
+            ],
+        )
+        overlays_html = ""
+        if (result := offset_results.get((ref, cam))) is not None:
+            pair = result.pictures
+            figures = "".join(
+                f'<figure><img src="{_overlay_png(pair.reference[axis], moved[axis], independent_scale=True)}" '
+                f'alt="" /><figcaption>along {name}, {state}</figcaption></figure>'
+                for axis, name in enumerate(("frames", "rows", "columns"))
+                for state, moved in (("before offset", pair.before), ("after offset", pair.after))
+            )
+            overlays_html = (
+                f"<h4>{html.escape(ref)} (green) + warped {html.escape(cam)} (magenta) — origin strip</h4>"
+                "<p>Left: sensor centres assumed coincident (before offset); right: solved inter-camera offset "
+                "applied (grey/white where aligned).</p>"
+                f'<div class="overlays">{figures}</div>'
+            )
+        convention = str(entry.get("convention", ""))
+        blocks.append(
+            f"<section><h2>Inter-camera offset: {html.escape(cam)} vs {html.escape(ref)}</h2>"
+            + (f"<p><code>{html.escape(convention)}</code></p>" if convention else "")
+            + f'<div class="kpis">{"".join(kpis)}</div>'
+            + f'<h3>Per-strip measurements</h3><div class="scroll">{strip_table}</div>'
+            + overlays_html
+            + "</section>"
+        )
+    return "".join(blocks)
+
+
+def render_report(
+    record: Mapping[str, Any],
+    results: Mapping[str, CameraCalibration],
+    *,
+    camera_offsets: Sequence[CameraPairOffset] = (),
+) -> str:
     """Render a calibration record as one self-contained HTML page.
 
     Args:
         record: The calibration file's content.
         results: Per camera id, its calibration, for the pictures of its strips and pairs.
+        camera_offsets: Solved inter-camera offsets, for before/after alignment overlays.
     """
     warnings = record.get("warnings") or []
+    offset_lookup = {(item.reference, item.camera): item for item in camera_offsets}
     strips = _table(
         ["strip", "volume", "commanded x, y, z (µm)", "reported x, y, z (µm)"],
         [
@@ -367,6 +455,7 @@ def render_report(record: Mapping[str, Any], results: Mapping[str, CameraCalibra
             else ""
         ),
         strips=strips,
+        camera_offsets=_camera_offsets_section(record.get("camera_offsets") or [], offset_lookup),
         cameras="".join(
             _camera_section(camera_id, camera, results.get(camera_id))
             for camera_id, camera in record["cameras"].items()

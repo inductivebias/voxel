@@ -963,6 +963,14 @@ class CameraCalibration:
     expected_composites: dict[str, tuple[np.ndarray, ...]] = field(default_factory=dict)
     calculated_composites: dict[str, tuple[np.ndarray, ...]] = field(default_factory=dict)
     keystone: KeystoneModel | None = None
+    coarse: tuple[np.ndarray, ...] = ()
+    coarse_scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    sensor_shape_yx: tuple[int, int] = (0, 0)
+    sensor_offset_yx: tuple[int, int] = (0, 0)
+    strip_labels: tuple[str, ...] = ()
+    strip_positions_um: tuple[np.ndarray, ...] = ()
+    timing_model: TimingModel | None = None
+    scan_axis: str = "x"
 
 
 def _cycle_consensus(
@@ -1176,7 +1184,261 @@ def calibrate_camera(
         else {}
     )
     previews = {volume.label: binned.max(axis=0) for volume, binned in zip(volumes, coarse, strict=True)}
-    return CameraCalibration(solution, pairs, previews, pictures, expected_composites, calculated_composites, keystone)
+    return CameraCalibration(
+        solution,
+        pairs,
+        previews,
+        pictures,
+        expected_composites,
+        calculated_composites,
+        keystone,
+        coarse=tuple(coarse),
+        coarse_scale=(float(scale[0]), float(scale[1]), float(scale[2])),
+        sensor_shape_yx=inferred_sensor,
+        sensor_offset_yx=sensor_offset_yx,
+        strip_labels=tuple(volume.label for volume in volumes),
+        strip_positions_um=tuple(volume.position_um.copy() for volume in volumes),
+        timing_model=timing_model,
+        scan_axis=scan_axis,
+    )
+
+
+OFFSET_CONVENTION = (
+    "sample position (stage um) = strip start position + camera_to_stage @ (frame, sensor_row, sensor_column) "
+    "+ offset_origin_um"
+)
+
+
+def warp_affine_3d(
+    volume: np.ndarray,
+    matrix: np.ndarray,
+    offset: np.ndarray,
+    output_shape: tuple[int, int, int],
+    *,
+    fill: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Trilinearly resample ``volume`` onto ``output_shape`` where ``src = matrix @ dst + offset``.
+
+    Returns the resampled float32 array and a boolean mask of voxels whose source coordinate fell inside ``volume``.
+    """
+    src = volume.astype(np.float32, copy=False)
+    fill_val = float(np.median(src)) if fill is None else float(fill)
+    out = np.full(output_shape, fill_val, dtype=np.float32)
+    valid_mask = np.zeros(output_shape, dtype=bool)
+    sz, sy, sx = src.shape
+    m = np.asarray(matrix, dtype=np.float32)
+    b = np.asarray(offset, dtype=np.float32)
+    oy = np.arange(output_shape[1], dtype=np.float32)[:, None]
+    ox = np.arange(output_shape[2], dtype=np.float32)[None, :]
+    z_base = m[0, 1] * oy + m[0, 2] * ox + b[0]
+    y_base = m[1, 1] * oy + m[1, 2] * ox + b[1]
+    x_base = m[2, 1] * oy + m[2, 2] * ox + b[2]
+
+    for zi in range(output_shape[0]):
+        zf = z_base + m[0, 0] * zi
+        yf = y_base + m[1, 0] * zi
+        xf = x_base + m[2, 0] * zi
+        in_bounds = (zf >= 0) & (zf <= sz - 1) & (yf >= 0) & (yf <= sy - 1) & (xf >= 0) & (xf <= sx - 1)
+        if not np.any(in_bounds):
+            continue
+        valid_mask[zi] = in_bounds
+        zv, yv, xv = zf[in_bounds], yf[in_bounds], xf[in_bounds]
+        z0 = np.minimum(zv.astype(np.int32), max(sz - 2, 0))
+        y0 = np.minimum(yv.astype(np.int32), max(sy - 2, 0))
+        x0 = np.minimum(xv.astype(np.int32), max(sx - 2, 0))
+        z1 = np.minimum(z0 + 1, sz - 1)
+        y1 = np.minimum(y0 + 1, sy - 1)
+        x1 = np.minimum(x0 + 1, sx - 1)
+        dz, dy, dx = zv - z0, yv - y0, xv - x0
+        wz0, wy0, wx0 = 1.0 - dz, 1.0 - dy, 1.0 - dx
+        out[zi][in_bounds] = (
+            wz0 * wy0 * wx0 * src[z0, y0, x0]
+            + wz0 * wy0 * dx * src[z0, y0, x1]
+            + wz0 * dy * wx0 * src[z0, y1, x0]
+            + wz0 * dy * dx * src[z0, y1, x1]
+            + dz * wy0 * wx0 * src[z1, y0, x0]
+            + dz * wy0 * dx * src[z1, y0, x1]
+            + dz * dy * wx0 * src[z1, y1, x0]
+            + dz * dy * dx * src[z1, y1, x1]
+        )
+    return out, valid_mask
+
+
+def _acquired_camera_transform(cal: CameraCalibration) -> tuple[np.ndarray, np.ndarray]:
+    """Effective acquired-volume ``(camera_to_stage, rolling_shutter_origin_um)`` including row readout skew."""
+    m_acq = cal.solution.camera_to_stage.astype(np.float64).copy()
+    c_rs = np.zeros(3, dtype=np.float64)
+    timing = cal.timing_model
+    if (
+        timing is None
+        or not timing.rolling_shutter_compensated
+        or timing.line_time_s <= 0.0
+        or timing.stage_speed_um_s is None
+    ):
+        return m_acq, c_rs
+    scan_idx = STAGE_AXES.index(cal.scan_axis)
+    sign = 1.0 if m_acq[scan_idx, 0] >= 0 else -1.0
+    v_signed = sign * abs(timing.stage_speed_um_s)
+    if timing.readout_order == "top_down":
+        m_acq[scan_idx, 1] += v_signed * timing.line_time_s
+    elif timing.readout_order == "bottom_up":
+        m_acq[scan_idx, 1] -= v_signed * timing.line_time_s
+        c_rs[scan_idx] = v_signed * max(0, cal.sensor_shape_yx[0] - 1) * timing.line_time_s
+    else:
+        c_rs[scan_idx] = v_signed * row_delay_s(
+            cal.sensor_shape_yx[0] / 2.0,
+            cal.sensor_shape_yx[0],
+            timing.line_time_s,
+            timing.readout_order,
+        )
+    return m_acq, c_rs
+
+
+def _valid_crop(mask: np.ndarray, *, min_side: int = 16) -> tuple[slice, slice, slice]:
+    """Tight bounding box of ``mask`` when every side is at least ``min_side``, else the full volume."""
+    coords = np.argwhere(mask)
+    if coords.size == 0:
+        return (slice(None), slice(None), slice(None))
+    low = coords.min(axis=0)
+    high = coords.max(axis=0) + 1
+    if np.any(high - low < min_side):
+        return (slice(None), slice(None), slice(None))
+    return (slice(int(low[0]), int(high[0])), slice(int(low[1]), int(high[1])), slice(int(low[2]), int(high[2])))
+
+
+@dataclass(frozen=True)
+class CameraPairOffset:
+    """Measured 3D stage-space offset bringing ``camera`` into ``reference``'s coordinate frame."""
+
+    reference: str
+    camera: str
+    offset_origin_um: np.ndarray
+    offset_center_um: np.ndarray
+    offset_scatter_um: np.ndarray
+    offset_se_um: np.ndarray | None
+    offset_center_reference_camera: np.ndarray
+    strips: list[dict[str, Any]]
+    pictures: PairPictures
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "reference": self.reference,
+            "camera": self.camera,
+            "convention": OFFSET_CONVENTION,
+            "offset_origin_um": self.offset_origin_um,
+            "offset_center_um": self.offset_center_um,
+            "offset_scatter_um": self.offset_scatter_um,
+            "offset_se_um": self.offset_se_um,
+            "offset_center_reference_camera": self.offset_center_reference_camera,
+            "strips_used": len(self.strips),
+            "strips": self.strips,
+        }
+
+
+def solve_camera_offset(
+    reference_id: str,
+    reference: CameraCalibration,
+    camera_id: str,
+    camera: CameraCalibration,
+) -> CameraPairOffset:
+    """Measure the 3D stage-space offset of ``camera`` relative to ``reference`` across shared strips.
+
+    Each strip of ``camera`` is affinely warped into ``reference``'s coarse voxel grid using the two cameras'
+    calibrated transforms (accounting for different pixel sizes, frame pitches, roll, ROI offsets, bin-centre
+    shifts, and rolling-shutter skew) and registered in two phase-correlation passes.
+    """
+    ref_strips = {
+        label: (vol, pos)
+        for label, vol, pos in zip(reference.strip_labels, reference.coarse, reference.strip_positions_um, strict=True)
+    }
+    cam_strips = {
+        label: (vol, pos)
+        for label, vol, pos in zip(camera.strip_labels, camera.coarse, camera.strip_positions_um, strict=True)
+    }
+    shared_labels = [label for label in reference.strip_labels if label in cam_strips]
+    if not shared_labels:
+        raise ValueError(f"no shared binned strips between '{reference_id}' and '{camera_id}'")
+
+    m_a_opt = reference.solution.camera_to_stage
+    m_b_opt = camera.solution.camera_to_stage
+    m_a, c_a = _acquired_camera_transform(reference)
+    m_b, c_b = _acquired_camera_transform(camera)
+    s_b = np.linalg.inv(m_b)
+
+    scale_a = np.asarray(reference.coarse_scale, dtype=np.float64)
+    scale_b = np.asarray(camera.coarse_scale, dtype=np.float64)
+    p_a = (
+        np.array([0.0, float(reference.sensor_offset_yx[0]), float(reference.sensor_offset_yx[1])])
+        + (scale_a - 1.0) / 2.0
+    )
+    p_b = np.array([0.0, float(camera.sensor_offset_yx[0]), float(camera.sensor_offset_yx[1])]) + (scale_b - 1.0) / 2.0
+    center_a = np.array([0.0, reference.sensor_shape_yx[0] / 2.0, reference.sensor_shape_yx[1] / 2.0])
+    center_b = np.array([0.0, camera.sensor_shape_yx[0] / 2.0, camera.sensor_shape_yx[1] / 2.0])
+    center_to_origin = m_a_opt @ center_a - m_b_opt @ center_b
+
+    a_warp = np.diag(1.0 / scale_b) @ s_b @ m_a @ np.diag(scale_a)
+
+    def warp_strip(
+        vol_a: np.ndarray, pos_a: np.ndarray, vol_b: np.ndarray, pos_b: np.ndarray, off_origin: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        b_warp = (s_b @ (pos_a - pos_b + c_a - c_b + m_a @ p_a - off_origin) - p_b) / scale_b
+        return warp_affine_3d(vol_b, a_warp, b_warp, vol_a.shape)
+
+    strip_entries: list[dict[str, Any]] = []
+    first_before: np.ndarray | None = None
+    for label in shared_labels:
+        vol_a, pos_a = ref_strips[label]
+        vol_b, pos_b = cam_strips[label]
+        warped_1, _ = warp_strip(vol_a, pos_a, vol_b, pos_b, center_to_origin)
+        if first_before is None:
+            first_before = warped_1
+        smooth_1 = 2.0 if min(vol_a.shape) >= 64 else 1.0
+        shift_1, peak = phase_correlation(vol_a, warped_1, smoothing=smooth_1)
+        off_origin = center_to_origin - m_a @ (scale_a * shift_1)
+
+        # Iterative re-warp refinement removes Hanning-window shortfall and edge truncation.
+        for _ in range(4):
+            warped, valid = warp_strip(vol_a, pos_a, vol_b, pos_b, off_origin)
+            box = _valid_crop(valid)
+            shift, peak = phase_correlation(vol_a[box], warped[box], smoothing=1.0)
+            off_origin = off_origin - m_a @ (scale_a * shift)
+            if np.all(np.abs(shift) < 0.02):
+                break
+        strip_entries.append(
+            {
+                "label": label,
+                "offset_origin_um": off_origin,
+                "offset_center_um": off_origin - center_to_origin,
+                "peak": float(peak),
+            }
+        )
+
+    origins = np.stack([entry["offset_origin_um"] for entry in strip_entries])
+    centers = np.stack([entry["offset_center_um"] for entry in strip_entries])
+    med_origin = np.median(origins, axis=0)
+    med_center = np.median(centers, axis=0)
+    scatter = 1.4826 * np.median(np.abs(centers - med_center), axis=0)
+    se = np.std(centers, axis=0, ddof=1) / math.sqrt(len(centers)) if len(centers) >= 2 else None
+
+    first_vol_a, first_pos_a = ref_strips[shared_labels[0]]
+    first_vol_b, first_pos_b = cam_strips[shared_labels[0]]
+    first_after, _ = warp_strip(first_vol_a, first_pos_a, first_vol_b, first_pos_b, med_origin)
+    pictures = PairPictures(
+        reference=_max_views(first_vol_a),
+        before=_max_views(first_before if first_before is not None else first_after),
+        after=_max_views(first_after),
+    )
+    return CameraPairOffset(
+        reference=reference_id,
+        camera=camera_id,
+        offset_origin_um=med_origin,
+        offset_center_um=med_center,
+        offset_scatter_um=scatter,
+        offset_se_um=se,
+        offset_center_reference_camera=reference.solution.stage_to_camera @ med_center,
+        strips=strip_entries,
+        pictures=pictures,
+    )
 
 
 def as_json(value: Any) -> Any:

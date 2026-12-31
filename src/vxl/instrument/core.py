@@ -862,6 +862,12 @@ class Instrument:
                 meta["calibration_sha256"] = cal.sha256
             if cal.sensor_to_stage is not None:
                 meta["sensor_to_stage"] = cal.sensor_to_stage
+            if cal.reference_camera is not None:
+                meta["reference_camera"] = cal.reference_camera
+            if cal.offset_origin_um is not None:
+                meta["offset_origin_um"] = cal.offset_origin_um
+            if cal.offset_center_um is not None:
+                meta["offset_center_um"] = cal.offset_center_um
             if cal.accepted_at is not None:
                 meta["calibration_accepted_at"] = cal.accepted_at
             if (optics is not None and cal.o3 is not None and cal.o3 != optics.o3) or (
@@ -949,6 +955,11 @@ class Instrument:
             new_detection = dict(topology.detection)
             accepted_at = datetime.datetime.now(tz=datetime.UTC).isoformat()
             o3_id = topology.optics.o3 if topology.optics is not None else None
+            offsets_by_cam = {
+                str(entry["camera"]): entry
+                for entry in record.get("camera_offsets") or []
+                if isinstance(entry, dict) and isinstance(entry.get("camera"), str)
+            }
             applied = 0
             for cam_id in selected:
                 if cam_id not in new_detection:
@@ -982,6 +993,28 @@ class Instrument:
                     ):
                         sensor_to_stage = [[float(r[1]), float(r[2])] for r in raw_c2s]
                 det = new_detection[cam_id]
+                offset_entry = offsets_by_cam.get(cam_id)
+                ref_cam = (
+                    str(offset_entry["reference"])
+                    if offset_entry is not None and isinstance(offset_entry.get("reference"), str)
+                    else None
+                )
+                raw_off_org = offset_entry.get("offset_origin_um") if offset_entry is not None else None
+                raw_off_ctr = offset_entry.get("offset_center_um") if offset_entry is not None else None
+                off_org = (
+                    [float(v) for v in raw_off_org]
+                    if isinstance(raw_off_org, list)
+                    and len(raw_off_org) == 3
+                    and all(isinstance(v, int | float) for v in raw_off_org)
+                    else None
+                )
+                off_ctr = (
+                    [float(v) for v in raw_off_ctr]
+                    if isinstance(raw_off_ctr, list)
+                    and len(raw_off_ctr) == 3
+                    and all(isinstance(v, int | float) for v in raw_off_ctr)
+                    else None
+                )
                 new_detection[cam_id] = det.model_copy(
                     update={
                         "calibrated_pixel_size_um": CalibratedPixelSize(
@@ -993,6 +1026,9 @@ class Instrument:
                             accepted_at=accepted_at,
                             o3=o3_id,
                             tube_lens=det.tube_lens,
+                            reference_camera=ref_cam,
+                            offset_origin_um=off_org,
+                            offset_center_um=off_ctr,
                         )
                     }
                 )

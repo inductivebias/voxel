@@ -25,6 +25,7 @@ from vxl.instrument.stage_camera import (
     STAGE_AXES,
     STRIP_LABELS,
     CameraCalibration,
+    CameraPairOffset,
     CameraVolume,
     PairPictures,
     TimingModel,
@@ -33,6 +34,7 @@ from vxl.instrument.stage_camera import (
     describe,
     frame_line,
     nominal_camera_to_stage,
+    solve_camera_offset,
 )
 from vxl.instrument.stage_camera_report import render_report
 
@@ -63,6 +65,7 @@ class CalibrationFiles:
     report: Path
     results: Mapping[str, CameraCalibration] = field(default_factory=dict)
     channels: Mapping[str, str] = field(default_factory=dict)
+    camera_offsets: tuple[CameraPairOffset, ...] = ()
 
 
 class _StoredFrames:
@@ -575,6 +578,30 @@ def calibrate_run(
     except ValueError as error:
         raise CalibrationError(str(error)) from error
 
+    camera_offsets: list[CameraPairOffset] = []
+    camera_ids = list(results)
+    if len(camera_ids) >= 2:
+        ref_id = camera_ids[0]
+        for other_id in camera_ids[1:]:
+            logger.info("Stage-to-camera calibration: solving inter-camera offset %s -> %s", ref_id, other_id)
+            try:
+                pair_offset = solve_camera_offset(ref_id, results[ref_id], other_id, results[other_id])
+            except (ValueError, np.linalg.LinAlgError) as error:
+                warnings.append(f"{other_id} vs {ref_id}: inter-camera offset failed ({error})")
+                continue
+            camera_offsets.append(pair_offset)
+            max_scatter = float(np.max(pair_offset.offset_scatter_um))
+            if max_scatter > 2.0:
+                warnings.append(
+                    f"{other_id} vs {ref_id}: high inter-camera offset scatter ({max_scatter:.2f} um); "
+                    "inspect inter-camera overlays before accepting"
+                )
+            min_peak = min(float(entry["peak"]) for entry in pair_offset.strips)
+            if min_peak < 5.0:
+                warnings.append(
+                    f"{other_id} vs {ref_id}: weak inter-camera correlation peak ({min_peak:.1f}); check field overlap"
+                )
+
     acquired = datetime.datetime.fromisoformat(str(manifest["created_at"]))
     calibration_id = f"stage-camera-{acquired:%Y%m%d-%H%M%S}"
     record = {
@@ -614,6 +641,7 @@ def calibrate_run(
         ],
         "registration": registration,
         "cameras": cameras,
+        "camera_offsets": [item.as_dict() for item in camera_offsets],
         "warnings": warnings,
         "software": software_version(),
     }
@@ -625,12 +653,13 @@ def calibrate_run(
         out_dir / f"{calibration_id}.html",
         results=results,
         channels={cam_id: str(cam["channel"]) for cam_id, cam in cameras.items()},
+        camera_offsets=tuple(camera_offsets),
     )
     if files.record.exists() and json.loads(files.record.read_text(encoding="utf-8")).get("task") != task:
         # The ID names the run, so a second calibration task of one run would replace the first's file.
         raise CalibrationError(f"{files.record} holds another task's calibration; give this one its own --output")
     write_whole(files.record, f"{json.dumps(record, indent=2)}\n")
-    write_whole(files.report, render_report(record, results))
+    write_whole(files.report, render_report(record, results, camera_offsets=camera_offsets))
     return files
 
 
@@ -667,6 +696,14 @@ def run_calibrate_stage(
             f"{camera_id}: {geometry['frame_pitch_um']:.4f} um/frame, "
             f"{geometry['sensor_pixel_um']['row']:.4f} x {geometry['sensor_pixel_um']['column']:.4f} um/pixel, "
             f"sheet {geometry['sheet_angle_deg']:.2f} deg, residual {camera['residual_rms_um']:.3f} um RMS\n"
+        )
+    for offset in record.get("camera_offsets") or []:
+        ctr = ", ".join(f"{v:.3f}" for v in offset["offset_center_um"])
+        org = ", ".join(f"{v:.3f}" for v in offset["offset_origin_um"])
+        scat = ", ".join(f"{v:.3f}" for v in offset["offset_scatter_um"])
+        stdout.write(
+            f"{offset['camera']} vs {offset['reference']}: "
+            f"center offset ({ctr}) ± ({scat}) um, origin offset ({org}) um\n"
         )
     stdout.writelines(f"warning: {warning}\n" for warning in record["warnings"])
     stdout.write(f"wrote {files.record}\nwrote {files.report}\n")

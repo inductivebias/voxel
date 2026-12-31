@@ -15,6 +15,7 @@ from vxl.instrument.stage_camera import (
     phase_correlation,
     register_volumes,
     solve,
+    solve_camera_offset,
     solve_keystone,
 )
 
@@ -439,3 +440,123 @@ def test_calibrate_camera_recovers_pair_from_false_coarse_peak_via_cycle_closure
     assert not oz.get("excluded")
     assert result.solution.camera_to_stage == pytest.approx(camera_to_stage(), abs=0.01)
     assert np.abs(result.solution.residual_um).max() < 0.15
+
+
+def test_solve_camera_offset_recovers_3d_offset_across_magnification_roll_roi_and_shutter() -> None:
+    """Inter-camera offset recovers known 3D stage shift across different pixel sizes, pitch, roll, ROI & shutter."""
+    rng = np.random.default_rng(seed=31)
+    shape_a = (48, 80, 80)
+    sensor_a = (80, 80)
+    m_a = camera_to_stage()  # 1.5 um/frame, 0.8 um/px, 40 deg sheet
+
+    # Camera B: larger pixels (1.1 um), finer frame pitch (1.2 um), 2.5 deg in-plane roll, cropped ROI inside 84x84,
+    # and rolling-shutter readout delay at 100 um/s.
+    shape_b = (60, 56, 56)
+    sensor_b = (84, 84)
+    roi_offset_b = (14, 12)
+    pitch_b = 1.2
+    px_b = 1.1
+    angle = np.radians(SHEET_ANGLE_DEG)
+    roll = np.radians(2.5)
+    cos_r, sin_r = np.cos(roll), np.sin(roll)
+    row_vec_b = np.array([0.0, -px_b, 0.0])
+    col_vec_b = np.array([px_b * np.cos(angle), 0.0, px_b * np.sin(angle)])
+    m_b = np.column_stack(
+        [
+            np.array([pitch_b, 0.0, 0.0]),
+            cos_r * row_vec_b + sin_r * col_vec_b,
+            -sin_r * row_vec_b + cos_r * col_vec_b,
+        ]
+    )
+    line_time_b = 1.2e-4
+    speed_um_s = 100.0
+    true_center_offset_um = np.array([4.8, -3.5, 6.2])
+    center_a = np.array([0.0, sensor_a[0] / 2.0, sensor_a[1] / 2.0])
+    center_b = np.array([0.0, sensor_b[0] / 2.0, sensor_b[1] / 2.0])
+    true_origin_offset_um = true_center_offset_um + m_a @ center_a - m_b @ center_b
+
+    target = Target(rng, shape_a, margin_um=30.0)
+    strips = calibration_strips(x=0.0, y=0.0, z=0.0, volume_um=72.0, shift_um=8.0)
+    origin = strips["origin"]
+
+    def render_cam(
+        shape: tuple[int, int, int],
+        matrix: np.ndarray,
+        start_um: np.ndarray,
+        *,
+        roi_offset: tuple[int, int] = (0, 0),
+        origin_offset_um: np.ndarray | None = None,
+        line_time_s: float = 0.0,
+    ) -> np.ndarray:
+        f_idx = np.arange(shape[0], dtype=np.float64)
+        r_idx = np.arange(shape[1], dtype=np.float64) + roi_offset[0]
+        c_idx = np.arange(shape[2], dtype=np.float64) + roi_offset[1]
+        grid = np.stack(np.meshgrid(f_idx, r_idx, c_idx, indexing="ij"), axis=-1).reshape(-1, 3)
+        points = start_um + grid @ matrix.T
+        if origin_offset_um is not None:
+            points = points + origin_offset_um
+        if line_time_s > 0.0:
+            points[:, 0] += speed_um_s * (grid[:, 1] * line_time_s)
+        out = np.full(len(points), 100.0)
+        for centre, width, height in zip(target.centres, target.widths, target.heights, strict=True):
+            out += height * np.exp(-np.sum((points - centre) ** 2, axis=1) / (2 * width**2))
+        return out.reshape(shape).astype(np.float32)
+
+    vols_a = [
+        CameraVolume(
+            label,
+            render_cam(shape_a, m_a, np.array([strip.x_start - origin.x_start, strip.y, strip.z])),
+            np.array([strip.x_start - origin.x_start, strip.y, strip.z]),
+        )
+        for label, strip in strips.items()
+    ]
+    vols_b = [
+        CameraVolume(
+            label,
+            render_cam(
+                shape_b,
+                m_b,
+                np.array([strip.x_start - origin.x_start + 0.3, strip.y, strip.z]),
+                roi_offset=roi_offset_b,
+                origin_offset_um=true_origin_offset_um,
+                line_time_s=line_time_b,
+            ),
+            np.array([strip.x_start - origin.x_start + 0.3, strip.y, strip.z]),
+        )
+        for label, strip in strips.items()
+    ]
+
+    cal_a = calibrate_camera(
+        vols_a,
+        coarse_size=32,
+        block_shape=(16, 24, 24),
+        encoder_frame_pitch_um=FRAME_PITCH_UM,
+        sensor_shape_yx=sensor_a,
+    )
+    cal_b = calibrate_camera(
+        vols_b,
+        coarse_size=28,
+        block_shape=(16, 24, 24),
+        encoder_frame_pitch_um=pitch_b,
+        timing_model=TimingModel(
+            line_time_s=line_time_b,
+            line_time_source="measured",
+            readout_order="top_down",
+            stage_speed_um_s=speed_um_s,
+            rolling_shutter_compensated=True,
+        ),
+        sensor_shape_yx=sensor_b,
+        sensor_offset_yx=roi_offset_b,
+    )
+
+    offset = solve_camera_offset("cam_a", cal_a, "cam_b", cal_b)
+    assert offset.reference == "cam_a"
+    assert offset.camera == "cam_b"
+    assert len(offset.strips) == 5
+    assert offset.offset_center_um == pytest.approx(true_center_offset_um, abs=0.25)
+    assert offset.offset_origin_um == pytest.approx(true_origin_offset_um, abs=0.35)
+    assert float(np.max(offset.offset_scatter_um)) < 0.25
+    assert offset.offset_se_um is not None
+    assert len(offset.pictures.reference) == 3
+    assert len(offset.pictures.before) == 3
+    assert len(offset.pictures.after) == 3
