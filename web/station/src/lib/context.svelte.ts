@@ -5,7 +5,13 @@
 import { useEventListener } from 'runed';
 import { createContext, onDestroy, untrack } from 'svelte';
 
-import { type Instrument, resolveInstrumentView, Station } from '$lib/core/model';
+import {
+  calibratedPreviewAlignment,
+  effectiveFrameAreaUm,
+  type Instrument,
+  resolveInstrumentView,
+  Station
+} from '$lib/core/model';
 import { issues } from '$lib/features/issues';
 import { gpuBinSignalScale } from '$lib/features/preview/levels';
 import { channelCameraKey, PreviewSession } from '$lib/features/preview/session.svelte';
@@ -88,11 +94,27 @@ export function provideStationContext(): Station {
     const usePhysical =
       activeIds.length > 0 &&
       activeIds.every((id) => {
-        const area = instrument.cameras.get(id)?.frameAreaUm;
-        const mag = detection[id]?.magnification ?? 0;
-        return Boolean(area && area.x > 0 && area.y > 0 && mag > 0);
+        const cam = instrument.cameras.get(id);
+        return Boolean(effectiveFrameAreaUm(cam?.frameAreaUm, cam?.pixelSizeUm, detection[id]));
       });
-    const geometries = new Map<string, { width: number; height: number; rotationDeg?: number; signalScale: number }>();
+    const alignments = usePhysical
+      ? calibratedPreviewAlignment(activeIds, detection, (id) => {
+          const cam = instrument.cameras.get(id);
+          return { roi: cam?.roi.value ?? null, sensorSizePx: cam?.sensorSizePx ?? null };
+        })
+      : null;
+    const geometries = new Map<
+      string,
+      {
+        width: number;
+        height: number;
+        offsetX: number;
+        offsetY: number;
+        fineRotationDeg: number;
+        rotationDeg?: number;
+        signalScale: number;
+      }
+    >();
     for (const id of activeIds) {
       const cam = instrument.cameras.get(id);
       const det = detection[id];
@@ -101,15 +123,26 @@ export function provideStationContext(): Station {
         cam?.getProp('gpu_bin_x')?.value,
         cam?.getProp('gpu_bin_y')?.value
       );
-      if (usePhysical) {
-        const area = cam!.frameAreaUm!;
-        const mag = det!.magnification;
-        geometries.set(id, { width: area.x / mag, height: area.y / mag, rotationDeg: det?.rotation_deg, signalScale });
+      const sampleArea = usePhysical ? effectiveFrameAreaUm(cam?.frameAreaUm, cam?.pixelSizeUm, det) : null;
+      const align = alignments?.get(id);
+      if (sampleArea) {
+        geometries.set(id, {
+          width: sampleArea.x,
+          height: sampleArea.y,
+          offsetX: align?.offsetXUm ?? 0,
+          offsetY: align?.offsetYUm ?? 0,
+          fineRotationDeg: align?.fineRotationDeg ?? 0,
+          rotationDeg: det?.rotation_deg,
+          signalScale
+        });
       } else {
         const px = cam?.frameSizePx ?? cam?.sensorSizePx;
         geometries.set(id, {
           width: px && px.x > 0 ? px.x : 0,
           height: px && px.y > 0 ? px.y : 0,
+          offsetX: 0,
+          offsetY: 0,
+          fineRotationDeg: 0,
           rotationDeg: det?.rotation_deg,
           signalScale
         });

@@ -8,6 +8,7 @@ struct Uniforms {
   detail_rect: vec4f,
   detail_size_flags: vec4f,
   levels: vec4f,
+  fine_inv: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -75,7 +76,11 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4f {
   }
 
   let bounding_coordinate = uniforms.display.zw + ((pixel - draw_origin) / draw_size) * uniforms.view_channel_offset.xy;
-  let channel_coordinate = (bounding_coordinate - uniforms.view_channel_offset.zw) / uniforms.channel.xy;
+  let centered = (bounding_coordinate - uniforms.view_channel_offset.zw) / uniforms.channel.xy - vec2f(0.5);
+  let channel_coordinate = vec2f(
+    uniforms.fine_inv.x * centered.x + uniforms.fine_inv.y * centered.y,
+    uniforms.fine_inv.z * centered.x + uniforms.fine_inv.w * centered.y,
+  ) + vec2f(0.5);
   if (any(channel_coordinate < vec2f(0.0)) || any(channel_coordinate >= vec2f(1.0))) {
     return vec4f(0.0);
   }
