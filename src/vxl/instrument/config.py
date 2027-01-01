@@ -447,10 +447,18 @@ class IterationOrder(StrEnum):
     PROFILE_MAJOR = "profile_major"
 
 
+class TaskKind(StrEnum):
+    """What a task's volumes are for."""
+
+    IMAGING = "imaging"
+    STAGE_CAMERA_CALIBRATION = "stage_camera_calibration"
+
+
 class AcquisitionTask(FrozenModel):
     """Persisted acquisition intent expanded into concrete volume tiles at runtime."""
 
     id: str = Field(min_length=1)
+    kind: TaskKind = TaskKind.IMAGING
     xy: XYDefinition
     scan: LineScan | None = None
     profiles: list[str] = Field(min_length=1)

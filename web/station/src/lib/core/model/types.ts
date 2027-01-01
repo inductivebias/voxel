@@ -302,6 +302,14 @@ export interface CameraSamplingYZ {
   z: number;
 }
 
+export interface ScanStrip {
+  y: number;
+  z: number;
+  x_start: number;
+  x_end: number;
+  direction?: number;
+}
+
 export interface LineScan {
   axis: 'x' | 'y' | 'z';
   start: number;
@@ -314,7 +322,7 @@ export interface LineScan {
   dwell_time_ms?: number | null;
   y_stack?: { start: number; end: number; step: number; serpentine?: boolean } | null;
   z_stack?: { start: number; end: number; step: number } | null;
-  strips?: Array<{ y: number; z: number; x_start: number; x_end: number; direction?: number }> | null;
+  strips?: ScanStrip[] | null;
   camera_sampling_yz?: Record<string, CameraSamplingYZ>;
   overview?: boolean;
   overview_pixel_um?: number;
@@ -326,6 +334,8 @@ export interface LineScan {
 export interface AcquisitionTask {
   scan?: LineScan | null;
   id: string;
+  /** What the task's volumes are for; absent on an imaging task made here. */
+  kind?: 'imaging' | 'stage_camera_calibration';
   xy: XYDefinition;
   profiles: string[];
   z: ZDefinition;
@@ -334,6 +344,28 @@ export interface AcquisitionTask {
   acquire_dark_frames?: boolean;
   dark_frame_count?: number;
   save_2d_image?: boolean;
+}
+
+/** The strips of a stage-to-camera calibration task: their length along X, the shift per stage axis, and the scan. */
+export interface StageCameraTaskRequest {
+  volume_um: number;
+  shift_um?: number;
+  shift_x_um?: number;
+  shift_y_um?: number;
+  shift_z_um?: number;
+  spacing_um: number;
+  dwell_time_ms: number;
+}
+
+/** One of an instrument's stage-to-camera calibrations, and the run and task it was solved from. */
+export interface StageCameraCalibration {
+  calibration_id: string;
+  acquired_at: string | null;
+  run_id: string | null;
+  task: string | null;
+  cameras?: string[];
+  has_offsets?: boolean;
+  report_url: string | null;
 }
 
 /** Tile acquisition ordering strategy. */

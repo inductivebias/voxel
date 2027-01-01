@@ -52,7 +52,7 @@ from vxl.instrument import (
     XYMode,
     ZRange,
 )
-from vxl.instrument.config import TaskPatch, WriterPatch
+from vxl.instrument.config import TaskKind, TaskPatch, WriterPatch
 from vxl.instrument.core import _nominal_calibration, _warn_frame_shortfalls
 from vxl.instrument.scanning import FreeRunPlan
 
@@ -2064,3 +2064,141 @@ async def test_live_resample_writes_raw_l0_s1_when_sensor_stream_not_kept(
         assert s1_settings.compression == Compression.NONE
         assert s1_settings.skip_empty_chunks is False
         assert s1_settings.use_gpu is False
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "free_run": {}}], indirect=True)
+async def test_add_stage_camera_task_plans_five_strips_around_where_the_stage_is(opened_instrument: Instrument) -> None:
+    instrument = opened_instrument
+    stage = instrument._hal.stage
+    await asyncio.gather(stage.x.move_abs(5000, wait=True), stage.y.move_abs(300, wait=True))
+    await stage.z.move_abs(40, wait=True)
+
+    task = await instrument.add_stage_camera_task(volume_um=450, shift_um=100, spacing_um=80, dwell_time_ms=100)
+
+    assert instrument.state.value.plan == [task]
+    assert task.kind is TaskKind.STAGE_CAMERA_CALIBRATION
+    assert task.profiles == [instrument.active_profile_id.value]
+    volumes = instrument.planned_volumes.value
+    # 450 um rounds up to six 80 um planes, centred on the stage's X.
+    assert [(v.x, v.y, v.z_start) for v in volumes] == [
+        (4760, 300, 40),
+        (4760, 400, 40),
+        (4760, 300, 140),
+        (4860, 300, 40),
+        (4760, 300, 40),
+    ]
+    assert {v.scan.end - v.scan.start for v in volumes if v.scan is not None} == {480}
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "free_run": {}}], indirect=True)
+async def test_add_stage_camera_task_defaults_center_500um_with_independent_offsets(
+    opened_instrument: Instrument,
+) -> None:
+    instrument = opened_instrument
+    stage = instrument._hal.stage
+    await asyncio.gather(stage.x.move_abs(5000, wait=True), stage.y.move_abs(300, wait=True))
+    await stage.z.move_abs(40, wait=True)
+
+    await instrument.add_stage_camera_task(spacing_um=10, dwell_time_ms=100)
+
+    volumes = instrument.planned_volumes.value
+    assert [(v.x, v.y, v.z_start) for v in volumes] == [
+        (4750, 300, 40),
+        (4750, 520, 40),
+        (4750, 300, 130),
+        (4850, 300, 40),
+        (4750, 300, 40),
+    ]
+    assert {v.scan.end - v.scan.start for v in volumes if v.scan is not None} == {500}
+
+
+async def test_add_stage_camera_task_instrument_that_does_not_scan_x_is_refused(opened_instrument: Instrument) -> None:
+    with pytest.raises(OperationRejectedError, match="continuous X scans"):
+        await opened_instrument.add_stage_camera_task()
+
+    assert opened_instrument.state.value.plan == []
+
+
+@pytest.mark.parametrize(
+    "scan_options",
+    [{"axis": "x", "free_run": {}, "camera": {"sensor_size_px": "64,64", "roi": {"x": 0, "y": 0, "w": 64, "h": 64}}}],
+    indirect=True,
+)
+async def test_stage_camera_run_keeps_the_acquired_frames_and_stays_complete_when_the_target_did_not_move(
+    opened_instrument: Instrument,
+    records: SQLiteRecords,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    instrument = opened_instrument
+    plan_free_run(instrument, monkeypatch)
+    await instrument.update_output(WriterPatch(live_resample=True, keep_sensor_stream=False))
+    stage = instrument._hal.stage
+    await asyncio.gather(stage.x.move_abs(5000, wait=True), stage.y.move_abs(300, wait=True))
+    await stage.z.move_abs(40, wait=True)
+    task = await instrument.add_stage_camera_task(volume_um=480, shift_um=160, spacing_um=80, dwell_time_ms=100)
+    assert task.scan is not None
+    await instrument.update_task(task.id, TaskPatch(scan=task.scan.model_copy(update={"runway_s": 0.3})))
+
+    started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=120)
+
+    manifest = await records.acquisitions.get(started.id)
+    assert manifest.status is AcquisitionStatus.COMPLETED, manifest.failure
+    run = tmp_path / "data/run"
+    passes = sorted(path.parent for path in run.rglob("scan.json"))
+    assert len(passes) == 5
+    for folder in passes:
+        store = folder / "gfp.ome.zarr"
+        assert (store / ACQUISITION_RECORD).exists(), "the frames as acquired, though the instrument resamples live"
+        assert not (folder / "sensor-stream").exists()
+    positions = [json.loads((folder / "scan.json").read_text())["stage_position_um"] for folder in passes]
+    assert [(position["y"], position["z"]) for position in positions] == [
+        (300, 40),
+        (460, 40),
+        (300, 200),
+        (300, 40),
+        (300, 40),
+    ], "where the stage reported it was held for each strip"
+    # The simulated camera's picture does not follow the stage, so there is nothing to solve.
+    assert f"Could not solve the stage-to-camera calibration of task {task.id}" in caplog.text
+    assert "did not shift with the stage" in caplog.text
+    assert instrument.stage_camera_calibrations() == []
+
+
+async def test_stage_camera_calibrations_lists_newest_first_and_reads_only_its_own_reports(
+    instrument: Instrument, tmp_path: Path
+) -> None:
+    folder = instrument._stage_camera_dir
+    folder.mkdir(parents=True)
+    for stamp, run_id, cams, offsets in (
+        ("20261229-101500", "run-a", {"camera_1": {}}, []),
+        (
+            "20261230-153012",
+            "run-b",
+            {"camera_1": {}, "camera_2": {}},
+            [{"reference": "camera_1", "camera": "camera_2"}],
+        ),
+    ):
+        record = {
+            "acquired_at": f"at {stamp}",
+            "run_id": run_id,
+            "task": "stage-camera-1",
+            "cameras": cams,
+            "camera_offsets": offsets,
+        }
+        (folder / f"stage-camera-{stamp}.json").write_text(json.dumps(record))
+        (folder / f"stage-camera-{stamp}.html").write_text(f"<p>{run_id}</p>")
+    (tmp_path / "outside.html").write_text("not a report")
+
+    listed = instrument.stage_camera_calibrations()
+
+    assert [(info.calibration_id, info.run_id, info.cameras, info.has_offsets) for info in listed] == [
+        ("stage-camera-20261230-153012", "run-b", ["camera_1", "camera_2"], True),
+        ("stage-camera-20261229-101500", "run-a", ["camera_1"], False),
+    ]
+    assert instrument.get_stage_camera_report_html("stage-camera-20261229-101500") == "<p>run-a</p>"
+    for unknown in ("stage-camera-20250101-000000", f"../{'../' * 6}{tmp_path.name}/outside"):
+        with pytest.raises(FileNotFoundError):
+            instrument.get_stage_camera_report_html(unknown)

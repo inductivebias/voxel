@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
+  buildCalibrationStrips,
+  calibrationOffsets,
   DEFAULT_FREE_RUN_DWELL_MS,
   freeRunTiming,
   recommendedFreeRunDwellMs,
@@ -162,4 +164,16 @@ test('updateRunEta counts down smoothly during stalls and adapts without spiking
   });
   assert.ok(next);
   assert.equal(next.estimatedEndMs, start + 250_000);
+});
+
+test('buildCalibrationStrips and calibrationOffsets round-trip independent X, Y, Z shifts', () => {
+  const strips = buildCalibrationStrips({ xStart: 4750, xEnd: 5250, y: 300, z: 40 }, { x: 80, y: 120, z: 60 });
+  assert.deepEqual(strips, [
+    { y: 300, z: 40, x_start: 4750, x_end: 5250 },
+    { y: 420, z: 40, x_start: 4750, x_end: 5250 },
+    { y: 300, z: 100, x_start: 4750, x_end: 5250 },
+    { y: 300, z: 40, x_start: 4830, x_end: 5330 },
+    { y: 300, z: 40, x_start: 4750, x_end: 5250 }
+  ]);
+  assert.deepEqual(calibrationOffsets(strips), { x: 80, y: 120, z: 60 });
 });
