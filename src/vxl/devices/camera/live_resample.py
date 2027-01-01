@@ -158,8 +158,8 @@ class LiveResamplePipeline:
         self._max_row_delay = float(np.max(self._row_delay_s)) if self._row_delay_s.size else 0.0
 
         frame_nbytes = max(1, raw_shape[0] * raw_shape[1] * self._dtype.itemsize)
-        # Keep raw-frame queue comfortably bounded within 25% of this camera's RAM budget (min 64, max 2048 frames).
-        self._max_bufs = min(2048, max(64, int(ram_budget_bytes * 0.25 // frame_nbytes)))
+        # Keep raw-frame queue comfortably bounded within 25% of this camera's RAM budget (min 64, max 8192 frames).
+        self._max_bufs = min(8192, max(64, int(ram_budget_bytes * 0.25 // frame_nbytes)))
         self._allocated_bufs = 0
         self._free_bufs: deque[np.ndarray] = deque()
         self._pending_frames: deque[tuple[np.ndarray, int, int]] = deque()  # (buf, stack_idx, frame_number)

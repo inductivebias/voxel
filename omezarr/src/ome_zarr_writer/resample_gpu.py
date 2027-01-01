@@ -97,12 +97,66 @@ def _skew_shift(g0: float, g1: float, g2: float, u: int, v: int) -> int:
 
 
 @cuda.jit
-def _cuda_splat_pixels(
-    frame: Any,
+def _cuda_prep_row_bounds(
     t0: Any,
     t1: Any,
     knots: Any,
     n_knots: int,
+    n_planes: float,
+    t_first: float,
+    t_last: float,
+    first_span: float,
+    last_span: float,
+    out_z0: Any,
+    out_z1: Any,
+    out_jlo: Any,
+    out_jhi: Any,
+) -> None:
+    """Compute per-row `(z0, z1, j_lo, j_hi)` once per row instead of once per pixel (~1500x fewer searches)."""
+    y = cuda.grid(1)  # type: ignore[misc]
+    if y >= t0.shape[0]:
+        return
+    t_start = t0[y]
+    t_end = t1[y]
+    if not (t_end > t_start):
+        out_z0[y] = 0.0
+        out_z1[y] = 0.0
+        out_jlo[y] = 0
+        out_jhi[y] = 0
+        return
+    z0 = _plane_coord(t_start, knots, n_knots, t_first, t_last, first_span, last_span)
+    z1 = _plane_coord(t_end, knots, n_knots, t_first, t_last, first_span, last_span)
+    lo_z = z0 if z0 >= 0.0 else 0.0  # noqa: FURB136
+    hi_z = z1 if z1 <= n_planes else n_planes  # noqa: FURB136
+    out_z0[y] = z0
+    out_z1[y] = z1
+    if hi_z <= lo_z:
+        out_jlo[y] = 0
+        out_jhi[y] = 0
+        return
+    zs = knots[1]
+    j_lo = _searchsorted_right(zs, lo_z, 0, n_knots) - 1
+    if j_lo < 0:  # noqa: PLR1730
+        j_lo = 0
+    j_hi = _searchsorted_right(zs, hi_z, j_lo, n_knots) + 1
+    if j_hi > n_knots:  # noqa: PLR1730
+        j_hi = n_knots
+    if j_hi < j_lo + 2:
+        j_hi = j_lo + 2 if j_lo + 2 <= n_knots else n_knots  # noqa: FURB136
+    out_jlo[y] = j_lo
+    out_jhi[y] = j_hi
+
+
+@cuda.jit
+def _cuda_splat_pixels(
+    frame: Any,
+    t0: Any,
+    t1: Any,
+    row_z0: Any,
+    row_z1: Any,
+    row_jlo: Any,
+    row_jhi: Any,
+    knots: Any,
     n_planes: float,
     t_first: float,
     t_last: float,
@@ -124,24 +178,16 @@ def _cuda_splat_pixels(
     if not (t_end > t_start):
         return
 
-    n_slots, out_h, out_w = total.shape
-    g0, g1, g2 = g[0], g[1], g[2]
-
-    z0 = _plane_coord(t_start, knots, n_knots, t_first, t_last, first_span, last_span)
-    z1 = _plane_coord(t_end, knots, n_knots, t_first, t_last, first_span, last_span)
+    z0 = row_z0[y]
+    z1 = row_z1[y]
     lo_z = z0 if z0 >= 0.0 else 0.0  # noqa: FURB136 - avoid Numba CUDA ol_max overload bug
     hi_z = z1 if z1 <= n_planes else n_planes  # noqa: FURB136
     if hi_z <= lo_z:
         return
-    zs = knots[1]
-    j_lo = _searchsorted_right(zs, lo_z, 0, n_knots) - 1
-    if j_lo < 0:  # noqa: PLR1730 - avoid Numba CUDA overload issues
-        j_lo = 0
-    j_hi = _searchsorted_right(zs, hi_z, j_lo, n_knots) + 1
-    if j_hi > n_knots:  # noqa: PLR1730
-        j_hi = n_knots
-    if j_hi < j_lo + 2:
-        j_hi = j_lo + 2 if j_lo + 2 <= n_knots else n_knots  # noqa: FURB136
+    j_lo = int(row_jlo[y])
+    j_hi = int(row_jhi[y])
+    n_slots, out_h, out_w = total.shape
+    g0, g1, g2 = g[0], g[1], g[2]
     inv_duration = 1.0 / (t_end - t_start)
 
     val = float32(frame[y, x])
@@ -323,6 +369,11 @@ class CudaPlaneAccumulator:
         self._d_frame: Any = _device_array((h, w), dtype=self.dtype)
         self._d_t0: Any = _device_array(h, dtype=np.float64)
         self._d_t1: Any = _device_array(h, dtype=np.float64)
+        self._d_z0: Any = _device_array(h, dtype=np.float64)
+        self._d_z1: Any = _device_array(h, dtype=np.float64)
+        self._d_jlo: Any = _device_array(h, dtype=np.int32)
+        self._d_jhi: Any = _device_array(h, dtype=np.int32)
+        self._row_grid = (h + 127) // 128
         self._host_staging: tuple[Any, ...] = ()
 
         self._stream = cuda.stream()
@@ -353,6 +404,10 @@ class CudaPlaneAccumulator:
             "_d_frame",
             "_d_t0",
             "_d_t1",
+            "_d_z0",
+            "_d_z1",
+            "_d_jlo",
+            "_d_jhi",
         ):
             setattr(self, attr, None)
         flush_gpu_deallocations()
@@ -448,12 +503,30 @@ class CudaPlaneAccumulator:
         self._d_t0.copy_to_device(t0_c, stream=self._stream)
         self._d_t1.copy_to_device(t1_c, stream=self._stream)
 
-        _cuda_splat_pixels[self._splat_grid, self._splat_block, self._stream](  # type: ignore[index]
-            self._d_frame,
+        _cuda_prep_row_bounds[self._row_grid, 128, self._stream](  # type: ignore[index]
             self._d_t0,
             self._d_t1,
             self._d_knots,
             self._d_knots.shape[1],
+            self._n_planes,
+            self._t_first,
+            self._t_last,
+            self._first_span,
+            self._last_span,
+            self._d_z0,
+            self._d_z1,
+            self._d_jlo,
+            self._d_jhi,
+        )
+        _cuda_splat_pixels[self._splat_grid, self._splat_block, self._stream](  # type: ignore[index]
+            self._d_frame,
+            self._d_t0,
+            self._d_t1,
+            self._d_z0,
+            self._d_z1,
+            self._d_jlo,
+            self._d_jhi,
+            self._d_knots,
             self._n_planes,
             self._t_first,
             self._t_last,
@@ -579,6 +652,8 @@ class StreamingCudaResampler:
         self._splat_block = (32, 8)
         self._splat_grid = ((binned_w + 31) // 32, (binned_h + 7) // 8)
         self._close_grid = ((out_w + 31) // 32, (out_h + 7) // 8)
+        self._row_grid = (binned_h + 127) // 128
+        self._emit_batch = min(16, max(1, ring_cap // 4))
         self.frames_used = 0
         self.frames_skipped_window = 0
 
@@ -606,6 +681,10 @@ class StreamingCudaResampler:
             self._d_binned = self._d_raw[0]
         self._d_t0: Any = _device_array(binned_h, dtype=np.float64)
         self._d_t1: Any = _device_array(binned_h, dtype=np.float64)
+        self._d_z0: Any = _device_array(binned_h, dtype=np.float64)
+        self._d_z1: Any = _device_array(binned_h, dtype=np.float64)
+        self._d_jlo: Any = _device_array(binned_h, dtype=np.int32)
+        self._d_jhi: Any = _device_array(binned_h, dtype=np.int32)
         self._host_staging: tuple[Any, ...] = ()
         # Reserve 1 extra trailing slot for a live flat-hold tail point when encoder pauses mid-sweep.
         self._knot_cap = cap
@@ -632,6 +711,10 @@ class StreamingCudaResampler:
             "_d_binned",
             "_d_t0",
             "_d_t1",
+            "_d_z0",
+            "_d_z1",
+            "_d_jlo",
+            "_d_jhi",
         ):
             setattr(self, attr, None)
         flush_gpu_deallocations()
@@ -783,29 +866,36 @@ class StreamingCudaResampler:
             )
             self._next_close_j += 1
 
-    def _emit_ready(self) -> Iterator[np.ndarray]:
-        pending: list[np.ndarray] = []
-        while self._next_emit_p < self.n_out:
-            p_abs = self.first_plane + self._next_emit_p
-            needed_j = p_abs - self._min_shift
+    def _emit_ready(self, *, force: bool = False) -> Iterator[np.ndarray]:
+        ready = 0
+        p = self._next_emit_p
+        while p < self.n_out:
+            needed_j = (self.first_plane + p) - self._min_shift
             if needed_j >= self._next_close_j:
                 break
+            ready += 1
+            p += 1
+        if ready == 0 or (not force and ready < self._emit_batch):
+            return
+        pending: list[np.ndarray] = []
+        for _ in range(ready):
             pending.append(self._d_out[self._next_emit_p % self._ring_cap].copy_to_host(stream=self._stream))
             self._next_emit_p += 1
-        if pending:
-            self._stream.synchronize()
-            yield from pending
+        self._stream.synchronize()
+        yield from pending
 
-    def _close_and_emit(self, stop_j: int) -> Iterator[np.ndarray]:
+    def _close_and_emit(self, stop_j: int, *, force_emit: bool = False) -> Iterator[np.ndarray]:
         end_j = min(stop_j, self._end_j)
         while self._next_close_j <= end_j:
             if self._next_emit_p < self.n_out:
                 safe_j = (self._next_emit_p + self.first_plane) - self._max_shift + self._ring_cap - 1
                 chunk_end = min(end_j, max(self._next_close_j, safe_j))
+                must_drain = force_emit or chunk_end < end_j
             else:
                 chunk_end = end_j
+                must_drain = force_emit
             self._close_through(chunk_end)
-            yield from self._emit_ready()
+            yield from self._emit_ready(force=must_drain)
 
     def splat_raw_frame(self, raw_frame: np.ndarray, frame_start_s: float, frame_end_s: float) -> Iterator[np.ndarray]:
         """Upload one raw frame, run fused GPU filter+bin and splat, and yield any finished C1 planes."""
@@ -884,12 +974,30 @@ class StreamingCudaResampler:
             )
         self._d_t0.copy_to_device(t0, stream=self._stream)
         self._d_t1.copy_to_device(t1, stream=self._stream)
-        _cuda_splat_pixels[self._splat_grid, self._splat_block, self._stream](  # type: ignore[index]
-            self._d_binned,
+        _cuda_prep_row_bounds[self._row_grid, 128, self._stream](  # type: ignore[index]
             self._d_t0,
             self._d_t1,
             self._d_knots,
             eff_n_knots,
+            float(self.n_planes),
+            self._t_first,
+            t_last_arg,
+            self._first_span,
+            self._last_span,
+            self._d_z0,
+            self._d_z1,
+            self._d_jlo,
+            self._d_jhi,
+        )
+        _cuda_splat_pixels[self._splat_grid, self._splat_block, self._stream](  # type: ignore[index]
+            self._d_binned,
+            self._d_t0,
+            self._d_t1,
+            self._d_z0,
+            self._d_z1,
+            self._d_jlo,
+            self._d_jhi,
+            self._d_knots,
             float(self.n_planes),
             self._t_first,
             t_last_arg,
@@ -907,6 +1015,7 @@ class StreamingCudaResampler:
     def close_all(self) -> Iterator[np.ndarray]:
         """Flush all remaining open slots/planes and release GPU memory."""
         try:
-            yield from self._close_and_emit(self._end_j)
+            yield from self._close_and_emit(self._end_j, force_emit=True)
+            yield from self._emit_ready(force=True)
         finally:
             self.release_device_buffers()
