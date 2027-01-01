@@ -558,7 +558,7 @@ class StreamingCudaResampler:
         self._stream = cuda.stream()
         self._has_keystone = keystone is not None
         self._has_spatial_op = prep.has_spatial_op
-        self._init_device_buffers(m, g, keystone, max(1024, int(initial_knot_cap)))
+        self._init_device_buffers(m, g, keystone, max(64, int(initial_knot_cap)))
 
         self._n_knots = 0
         self._peak_along = -math.inf
@@ -648,7 +648,8 @@ class StreamingCudaResampler:
         self._stream.synchronize()
         new_dev = _device_array((2, new_cap), dtype=np.float64)
         if self._n_knots:
-            new_dev[:, : self._n_knots].copy_to_device(new_host[:, : self._n_knots], stream=self._stream)
+            new_dev[0, : self._n_knots].copy_to_device(new_host[0, : self._n_knots], stream=self._stream)
+            new_dev[1, : self._n_knots].copy_to_device(new_host[1, : self._n_knots], stream=self._stream)
         self._knots_host = new_host
         self._d_knots = new_dev
         self._knot_cap = new_cap

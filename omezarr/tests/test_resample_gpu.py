@@ -312,6 +312,7 @@ def test_streaming_cuda_resampler_matches_offline_with_fused_preprocess_and_keys
         dtype=np.uint16,
         cval=0.0,
         keystone=mapping.keystone,
+        initial_knot_cap=64,
     )
     emitted: list[np.ndarray] = []
     chunk_step = 200  # 20 ms at 10 kHz
