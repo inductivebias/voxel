@@ -11,6 +11,7 @@ from vxl.instrument.stage_camera import (
     calibration_strips,
     describe,
     frame_line,
+    nominal_camera_to_stage,
     phase_correlation,
     register_volumes,
     solve,
@@ -532,3 +533,26 @@ def test_solve_camera_offset_recovers_3d_offset_across_magnification_roll_roi_an
     assert offset.offset_origin_um == pytest.approx(true_origin_offset_um, abs=0.35)
     assert float(np.max(offset.offset_scatter_um)) < 0.25
     assert offset.offset_se_um is not None
+
+
+def test_nominal_camera_to_stage_reconstructs_tilted_theoretical_matrix() -> None:
+    matrix = camera_to_stage()
+    exact = nominal_camera_to_stage(
+        matrix,
+        frame_pitch_um=FRAME_PITCH_UM,
+        pixel_row_um=PIXEL_UM,
+        pixel_col_um=PIXEL_UM,
+        sheet_angle_deg=SHEET_ANGLE_DEG,
+        scan_axis="x",
+    )
+    assert exact is not None
+    assert exact == pytest.approx(matrix)
+
+    shifted = nominal_camera_to_stage(
+        matrix, frame_pitch_um=1.2, pixel_row_um=0.4, pixel_col_um=0.35, sheet_angle_deg=60.0, scan_axis="x"
+    )
+    assert shifted is not None
+    geometry = describe(shifted, scan_axis="x")
+    assert geometry["frame_pitch_um"] == pytest.approx(1.2)
+    assert geometry["sensor_pixel_um"] == pytest.approx({"row": 0.4, "column": 0.35})
+    assert geometry["sheet_angle_deg"] == pytest.approx(60.0)

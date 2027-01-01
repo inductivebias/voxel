@@ -15,7 +15,7 @@ import math
 import os
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import cv2
@@ -697,6 +697,7 @@ def _sample_keystone_grid(
     dr = row_coeffs[0] * ug**2 + row_coeffs[1] * ug * vg + row_coeffs[2] * vg**2
     dc = col_coeffs[0] * ug**2 + col_coeffs[1] * ug * vg + col_coeffs[2] * vg**2
     grid = np.stack([dr, dc], axis=-1).astype(np.float64)
+    # Bilinear interpolation error bound on a quadratic polynomial over cell size (hu, hv).
     h = 2.0 / max(grid_size - 1, 1)
     interp_err = max(
         0.125 * h**2 * (abs(2 * row_coeffs[0]) + abs(2 * row_coeffs[2])) + 0.25 * h**2 * abs(row_coeffs[1]),
@@ -852,6 +853,47 @@ def describe(camera_to_stage: np.ndarray, *, scan_axis: str = "x") -> dict[str, 
     }
 
 
+def nominal_camera_to_stage(
+    camera_to_stage: np.ndarray,
+    *,
+    frame_pitch_um: float,
+    pixel_row_um: float,
+    pixel_col_um: float,
+    sheet_angle_deg: float | None = None,
+    scan_axis: str = "x",
+) -> np.ndarray | None:
+    """Build the expected theoretical ``camera_to_stage`` matrix from nominal optics and the solved axis mapping."""
+    if not all(math.isfinite(v) and v > 0 for v in (frame_pitch_um, pixel_row_um, pixel_col_um)):
+        return None
+    scan_idx = STAGE_AXES.index(scan_axis)
+    nominal = np.zeros((3, 3), dtype=np.float64)
+    steps = (frame_pitch_um, pixel_row_um, pixel_col_um)
+    axis_0 = int(np.argmax(np.abs(camera_to_stage[:, 0])))
+    nominal[axis_0, 0] = (1.0 if camera_to_stage[axis_0, 0] >= 0 else -1.0) * steps[0]
+
+    # Whichever sensor axis has the larger solved projection onto the scan axis carries the sheet tilt.
+    tilted_col = 1 if abs(camera_to_stage[scan_idx, 1]) >= abs(camera_to_stage[scan_idx, 2]) else 2
+    other_col = 2 if tilted_col == 1 else 1
+    remaining = [idx for idx in range(3) if idx != axis_0]
+    axis_other = max(remaining, key=lambda idx: abs(float(camera_to_stage[idx, other_col])))
+    axis_tilted = next(idx for idx in remaining if idx != axis_other)
+
+    nominal[axis_other, other_col] = (1.0 if camera_to_stage[axis_other, other_col] >= 0 else -1.0) * steps[other_col]
+    theta = (
+        math.radians(float(sheet_angle_deg))
+        if sheet_angle_deg is not None and 0 < float(sheet_angle_deg) < 90
+        else math.pi / 2
+    )
+    tilted_sign = 1.0 if camera_to_stage[axis_tilted, tilted_col] >= 0 else -1.0
+    if theta < math.pi / 2 and axis_tilted != scan_idx:
+        tilt_sign = 1.0 if camera_to_stage[scan_idx, tilted_col] >= 0 else -1.0
+        nominal[axis_tilted, tilted_col] = tilted_sign * steps[tilted_col] * math.sin(theta)
+        nominal[scan_idx, tilted_col] = tilt_sign * steps[tilted_col] * math.cos(theta)
+    else:
+        nominal[axis_tilted, tilted_col] = tilted_sign * steps[tilted_col]
+    return nominal if abs(float(np.linalg.det(nominal))) > 1e-12 else None
+
+
 @dataclass(frozen=True)
 class CameraVolume:
     """One camera's view of one calibration strip.
@@ -867,15 +909,67 @@ class CameraVolume:
 
 
 @dataclass(frozen=True)
+class PairPictures:
+    """Pictures for judging one registered pair of strips by eye.
+
+    Each holds the binned strip's brightest value along frames, rows and columns in turn: ``reference`` the
+    first strip, ``before`` the second as stored, ``after`` the second moved back by the calculated shift,
+    and ``expected`` the second moved back by the theoretical nominal optics shift (when available).
+    """
+
+    reference: tuple[np.ndarray, ...]
+    before: tuple[np.ndarray, ...]
+    after: tuple[np.ndarray, ...]
+    expected: tuple[np.ndarray, ...] | None = None
+
+
+def shift_volume(volume: np.ndarray, coarse_shift: np.ndarray) -> np.ndarray:
+    """Move ``volume`` back by ``coarse_shift`` binned voxels, filling uncovered margins with its minimum."""
+    moved = np.full_like(volume, volume.min())
+    source, target = [], []
+    for size, shift in zip(volume.shape, np.rint(coarse_shift).astype(int), strict=True):
+        source.append(slice(max(0, shift), min(size, size + shift)))
+        target.append(slice(max(0, -shift), min(size, size - shift)))
+    moved[tuple(target)] = volume[tuple(source)]
+    return moved
+
+
+def _max_views(volume: np.ndarray) -> tuple[np.ndarray, ...]:
+    return tuple(volume.max(axis=axis) for axis in range(3))
+
+
+def pair_pictures(
+    coarse_a: np.ndarray,
+    coarse_b: np.ndarray,
+    coarse_shift: np.ndarray,
+    *,
+    expected_shift: np.ndarray | None = None,
+) -> PairPictures:
+    """Picture a pair of binned strips whose second holds the first's content ``coarse_shift`` voxels further on."""
+    return PairPictures(
+        _max_views(coarse_a),
+        _max_views(coarse_b),
+        _max_views(shift_volume(coarse_b, coarse_shift)),
+        None if expected_shift is None else _max_views(shift_volume(coarse_b, expected_shift)),
+    )
+
+
+@dataclass(frozen=True)
 class CameraCalibration:
-    """One camera's solution and the registered pairs behind it.
+    """One camera's solution, the registered pairs behind it, and pictures of the strips and pairs.
 
     Each pair holds the two labels, the stage shift (um), the measured image shift with its scatter (camera
-    units), the number of blocks behind it, the coarse peak height and the solution's residuals.
+    units), the number of blocks behind it, the coarse peak height and the solution's residuals. ``previews``
+    are the binned strips' brightest values along frames, by label, ``pictures`` each pair's, and
+    ``expected_composites`` / ``calculated_composites`` every strip shifted into the first strip's frame.
     """
 
     solution: Solution
     pairs: list[dict[str, Any]]
+    previews: dict[str, np.ndarray]
+    pictures: dict[tuple[str, str], PairPictures]
+    expected_composites: dict[str, tuple[np.ndarray, ...]] = field(default_factory=dict)
+    calculated_composites: dict[str, tuple[np.ndarray, ...]] = field(default_factory=dict)
     keystone: KeystoneModel | None = None
     coarse: tuple[np.ndarray, ...] = ()
     coarse_scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
@@ -959,6 +1053,8 @@ def calibrate_camera(
     volumes: Sequence[CameraVolume],
     *,
     coarse_size: int = 160,
+    on_pair: Callable[[str, str, PairPictures], None] | None = None,
+    expected_matrix: Callable[[np.ndarray], np.ndarray | None] | None = None,
     encoder_frame_pitch_um: float | None = None,
     scan_axis: str = "x",
     timing_model: TimingModel | None = None,
@@ -966,12 +1062,13 @@ def calibrate_camera(
     sensor_offset_yx: tuple[int, int] = (0, 0),
     **blocks: Any,
 ) -> CameraCalibration:
-    """Register every pair of ``volumes`` and solve for the camera's matrices."""
+    """Register every pair of ``volumes`` and solve for the camera's matrices and keystone field."""
     if len({volume.binning for volume in volumes}) != 1:
         raise ValueError("the strips were stored with different binning")
     binning = np.asarray(volumes[0].binning)
     coarse, factors = bin_volumes([volume.frames for volume in volumes], coarse_size=coarse_size)
     scale = binning * np.asarray(factors)
+    pictures: dict[tuple[str, str], PairPictures] = {}
     inferred_sensor = sensor_shape_yx or (
         round(float(volumes[0].frames.shape[-2] * binning[1])) + sensor_offset_yx[0],
         round(float(volumes[0].frames.shape[-1] * binning[2])) + sensor_offset_yx[1],
@@ -1005,6 +1102,9 @@ def calibrate_camera(
         found = register_volumes(
             a.frames, b.frames, coarse[first], coarse[second], factors, initial_shift=initial_shift, **blocks
         )
+        pictures[a.label, b.label] = pair_pictures(coarse[first], coarse[second], found.shift / factors)
+        if on_pair is not None:
+            on_pair(a.label, b.label, pictures[a.label, b.label])
         cam_shift = found.shift * binning
         block_entries = []
         for item in found.block_shifts:
@@ -1036,6 +1136,7 @@ def calibrate_camera(
 
     _repair_inconsistent_pairs(len(volumes), order, pairs, binning, registered)
 
+    pictures = {(pair["a"], pair["b"]): pictures[pair["a"], pair["b"]] for pair in pairs}
     fit_pairs = [pair for pair in pairs if not pair.get("excluded")]
     if len(fit_pairs) < 3:
         fit_pairs = pairs
@@ -1061,10 +1162,44 @@ def calibrate_camera(
         scan_axis=scan_axis,
     )
 
+    expected_s2c: np.ndarray | None = None
+    if expected_matrix is not None and (expected_c2s := expected_matrix(solution.camera_to_stage)) is not None:
+        expected_s2c = np.linalg.inv(expected_c2s)
+        for first, second in order:
+            a, b = volumes[first], volumes[second]
+            exp_shift = (-expected_s2c @ (b.position_um - a.position_um)) / scale
+            existing = pictures[a.label, b.label]
+            pictures[a.label, b.label] = PairPictures(
+                existing.reference,
+                existing.before,
+                existing.after,
+                _max_views(shift_volume(coarse[second], exp_shift)),
+            )
+
+    origin_pos = volumes[0].position_um
+    calculated_composites = {
+        vol.label: _max_views(
+            shift_volume(vol_coarse, (-solution.stage_to_camera @ (vol.position_um - origin_pos)) / scale)
+        )
+        for vol, vol_coarse in zip(volumes, coarse, strict=True)
+    }
+    expected_composites = (
+        {
+            vol.label: _max_views(shift_volume(vol_coarse, (-expected_s2c @ (vol.position_um - origin_pos)) / scale))
+            for vol, vol_coarse in zip(volumes, coarse, strict=True)
+        }
+        if expected_s2c is not None
+        else {}
+    )
+    previews = {volume.label: binned.max(axis=0) for volume, binned in zip(volumes, coarse, strict=True)}
     return CameraCalibration(
         solution,
         pairs,
-        keystone=keystone,
+        previews,
+        pictures,
+        expected_composites,
+        calculated_composites,
+        keystone,
         coarse=tuple(coarse),
         coarse_scale=(float(scale[0]), float(scale[1]), float(scale[2])),
         sensor_shape_yx=inferred_sensor,
@@ -1191,6 +1326,7 @@ class CameraPairOffset:
     offset_se_um: np.ndarray | None
     offset_center_reference_camera: np.ndarray
     strips: list[dict[str, Any]]
+    pictures: PairPictures
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -1257,14 +1393,18 @@ def solve_camera_offset(
         return warp_affine_3d(vol_b, a_warp, b_warp, vol_a.shape)
 
     strip_entries: list[dict[str, Any]] = []
+    first_before: np.ndarray | None = None
     for label in shared_labels:
         vol_a, pos_a = ref_strips[label]
         vol_b, pos_b = cam_strips[label]
         warped_1, _ = warp_strip(vol_a, pos_a, vol_b, pos_b, center_to_origin)
+        if first_before is None:
+            first_before = warped_1
         smooth_1 = 2.0 if min(vol_a.shape) >= 64 else 1.0
         shift_1, peak = phase_correlation(vol_a, warped_1, smoothing=smooth_1)
         off_origin = center_to_origin - m_a @ (scale_a * shift_1)
 
+        # Iterative re-warp refinement removes Hanning-window shortfall and edge truncation.
         for _ in range(4):
             warped, valid = warp_strip(vol_a, pos_a, vol_b, pos_b, off_origin)
             box = _valid_crop(valid)
@@ -1288,6 +1428,14 @@ def solve_camera_offset(
     scatter = 1.4826 * np.median(np.abs(centers - med_center), axis=0)
     se = np.std(centers, axis=0, ddof=1) / math.sqrt(len(centers)) if len(centers) >= 2 else None
 
+    first_vol_a, first_pos_a = ref_strips[shared_labels[0]]
+    first_vol_b, first_pos_b = cam_strips[shared_labels[0]]
+    first_after, _ = warp_strip(first_vol_a, first_pos_a, first_vol_b, first_pos_b, med_origin)
+    pictures = PairPictures(
+        reference=_max_views(first_vol_a),
+        before=_max_views(first_before if first_before is not None else first_after),
+        after=_max_views(first_after),
+    )
     return CameraPairOffset(
         reference=reference_id,
         camera=camera_id,
@@ -1297,6 +1445,7 @@ def solve_camera_offset(
         offset_se_um=se,
         offset_center_reference_camera=reference.solution.stage_to_camera @ med_center,
         strips=strip_entries,
+        pictures=pictures,
     )
 
 
