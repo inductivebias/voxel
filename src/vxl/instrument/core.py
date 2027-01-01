@@ -436,6 +436,7 @@ class StageCameraCalibrationInfo(FrozenModel):
     task: str | None = None
     cameras: list[str] = Field(default_factory=list)
     has_offsets: bool = False
+    has_keystone: bool = False
     report_url: str | None = None
 
 
@@ -1990,6 +1991,9 @@ class Instrument:
             cameras = list(raw_cameras.keys()) if isinstance(raw_cameras, dict) else []
             raw_offsets = record.get("camera_offsets")
             has_offsets = isinstance(raw_offsets, list) and len(raw_offsets) > 0
+            has_keystone = isinstance(raw_cameras, dict) and any(
+                isinstance(entry, dict) and isinstance(entry.get("keystone"), dict) for entry in raw_cameras.values()
+            )
             found.append(
                 StageCameraCalibrationInfo(
                     calibration_id=path.stem,
@@ -1998,6 +2002,7 @@ class Instrument:
                     task=record.get("task"),
                     cameras=cameras,
                     has_offsets=has_offsets,
+                    has_keystone=has_keystone,
                 )
             )
         return found

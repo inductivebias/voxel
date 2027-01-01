@@ -34,6 +34,12 @@
     return instrument.hal.detection[cameraId]?.calibrated_pixel_size_um?.calibration_id === calibrationId;
   }
 
+  function cameraNeedsKeystoneRefresh(calibration: StageCameraCalibration, cameraId: string): boolean {
+    if (!calibration.has_keystone) return false;
+    const cal = instrument.hal.detection[cameraId]?.calibrated_pixel_size_um;
+    return cal?.calibration_id === calibration.calibration_id && cal.keystone == null;
+  }
+
   function isAllActive(calibration: StageCameraCalibration): boolean {
     const cams = calibration.cameras ?? [];
     if (cams.length > 0) {
@@ -41,6 +47,19 @@
     }
     return Object.values(instrument.hal.detection).some(
       (det) => det.calibrated_pixel_size_um?.calibration_id === calibration.calibration_id
+    );
+  }
+
+  function anyNeedsKeystoneRefresh(calibration: StageCameraCalibration): boolean {
+    if (!calibration.has_keystone) return false;
+    const cams = calibration.cameras ?? [];
+    if (cams.length > 0) {
+      return cams.some((camId) => cameraNeedsKeystoneRefresh(calibration, camId));
+    }
+    return Object.values(instrument.hal.detection).some(
+      (det) =>
+        det.calibrated_pixel_size_um?.calibration_id === calibration.calibration_id &&
+        det.calibrated_pixel_size_um.keystone == null
     );
   }
 </script>
@@ -75,16 +94,18 @@
           </div>
           {#if cams.length <= 1}
             {@const singleCam = cams[0]}
-            {#if allActive}
+            {#if allActive && !anyNeedsKeystoneRefresh(calibration)}
               <Badge tone="success">{singleCam ? `${displayName(singleCam)} active` : 'Active'}</Badge>
             {:else}
               <Button
                 variant="quiet"
                 size="xs"
                 disabled={instrument.busy || instrument.edits.pending}
-                title={singleCam
-                  ? `Accept this calibration's measured pixel size for ${displayName(singleCam)}`
-                  : "Accept this calibration's measured pixel sizes in config.yaml"}
+                title={allActive
+                  ? 'Re-accept this calibration to populate its keystone model in config.yaml'
+                  : singleCam
+                    ? `Accept this calibration's measured pixel size for ${displayName(singleCam)}`
+                    : "Accept this calibration's measured pixel sizes in config.yaml"}
                 onclick={() =>
                   reportFailure(
                     instrument.acceptStageCameraCalibration(
@@ -93,38 +114,43 @@
                     )
                   )}
               >
-                {singleCam ? `Accept ${displayName(singleCam)}` : 'Accept'}
+                {allActive ? 'Re-accept' : singleCam ? `Accept ${displayName(singleCam)}` : 'Accept'}
               </Button>
             {/if}
-          {:else if allActive}
+          {:else if allActive && !anyNeedsKeystoneRefresh(calibration)}
             <Badge tone="success">All active</Badge>
           {:else}
             <Button
               variant="quiet"
               size="xs"
               disabled={instrument.busy || instrument.edits.pending}
-              title="Accept this calibration for all cameras in this report (including inter-camera offset)"
+              title={allActive
+                ? 'Re-accept this calibration for all cameras to populate keystone models in config.yaml'
+                : 'Accept this calibration for all cameras in this report (including inter-camera offset)'}
               onclick={() => reportFailure(instrument.acceptStageCameraCalibration(calibration.calibration_id))}
             >
-              Accept all
+              {allActive ? 'Re-accept all' : 'Accept all'}
             </Button>
           {/if}
         </div>
         {#if cams.length > 1}
           <div class="flex flex-wrap items-center gap-1.5">
             {#each cams as camId (camId)}
-              {#if isCameraActive(calibration.calibration_id, camId)}
+              {#if isCameraActive(calibration.calibration_id, camId) && !cameraNeedsKeystoneRefresh(calibration, camId)}
                 <Badge tone="success">{displayName(camId)} active</Badge>
               {:else}
+                {@const needsRefresh = cameraNeedsKeystoneRefresh(calibration, camId)}
                 <Button
                   variant="quiet"
                   size="xs"
                   disabled={instrument.busy || instrument.edits.pending}
-                  title={`Accept this calibration for ${displayName(camId)} only`}
+                  title={needsRefresh
+                    ? `Re-accept this calibration for ${displayName(camId)} to populate its keystone model`
+                    : `Accept this calibration for ${displayName(camId)} only`}
                   onclick={() =>
                     reportFailure(instrument.acceptStageCameraCalibration(calibration.calibration_id, [camId]))}
                 >
-                  Accept {displayName(camId)}
+                  {needsRefresh ? `Re-accept ${displayName(camId)}` : `Accept ${displayName(camId)}`}
                 </Button>
               {/if}
             {/each}

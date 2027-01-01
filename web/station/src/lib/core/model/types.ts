@@ -393,6 +393,7 @@ export interface StageCameraCalibration {
   task: string | null;
   cameras?: string[];
   has_offsets?: boolean;
+  has_keystone?: boolean;
   report_url: string | null;
 }
 
