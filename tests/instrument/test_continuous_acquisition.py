@@ -2047,10 +2047,12 @@ async def test_live_resample_writes_raw_l0_s1_when_sensor_stream_not_kept(
     await add_free_run_line(instrument, dwell_time_ms=100.0)
     monkeypatch.setattr(instrument, "_finalize_live_resample", lambda *_args, **_kwargs: None)
     captured_settings: list[Any] = []
+    captured_emit_preview: list[bool] = []
     original_open = free_running_camera.open_stack
 
     async def spy_open(*args: Any, **kwargs: Any) -> LocalLocation:
         captured_settings.append(kwargs["settings"])
+        captured_emit_preview.append(bool(kwargs.get("emit_preview", True)))
         return await original_open(*args, **kwargs)
 
     monkeypatch.setattr(instrument._hal.cameras["camera_1"], "open_stack", spy_open)
@@ -2058,6 +2060,7 @@ async def test_live_resample_writes_raw_l0_s1_when_sensor_stream_not_kept(
     await asyncio.wait_for(instrument.wait_acquisition(), timeout=30)
 
     assert len(captured_settings) == 1
+    assert captured_emit_preview == [False], "raw preview must be suppressed whenever live_resample is active"
     s1_settings = captured_settings[0]
     if keep_sensor_stream:
         assert s1_settings.max_level == ScaleLevel.L3

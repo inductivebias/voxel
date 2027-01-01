@@ -4366,6 +4366,12 @@ class Instrument:
 
         # Validate every channel before any writer starts opening a dataset.
         kwargs_by_channel = {ch_id: stack_kwargs(ch_id) for ch_id in channels}
+        suppress_raw_preview = bool(
+            frames is not None
+            and settings.live_resample
+            and not live_resample_plans
+            and not self._is_stage_camera_strip(volume)
+        )
         opened = await _gather_hardware(
             *(
                 ch.camera.open_stack(
@@ -4376,6 +4382,7 @@ class Instrument:
                     magnification=self._hal.topology.detection[self._channel_config(ch_id).detection].magnification,
                     settings=settings,
                     live_resample=None if live_resample_plans is None else live_resample_plans.get(ch_id),
+                    emit_preview=not suppress_raw_preview,
                     **kwargs_by_channel[ch_id],
                 )
                 for ch_id, ch in channels.items()

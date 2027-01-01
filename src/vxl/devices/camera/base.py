@@ -310,6 +310,7 @@ class CameraController(DeviceController["Camera"]):
         self._frame_numbers: list[int] = []
         self._frame_numbers_reported = True
         self._stack_record: _StackRecord | None = None
+        self._emit_preview = True
         self._stop_requested = False
         self._previewer = PreviewGenerator(sink=self._on_preview_frame, uid=device.uid)
         self._writer: OMEZarrWriter | None = None
@@ -695,6 +696,7 @@ class CameraController(DeviceController["Camera"]):
         darkfield: dict[str, Any] | None = None,
         identity: StackIdentity | None = None,
         live_resample: LiveResamplePlan | None = None,
+        emit_preview: bool = True,
     ) -> DatasetLocation:
         """Prepare the camera + writer for a stack and return its durable dataset location.
 
@@ -721,6 +723,7 @@ class CameraController(DeviceController["Camera"]):
         self._frame_numbers_reported = True
         self._stack_record = None
         self._live_resample = None
+        self._emit_preview = emit_preview
         self._previewer.reset_stream()
         self._task = None
         self._task_kind = None
@@ -1127,11 +1130,14 @@ class CameraController(DeviceController["Camera"]):
                         break
                 else:
                     frame, index = await self._capture_into_writer(writer)
-                    try:
-                        self._previewer.submit_frame(frame, index, valid_bits=self._valid_bits())
-                    except Exception:
+                    if self._emit_preview:
+                        try:
+                            self._previewer.submit_frame(frame, index, valid_bits=self._valid_bits())
+                        except Exception:
+                            frame.close()
+                            raise
+                    else:
                         frame.close()
-                        raise
         finally:
             if pipeline is not None:
                 pipeline.mark_frames_done()
