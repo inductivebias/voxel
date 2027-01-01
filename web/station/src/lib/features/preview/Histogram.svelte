@@ -19,6 +19,7 @@
     catalog: ColormapCatalog;
     centerControl: Snippet<[columnWidth: number]>;
     dataTypeMax?: number;
+    svgHeight?: number;
     visible?: boolean;
     onVisibilityChange?: (visible: boolean) => void;
   }
@@ -34,13 +35,13 @@
     catalog,
     centerControl,
     dataTypeMax = 65535,
+    svgHeight = 52,
     visible,
     onVisibilityChange
   }: Props = $props();
 
   // ── Constants ─────────────────────────────────────────────────────
 
-  const svgHeight = 40;
   const labelGap = 4;
   const gradientId = `ch-grad-${Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => b.toString(16).padStart(2, '0')).join('')}`;
 
@@ -61,8 +62,11 @@
 
   const hasValidData = $derived(!!histData && histData.length > 0);
   const numBins = $derived(histData?.length || 1);
-  const startBin = $derived(Math.floor((windowMin / dataTypeMax) * (numBins - 1)));
-  const endBin = $derived(Math.ceil((windowMax / dataTypeMax) * (numBins - 1)));
+  const startBin = $derived(Math.max(0, Math.min(numBins - 2, Math.floor((windowMin / dataTypeMax) * (numBins - 1)))));
+  const endBin = $derived(
+    Math.max(startBin + 1, Math.min(numBins - 1, Math.ceil((windowMax / dataTypeMax) * (numBins - 1))))
+  );
+  const isZoomedWindow = $derived(windowMin > 0 || windowMax < dataTypeMax);
   const minIntensity = $derived(Math.round(levelsMin * dataTypeMax));
   const maxIntensity = $derived(Math.round(levelsMax * dataTypeMax));
 
@@ -216,27 +220,55 @@
 
   useEventListener(() => histContainerEl, 'wheel', onHistWheel, { passive: false });
 
-  // ── Handlers: Auto Fit & Auto Levels ──────────────────────────────
+  // ── Handlers: Min/Max Fit & Auto Levels ───────────────────────────
 
-  function autoFit() {
-    if (!hasValidData || !histData) return;
-    let lo = 0;
-    let hi = numBins - 1;
+  function imageBinRange(): { lo: number; hi: number } | null {
+    if (!hasValidData || !histData) return null;
+    let lo = -1;
+    let hi = -1;
     for (let i = 0; i < numBins; i++) {
       if (histData[i] > 0) {
         lo = i;
         break;
       }
     }
-    for (let i = numBins - 1; i >= 0; i--) {
+    if (lo < 0) return null;
+    for (let i = numBins - 1; i >= lo; i--) {
       if (histData[i] > 0) {
         hi = i;
         break;
       }
     }
-    const pad = (hi - lo) * 0.15;
-    windowMin = Math.round((Math.max(0, lo - pad) / (numBins - 1)) * dataTypeMax);
-    windowMax = Math.round((Math.min(numBins - 1, hi + pad) / (numBins - 1)) * dataTypeMax);
+    return { lo, hi };
+  }
+
+  function fitMinMax() {
+    const range = imageBinRange();
+    if (!range) return;
+    const minSpan = Math.max(1, Math.ceil((dataTypeMax + 1) / numBins));
+    let nextMin = Math.floor((range.lo / numBins) * (dataTypeMax + 1));
+    let nextMax = Math.min(dataTypeMax, Math.ceil(((range.hi + 1) / numBins) * (dataTypeMax + 1)) - 1);
+    if (nextMax - nextMin < minSpan) {
+      if (nextMin + minSpan <= dataTypeMax) nextMax = nextMin + minSpan;
+      else nextMin = Math.max(0, nextMax - minSpan);
+    }
+    windowMin = nextMin;
+    windowMax = nextMax;
+  }
+
+  function autoFit() {
+    const range = imageBinRange();
+    if (!range) return;
+    const minSpan = Math.max(1, Math.ceil((dataTypeMax + 1) / numBins));
+    const pad = Math.max(1, (range.hi - range.lo) * 0.15);
+    let nextMin = Math.round((Math.max(0, range.lo - pad) / (numBins - 1)) * dataTypeMax);
+    let nextMax = Math.round((Math.min(numBins - 1, range.hi + pad) / (numBins - 1)) * dataTypeMax);
+    if (nextMax - nextMin < minSpan) {
+      if (nextMin + minSpan <= dataTypeMax) nextMax = nextMin + minSpan;
+      else nextMin = Math.max(0, nextMax - minSpan);
+    }
+    windowMin = nextMin;
+    windowMax = nextMax;
   }
 
   function resetWindow() {
@@ -360,13 +392,44 @@
     </div>
   {/if}
 
-  <div class="flex items-center justify-between">
+  <div class="flex items-center justify-between gap-1">
     <span class="hist-input">
       {@render intensity(windowMin, (next) => setWindow('min', next), 'Window minimum')}
     </span>
 
-    <div class="mx-2 min-w-0 flex-1">
+    <div class="mx-1 min-w-0 flex-1">
       {@render centerControl(columnWidth)}
+    </div>
+
+    <div class="flex shrink-0 items-center gap-0.5">
+      <button
+        type="button"
+        class="hist-btn"
+        disabled={!hasValidData}
+        title="Rescale histogram axis to the minimum and maximum values in the image"
+        onclick={fitMinMax}
+      >
+        Min/Max
+      </button>
+      {#if isZoomedWindow}
+        <button
+          type="button"
+          class="hist-btn"
+          title="Reset histogram axis to full bit-depth range (0–{dataTypeMax})"
+          onclick={resetWindow}
+        >
+          Full
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="hist-btn"
+        disabled={!hasValidData}
+        title="Auto-level contrast handles"
+        onclick={autoLevels}
+      >
+        Auto
+      </button>
     </div>
 
     <span class="hist-input hist-input-right">
@@ -379,8 +442,9 @@
       {@render histSvg()}
     </ContextMenu.Trigger>
     <ContextMenu.Content class="min-w-36" side="top" align="start">
+      <ContextMenu.Item onSelect={fitMinMax} disabled={!hasValidData}>Fit Min/Max</ContextMenu.Item>
+      <ContextMenu.Item onSelect={autoFit} disabled={!hasValidData}>Auto Fit (Padded)</ContextMenu.Item>
       <ContextMenu.Item onSelect={autoLevels} disabled={!hasValidData}>Auto Levels</ContextMenu.Item>
-      <ContextMenu.Item onSelect={autoFit} disabled={!hasValidData}>Auto Fit</ContextMenu.Item>
       <ContextMenu.Separator />
       <ContextMenu.Item onSelect={resetWindow}>Reset Window</ContextMenu.Item>
       {#if onVisibilityChange}
@@ -441,5 +505,30 @@
   .floating-input {
     position: absolute;
     top: 0;
+  }
+
+  .hist-btn {
+    padding: 1px 4px;
+    font-size: 0.65rem;
+    line-height: 1.25;
+    color: var(--color-fg-muted);
+    background: var(--color-element-bg);
+    border: 1px solid var(--color-control-line);
+    border-radius: 2px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition:
+      color 0.15s ease,
+      background-color 0.15s ease;
+  }
+
+  .hist-btn:hover:not(:disabled) {
+    color: var(--color-fg);
+    background: var(--color-element-hover);
+  }
+
+  .hist-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
   }
 </style>

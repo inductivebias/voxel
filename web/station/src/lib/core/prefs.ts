@@ -54,6 +54,8 @@ export const prefs = {
   viewer: {
     mode: pref<ViewerMode>('ui:viewer:mode', 'fov'),
     channelsVisible: pref('ui:viewer:channels-visible', true),
+    channelsWidth: pref('ui:viewer:channels-width', 288),
+    histogramHeight: pref('ui:viewer:histogram-height', 52),
     navigatorVisible: pref('ui:viewer:navigator-visible', false),
     crosshairVisible: pref('ui:viewer:crosshair-visible', false),
     crosshairIndependent: pref('ui:viewer:crosshair-independent', true),
