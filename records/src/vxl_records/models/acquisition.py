@@ -172,6 +172,7 @@ class LineScan(RecordModel):
     """
 
     axis: Literal["x", "y", "z"] = "x"
+    mode: Literal["free_run", "triggered"] | None = None
     start: float = Field(allow_inf_nan=False)
     end: float = Field(allow_inf_nan=False)
     spacing: float = Field(gt=0, allow_inf_nan=False)

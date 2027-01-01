@@ -16,6 +16,8 @@
     createPositionTask,
     deviceReady,
     type DownscaleType,
+    effectiveScanMode,
+    forcedFreeRunCameras,
     type Instrument,
     isLoaded,
     type PlannedVolume,
@@ -387,7 +389,7 @@
       };
       for (const task of tasks) {
         if (!selectedTaskSet.has(task.id) || !task.scan) continue;
-        if (wiring.mode === 'free_run') {
+        if (effectiveScanMode(task.scan, wiring) === 'free_run') {
           if (task.scan.dwell_time_ms == null) {
             out.push({
               tone: 'block',
@@ -408,6 +410,17 @@
             );
             for (const warning of timing?.warnings ?? []) pushWarning(task, warning);
           }
+          continue;
+        }
+        const forcedCams = forcedFreeRunCameras(source.hal, [
+          ...new Set(task.profiles.flatMap((profileId) => profileCameraIds(source, profileId)))
+        ]);
+        if (forcedCams.length > 0) {
+          out.push({
+            tone: 'block',
+            text: `Task ${tasks.indexOf(task) + 1}: TTL-triggered mode is unavailable because ${forcedCams.join(', ')} has free_run: true in config.yaml`,
+            link: { label: 'Edit task', href: resolve(TASK_ROUTE, { ...routeParams, taskId: task.id }) }
+          });
           continue;
         }
         for (const profileId of task.profiles) {
@@ -467,7 +480,9 @@
 
   /** Free-run sweeps take one dwell time per plane; null for triggered volumes. */
   function freeRunSeconds(source: Instrument, item: PlannedVolume): number | null {
-    if (source.hal.continuous_scan?.mode !== 'free_run' || item.scan?.dwell_time_ms == null) return null;
+    if (effectiveScanMode(item.scan, source.hal.continuous_scan) !== 'free_run' || item.scan?.dwell_time_ms == null) {
+      return null;
+    }
     return (framesOf(item) * item.scan.dwell_time_ms) / 1000;
   }
 
