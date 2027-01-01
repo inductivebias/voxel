@@ -137,6 +137,13 @@ class WriterSettings(BaseModel):
         default=True,
         description="Apply accepted quadratic sensor-plane keystone correction during calibrated live resampling",
     )
+    direct_gpu_resample: bool = Field(
+        default=True,
+        description=(
+            "Stream raw frames straight into GPU preprocessing and resampling during capture without writing "
+            "S1 to disk (requires use_gpu=True and keep_sensor_stream=False)"
+        ),
+    )
 
     @property
     def chunk_shape(self) -> UIVec3D:

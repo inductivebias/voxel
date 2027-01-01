@@ -30,7 +30,7 @@ from vxl.devices.daq.hub_ni import NiDaqmx
 from vxl.devices.daq.hub_ni.resources import NiTaskLease
 
 from .base import PassAssociator, PositionRecorder, RecordedPass, RecorderArm
-from .free_run import FreeRunArm, FreeRunRecording, FreeRunTracker
+from .free_run import FreeRunArm, FreeRunLiveDelta, FreeRunRecording, FreeRunTracker
 
 # The drain worker reads once a block of this duration is available on every input.
 _BLOCK_S = 0.02
@@ -150,6 +150,16 @@ class _Pass:
     def mark_motion(self) -> None:
         with self._read_lock, self._state_lock:
             self._associator().mark_motion(self._acquired())
+
+    def read_live_delta(self, trace_from: int = 0, exposure_from: Mapping[str, int] | None = None) -> FreeRunLiveDelta:
+        with self._state_lock:
+            sink = self.associator
+            if not isinstance(sink, FreeRunTracker):
+                return FreeRunLiveDelta(
+                    trace_next=trace_from,
+                    exposure_next={k: int(v) for k, v in (exposure_from or {}).items()},
+                )
+            return sink.read_live_delta(trace_from, exposure_from)
 
     def finish(self, timeout_s: float) -> PassAssociator | FreeRunTracker:
         """Stop the clock, drain the remaining samples, close everything, and return the filled sink."""
@@ -420,6 +430,17 @@ class NiPositionRecorder(PositionRecorder):
         if not isinstance(sink, PassAssociator):
             raise TypeError("the triggered pass lost its associator")
         return sink.result(recording.readback, validate=False)
+
+    def read_live_free_run(
+        self, trace_from: int = 0, exposure_from: Mapping[str, int] | None = None
+    ) -> FreeRunLiveDelta:
+        recording = self._pass
+        if recording is None:
+            return FreeRunLiveDelta(
+                trace_next=trace_from,
+                exposure_next={k: int(v) for k, v in (exposure_from or {}).items()},
+            )
+        return recording.read_live_delta(trace_from, exposure_from)
 
     def finish_free_run(self, timeout_s: float) -> FreeRunRecording:
         recording = self._require_pass()

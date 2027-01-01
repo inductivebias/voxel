@@ -10,13 +10,22 @@ from .base import (
     RecorderArm,
     RecorderState,
 )
-from .free_run import FrameTimes, FreeRunArm, FreeRunRecording, FreeRunTracker, match_frames, reconcile_edges
+from .free_run import (
+    FrameTimes,
+    FreeRunArm,
+    FreeRunLiveDelta,
+    FreeRunRecording,
+    FreeRunTracker,
+    match_frames,
+    reconcile_edges,
+)
 from .simulated import SimulatedPositionRecorder
 
 __all__ = [
     "FramePosition",
     "FrameTimes",
     "FreeRunArm",
+    "FreeRunLiveDelta",
     "FreeRunRecording",
     "FreeRunTracker",
     "PassAssociator",
