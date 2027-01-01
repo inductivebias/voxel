@@ -22,6 +22,7 @@ from vxl.devices.camera.base import (
     TriggerMode,
     TriggerPolarity,
 )
+from vxl.devices.camera.live_resample import LiveResamplePlan, LiveResampleResult
 from vxl.preview import PreviewViewport
 
 if TYPE_CHECKING:
@@ -119,6 +120,8 @@ class CameraHandle(DeviceHandle[Camera]):
         channel_color: str = "FFFFFF",
         darkfield: dict[str, Any] | None = None,
         identity: StackIdentity | None = None,
+        live_resample: LiveResamplePlan | None = None,
+        emit_preview: bool = True,
     ) -> DatasetLocation:
         """Prepare camera and writer for a stack acquisition; return its durable dataset location.
 
@@ -145,8 +148,29 @@ class CameraHandle(DeviceHandle[Camera]):
             channel_color=channel_color,
             darkfield=darkfield,
             identity=identity,
+            live_resample=live_resample,
+            emit_preview=emit_preview,
         )
         return _DATASET_LOCATION_ADAPTER.validate_python(result)
+
+    async def push_resample_timing(
+        self,
+        exposure_s: list[float],
+        encoder_t_s: list[float],
+        encoder_um: list[float],
+    ) -> None:
+        """Stream incremental DAQ exposure and encoder timing to the camera's direct-GPU resampler."""
+        await self.call("push_resample_timing", exposure_s, encoder_t_s, encoder_um)
+
+    async def finish_live_resample(
+        self,
+        exposure_s: list[float],
+        encoder_t_s: list[float],
+        encoder_um: list[float],
+    ) -> LiveResampleResult:
+        """Deliver final DAQ timing and wait for the camera's direct-GPU resampler to finish C1."""
+        value = await self.call("finish_live_resample", exposure_s, encoder_t_s, encoder_um)
+        return value if isinstance(value, LiveResampleResult) else LiveResampleResult.model_validate(value)
 
     async def update_dataset_darkfield(
         self,

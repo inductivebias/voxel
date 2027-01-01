@@ -10,6 +10,7 @@ from .base import (
     StorageStatus,
 )
 from .handle import CameraHandle
+from .live_resample import LiveResamplePlan, LiveResampleResult
 
 __all__ = [
     "Camera",
@@ -18,6 +19,8 @@ __all__ = [
     "CameraMode",
     "CaptureState",
     "FrameNumbers",
+    "LiveResamplePlan",
+    "LiveResampleResult",
     "SensorROI",
     "SensorReadout",
     "StackIdentity",

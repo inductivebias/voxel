@@ -2,11 +2,12 @@
 
 import math
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from numba import cuda, float32
 
+from ome_zarr_writer.preprocess import PreprocessConfig, _cuda_bin_dispatch
 from ome_zarr_writer.pyramid_gpu import flush_gpu_deallocations, is_gpu_available
 from ome_zarr_writer.resample import _accumulate_coverage, _int_bounds
 
@@ -101,6 +102,7 @@ def _cuda_splat_pixels(
     t0: Any,
     t1: Any,
     knots: Any,
+    n_knots: int,
     n_planes: float,
     t_first: float,
     t_last: float,
@@ -123,7 +125,6 @@ def _cuda_splat_pixels(
         return
 
     n_slots, out_h, out_w = total.shape
-    n_knots = knots.shape[1]
     g0, g1, g2 = g[0], g[1], g[2]
 
     z0 = _plane_coord(t_start, knots, n_knots, t_first, t_last, first_span, last_span)
@@ -452,6 +453,7 @@ class CudaPlaneAccumulator:
             self._d_t0,
             self._d_t1,
             self._d_knots,
+            self._d_knots.shape[1],
             self._n_planes,
             self._t_first,
             self._t_last,
@@ -468,6 +470,442 @@ class CudaPlaneAccumulator:
             _accumulate_coverage(self.coverage, t0_c, t1_c, self._ttl)
 
     def close_all(self) -> Iterator[np.ndarray]:
+        try:
+            yield from self._close_and_emit(self._end_j)
+        finally:
+            self.release_device_buffers()
+
+
+class StreamingCudaResampler:
+    """In-flight GPU pipeline: raw frame -> GPU pre-filter/binning -> GPU affine+keystone splat -> C1 planes.
+
+    Encoder knots stream in incrementally via :meth:`append_encoder_trace` as the DAQ drains aligned
+    sample blocks, so raw frames never hit disk or leave the GPU between preprocessing and resampling.
+    """
+
+    def __init__(
+        self,
+        raw_shape: tuple[int, int],
+        matrix: np.ndarray,
+        out_shape: tuple[int, int, int],
+        *,
+        first_plane: int,
+        n_planes: int,
+        first_boundary: float,
+        plane_spacing: float,
+        direction: Literal[1, -1] = 1,
+        planned_speed: float = 100.0,
+        exposure_s: float = 0.001,
+        preprocess: PreprocessConfig | None = None,
+        row_delay_s: np.ndarray | None = None,
+        delta_s: float = 0.0,
+        dtype: np.dtype | type = np.uint16,
+        cval: float = 0.0,
+        keystone: np.ndarray | None = None,
+        initial_knot_cap: int = 131_072,
+    ) -> None:
+        raw_h, raw_w = raw_shape
+        prep = preprocess if preprocess is not None else PreprocessConfig()
+        self._preprocess = prep
+        self._raw_shape = (raw_h, raw_w)
+        binned_h = max(1, raw_h // prep.bin_y)
+        binned_w = max(1, raw_w // prep.bin_x)
+        self._binned_shape = (binned_h, binned_w)
+
+        n_out, out_h, out_w = out_shape
+        self.out_shape = out_shape
+        self.first_plane = first_plane
+        self.n_out = n_out
+        self.n_planes = int(n_planes)
+        self.dtype = np.dtype(dtype)
+        self.rint, self._lo_val, self._hi_val = _int_bounds(self.dtype)
+        self.cval = float(cval)
+
+        self._first_boundary = float(first_boundary)
+        self._plane_spacing = float(plane_spacing)
+        self._direction = 1 if direction >= 0 else -1
+        self._nominal_span = float(plane_spacing) / max(float(planned_speed), 1e-6)
+        self._delta_s = float(delta_s)
+        self._row_delay_s = (
+            np.zeros(binned_h, dtype=np.float64)
+            if row_delay_s is None
+            else np.ascontiguousarray(row_delay_s, dtype=np.float64)
+        )
+        if self._row_delay_s.shape != (binned_h,):
+            raise ValueError(f"row_delay_s shape {self._row_delay_s.shape} != ({binned_h},)")
+        self._max_row_delay = float(np.max(self._row_delay_s)) if self._row_delay_s.size else 0.0
+
+        m = np.ascontiguousarray(matrix, dtype=np.float64)
+        g = _mapping_skew(m)
+        self._g_host = g
+        us = np.array([0, out_h - 1], dtype=np.float64)
+        vs = np.array([0, out_w - 1], dtype=np.float64)
+        shifts = np.floor(g[0] * us[:, None] + g[1] * vs[None, :] + g[2]).astype(np.int64)
+        self._max_shift = int(shifts.max())
+        self._min_shift = int(shifts.min())
+        self._margin = math.ceil(abs(g[0]) + abs(g[1])) + 2
+
+        frame_span = math.ceil(
+            (float(exposure_s) + self._max_row_delay) * max(float(planned_speed), 1e-6) / plane_spacing
+        )
+        slot_cap = max(16, 2 * self._margin + frame_span + 16)
+        ring_cap = max(8, self._max_shift - self._min_shift + 4)
+        self._slot_cap = slot_cap
+        self.n_slots = slot_cap
+        self._ring_cap = ring_cap
+        self.open_planes = ring_cap
+
+        self._stream = cuda.stream()
+        self._has_keystone = keystone is not None
+        self._has_spatial_op = prep.has_spatial_op
+        self._init_device_buffers(m, g, keystone, max(64, int(initial_knot_cap)))
+
+        self._n_knots = 0
+        self._peak_along = -math.inf
+        self._prev_raw_t: float | None = None
+        self._prev_raw_z: float | None = None
+        self._started = False
+        self._finished = False
+        self._latest_enc_t = -math.inf
+        self._t_first = 0.0
+        self._t_last = 0.0
+        self._first_span = self._nominal_span
+        self._last_span = self._nominal_span
+
+        self._next_close_j = min(first_plane - self._max_shift, -self._margin)
+        self._end_j = first_plane + n_out - 1 - self._min_shift
+        self._next_emit_p = 0
+
+        self._splat_block = (32, 8)
+        self._splat_grid = ((binned_w + 31) // 32, (binned_h + 7) // 8)
+        self._close_grid = ((out_w + 31) // 32, (out_h + 7) // 8)
+        self.frames_used = 0
+        self.frames_skipped_window = 0
+
+    def _init_device_buffers(self, m: np.ndarray, g: np.ndarray, keystone: np.ndarray | None, cap: int) -> None:
+        _, out_h, out_w = self.out_shape
+        raw_h, raw_w = self._raw_shape
+        binned_h, binned_w = self._binned_shape
+        self._d_m: Any = cuda.to_device(np.ascontiguousarray(m, dtype=np.float32))
+        self._d_g: Any = cuda.to_device(g)
+        ks_arr = (
+            np.zeros(10, dtype=np.float32) if keystone is None else np.ascontiguousarray(keystone, dtype=np.float32)
+        )
+        self._d_ks: Any = cuda.to_device(ks_arr)
+        self._d_total: Any = _device_array((self._slot_cap, out_h, out_w), dtype=np.float32)
+        self._d_weight: Any = _device_array((self._slot_cap, out_h, out_w), dtype=np.float32)
+        self._d_total[:] = 0.0
+        self._d_weight[:] = 0.0
+        self._d_out: Any = _device_array((self._ring_cap, out_h, out_w), dtype=self.dtype)
+        self._d_raw: Any = _device_array((1, raw_h, raw_w), dtype=self.dtype)
+        if self._has_spatial_op:
+            self._d_binned_3d: Any = _device_array((1, binned_h, binned_w), dtype=self.dtype)
+            self._d_binned: Any = self._d_binned_3d[0]
+        else:
+            self._d_binned_3d = self._d_raw
+            self._d_binned = self._d_raw[0]
+        self._d_t0: Any = _device_array(binned_h, dtype=np.float64)
+        self._d_t1: Any = _device_array(binned_h, dtype=np.float64)
+        self._host_staging: tuple[Any, ...] = ()
+        # Reserve 1 extra trailing slot for a live flat-hold tail point when encoder pauses mid-sweep.
+        self._knot_cap = cap
+        self._knots_host = np.empty((2, cap), dtype=np.float64)
+        self._d_knots: Any = _device_array((2, cap), dtype=np.float64)
+
+    @property
+    def latest_encoder_time_s(self) -> float:
+        return self._latest_enc_t
+
+    def release_device_buffers(self) -> None:
+        """Release all CUDA device allocations owned by this streaming resampler."""
+        self._host_staging = ()
+        for attr in (
+            "_d_knots",
+            "_d_m",
+            "_d_g",
+            "_d_ks",
+            "_d_total",
+            "_d_weight",
+            "_d_out",
+            "_d_raw",
+            "_d_binned_3d",
+            "_d_binned",
+            "_d_t0",
+            "_d_t1",
+        ):
+            setattr(self, attr, None)
+        flush_gpu_deallocations()
+
+    def _ensure_knot_capacity(self, needed: int) -> None:
+        if needed + 1 <= self._knot_cap:
+            return
+        new_cap = self._knot_cap
+        while new_cap < needed + 1:
+            new_cap *= 2
+        new_host = np.empty((2, new_cap), dtype=np.float64)
+        if self._n_knots:
+            new_host[:, : self._n_knots] = self._knots_host[:, : self._n_knots]
+        self._stream.synchronize()
+        new_dev = _device_array((2, new_cap), dtype=np.float64)
+        if self._n_knots:
+            new_dev[0, : self._n_knots].copy_to_device(new_host[0, : self._n_knots], stream=self._stream)
+            new_dev[1, : self._n_knots].copy_to_device(new_host[1, : self._n_knots], stream=self._stream)
+        self._knots_host = new_host
+        self._d_knots = new_dev
+        self._knot_cap = new_cap
+
+    def _extract_window_knots(self, new_t: np.ndarray, new_z: np.ndarray) -> tuple[list[float], list[float]]:
+        out_t: list[float] = []
+        out_z: list[float] = []
+        n_planes_f = float(self.n_planes)
+        for tk, zk in zip(new_t.tolist(), new_z.tolist(), strict=True):
+            if self._finished:
+                break
+            if not self._started:
+                if zk < 0.0:
+                    self._prev_raw_t, self._prev_raw_z = tk, zk
+                    continue
+                if zk == 0.0 or self._prev_raw_t is None or self._prev_raw_z is None:
+                    t0 = tk if zk == 0.0 else tk - zk * self._nominal_span
+                else:
+                    t0 = self._prev_raw_t + (0.0 - self._prev_raw_z) / (zk - self._prev_raw_z) * (tk - self._prev_raw_t)
+                self._started, self._t_first = True, t0
+                out_t.append(t0)
+                out_z.append(0.0)
+                self._prev_raw_t, self._prev_raw_z = t0, 0.0
+                if zk <= 0.0:
+                    continue
+            prev_t = out_t[-1] if out_t else (self._knots_host[0, self._n_knots - 1] if self._n_knots else -math.inf)
+            prev_z = out_z[-1] if out_z else (self._knots_host[1, self._n_knots - 1] if self._n_knots else 0.0)
+            if zk >= n_planes_f:
+                t_end = prev_t + (n_planes_f - prev_z) / (zk - prev_z) * (tk - prev_t) if zk > prev_z else tk
+                if t_end > prev_t:
+                    out_t.append(t_end)
+                    out_z.append(n_planes_f)
+                self._t_last, self._finished = t_end, True
+                break
+            if tk > prev_t:
+                out_t.append(tk)
+                out_z.append(zk)
+            self._prev_raw_t, self._prev_raw_z = tk, zk
+        return out_t, out_z
+
+    def _update_end_spans(self, new_n: int) -> None:
+        n_planes_f = float(self.n_planes)
+        zs = self._knots_host[1, :new_n]
+        ts = self._knots_host[0, :new_n]
+        if zs[new_n - 1] >= 1.0:
+            j1 = int(np.searchsorted(zs, 1.0, side="left"))
+            if j1 > 0:
+                t1 = float(np.interp(1.0, zs[j1 - 1 : j1 + 1], ts[j1 - 1 : j1 + 1]))
+                if t1 > self._t_first:
+                    self._first_span = t1 - self._t_first
+        if self._finished and new_n >= 2:
+            jl = int(np.searchsorted(zs, n_planes_f - 1.0, side="left"))
+            if jl > 0:
+                tl = float(np.interp(n_planes_f - 1.0, zs[jl - 1 : jl + 1], ts[jl - 1 : jl + 1]))
+                if self._t_last > tl:
+                    self._last_span = self._t_last - tl
+
+    def append_encoder_trace(self, enc_t_s: np.ndarray, enc_um: np.ndarray) -> None:
+        """Stream new encoder trace points `(t_s, um)` into the monotone GPU knot table."""
+        t_arr = np.asarray(enc_t_s, dtype=np.float64)
+        p_arr = np.asarray(enc_um, dtype=np.float64)
+        if t_arr.size == 0:
+            return
+        finite = np.isfinite(t_arr) & np.isfinite(p_arr)
+        if not np.all(finite):
+            t_arr, p_arr = t_arr[finite], p_arr[finite]
+            if t_arr.size == 0:
+                return
+        self._latest_enc_t = max(self._latest_enc_t, float(t_arr[-1]))
+        if self._finished:
+            return
+
+        along = self._direction * p_arr
+        running = np.maximum.accumulate(np.maximum(along, self._peak_along))
+        keep = np.empty(running.size, dtype=bool)
+        keep[0] = running[0] > self._peak_along
+        if running.size > 1:
+            keep[1:] = running[1:] > running[:-1]
+        self._peak_along = float(running[-1])
+        if not np.any(keep):
+            return
+
+        new_z = (running[keep] - self._direction * self._first_boundary) / self._plane_spacing
+        out_t, out_z = self._extract_window_knots(t_arr[keep], new_z)
+        if not out_t:
+            return
+        old_n = self._n_knots
+        new_n = old_n + len(out_t)
+        self._ensure_knot_capacity(new_n)
+        self._knots_host[0, old_n:new_n] = out_t
+        self._knots_host[1, old_n:new_n] = out_z
+        self._d_knots[0, old_n:new_n].copy_to_device(self._knots_host[0, old_n:new_n], stream=self._stream)
+        self._d_knots[1, old_n:new_n].copy_to_device(self._knots_host[1, old_n:new_n], stream=self._stream)
+        self._n_knots = new_n
+        self._update_end_spans(new_n)
+
+    def _plane_coord_host(self, t: float) -> float:
+        n = self._n_knots
+        if n == 0:
+            return -1.0
+        times = self._knots_host[0, :n]
+        zs = self._knots_host[1, :n]
+        if t < self._t_first:
+            return (t - self._t_first) / self._first_span
+        if self._finished and t >= self._t_last:
+            return float(self.n_planes) + (t - self._t_last) / self._last_span
+        if t >= times[n - 1]:
+            return float(zs[n - 1])
+        return float(np.interp(t, times, zs))
+
+    def _slot_range_scalar(self, z_lo: float, z_hi: float) -> tuple[int, int]:
+        n_planes_f = float(self.n_planes)
+        first = math.floor(max(0.0, min(z_lo, n_planes_f))) - self._margin
+        last = math.ceil(max(0.0, min(z_hi, n_planes_f))) + self._margin
+        return first, last
+
+    def _close_through(self, stop_j: int) -> None:
+        while self._next_close_j <= stop_j and self._next_close_j <= self._end_j:
+            _cuda_close_slot[self._close_grid, self._splat_block, self._stream](  # type: ignore[index]
+                self._d_total,
+                self._d_weight,
+                self._next_close_j,
+                self._d_g,
+                self.first_plane,
+                self._d_out,
+                self.n_out,
+                self.cval,
+                self.rint,
+                self._lo_val,
+                self._hi_val,
+            )
+            self._next_close_j += 1
+
+    def _emit_ready(self) -> Iterator[np.ndarray]:
+        pending: list[np.ndarray] = []
+        while self._next_emit_p < self.n_out:
+            p_abs = self.first_plane + self._next_emit_p
+            needed_j = p_abs - self._min_shift
+            if needed_j >= self._next_close_j:
+                break
+            pending.append(self._d_out[self._next_emit_p % self._ring_cap].copy_to_host(stream=self._stream))
+            self._next_emit_p += 1
+        if pending:
+            self._stream.synchronize()
+            yield from pending
+
+    def _close_and_emit(self, stop_j: int) -> Iterator[np.ndarray]:
+        end_j = min(stop_j, self._end_j)
+        while self._next_close_j <= end_j:
+            if self._next_emit_p < self.n_out:
+                safe_j = (self._next_emit_p + self.first_plane) - self._max_shift + self._ring_cap - 1
+                chunk_end = min(end_j, max(self._next_close_j, safe_j))
+            else:
+                chunk_end = end_j
+            self._close_through(chunk_end)
+            yield from self._emit_ready()
+
+    def splat_raw_frame(self, raw_frame: np.ndarray, frame_start_s: float, frame_end_s: float) -> Iterator[np.ndarray]:
+        """Upload one raw frame, run fused GPU filter+bin and splat, and yield any finished C1 planes."""
+        if raw_frame.shape != self._raw_shape:
+            raise ValueError(f"raw_frame shape {raw_frame.shape} != expected {self._raw_shape}")
+        if not (math.isfinite(frame_start_s) and math.isfinite(frame_end_s) and frame_end_s > frame_start_s):
+            self.frames_skipped_window += 1
+            return
+
+        t0_min = frame_start_s + self._delta_s
+        t1_max = frame_end_s + self._delta_s + self._max_row_delay
+        if not self._started or self._n_knots == 0 or t1_max <= self._t_first:
+            self.frames_skipped_window += 1
+            return
+        if self._finished and t0_min >= self._t_last:
+            self.frames_skipped_window += 1
+            yield from self._close_and_emit(self._end_j)
+            return
+
+        z_lo = self._plane_coord_host(t0_min)
+        z_hi = self._plane_coord_host(t1_max)
+        if z_hi <= 0.0 or z_lo >= float(self.n_planes):
+            self.frames_skipped_window += 1
+            if z_lo >= float(self.n_planes):
+                yield from self._close_and_emit(self._end_j)
+            return
+
+        # Close completed slots strictly below this frame BEFORE splatting so the slot ring never wraps.
+        first_slot, last_slot = self._slot_range_scalar(z_lo, z_hi)
+        if first_slot - 1 >= self._next_close_j:
+            yield from self._close_and_emit(first_slot - 1)
+        if first_slot < self._next_close_j or last_slot >= self._next_close_j + self._slot_cap:
+            raise ValueError(
+                f"Frame reaches slots {first_slot}..{last_slot}, outside open slots "
+                f"{self._next_close_j}..{self._next_close_j + self._slot_cap - 1}"
+            )
+
+        # Ensure live knot table covers up to t1_max with a flat-hold tail point if encoder hasn't ticked past it.
+        eff_n_knots = self._n_knots
+        t_last_arg = self._t_last if self._finished else float(self._knots_host[0, eff_n_knots - 1])
+        if not self._finished and self._latest_enc_t > t_last_arg:
+            hold_t = max(self._latest_enc_t, t1_max)
+            hold_z = float(self._knots_host[1, eff_n_knots - 1])
+            self._knots_host[0, eff_n_knots] = hold_t
+            self._knots_host[1, eff_n_knots] = hold_z
+            self._d_knots[0, eff_n_knots : eff_n_knots + 1].copy_to_device(
+                self._knots_host[0, eff_n_knots : eff_n_knots + 1], stream=self._stream
+            )
+            self._d_knots[1, eff_n_knots : eff_n_knots + 1].copy_to_device(
+                self._knots_host[1, eff_n_knots : eff_n_knots + 1], stream=self._stream
+            )
+            eff_n_knots += 1
+            t_last_arg = hold_t
+
+        frame_c = np.ascontiguousarray(raw_frame)
+        t0 = np.ascontiguousarray(frame_start_s + self._delta_s + self._row_delay_s, dtype=np.float64)
+        t1 = np.ascontiguousarray(frame_end_s + self._delta_s + self._row_delay_s, dtype=np.float64)
+        self._host_staging = (frame_c, t0, t1)
+        self._d_raw[0].copy_to_device(frame_c, stream=self._stream)
+        if self._has_spatial_op:
+            prep = self._preprocess
+            _cuda_bin_dispatch(
+                self._d_raw,
+                self._d_binned_3d,
+                1,
+                self._binned_shape[0],
+                self._binned_shape[1],
+                prep.bin_y,
+                prep.bin_x,
+                prep.pre_filter,
+                prep.filter_size,
+                prep.bin_mode,
+                prep.highpass_add,
+                self.dtype,
+                stream=self._stream,
+            )
+        self._d_t0.copy_to_device(t0, stream=self._stream)
+        self._d_t1.copy_to_device(t1, stream=self._stream)
+        _cuda_splat_pixels[self._splat_grid, self._splat_block, self._stream](  # type: ignore[index]
+            self._d_binned,
+            self._d_t0,
+            self._d_t1,
+            self._d_knots,
+            eff_n_knots,
+            float(self.n_planes),
+            self._t_first,
+            t_last_arg,
+            self._first_span,
+            self._last_span,
+            self._d_m,
+            self._d_g,
+            self._d_ks,
+            self._has_keystone,
+            self._d_total,
+            self._d_weight,
+        )
+        self.frames_used += 1
+
+    def close_all(self) -> Iterator[np.ndarray]:
+        """Flush all remaining open slots/planes and release GPU memory."""
         try:
             yield from self._close_and_emit(self._end_j)
         finally:

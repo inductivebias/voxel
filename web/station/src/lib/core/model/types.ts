@@ -427,6 +427,7 @@ export interface WriterSettings {
   sheet_axis: 'x' | 'y';
   compensate_rolling_shutter: boolean;
   apply_keystone: boolean;
+  direct_gpu_resample: boolean;
   downscale_type: DownscaleType;
   target_shard_gb: number;
 }
@@ -500,6 +501,7 @@ export interface WriterPatch {
   sheet_axis?: 'x' | 'y' | null;
   compensate_rolling_shutter?: boolean | null;
   apply_keystone?: boolean | null;
+  direct_gpu_resample?: boolean | null;
   downscale_type?: DownscaleType | null;
   target_shard_gb?: number | null;
 }

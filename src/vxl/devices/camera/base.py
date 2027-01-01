@@ -41,6 +41,12 @@ from vxl._utils.files import write_whole
 from vxl._utils.software import software_version
 from vxl._utils.tiff import write_tiff_2d
 from vxl.devices.base import DeviceType
+from vxl.devices.camera.live_resample import (
+    LiveResamplePipeline,
+    LiveResamplePlan,
+    LiveResampleResult,
+    StopGrabbingError,
+)
 from vxl.preview import PreviewFrame, PreviewGenerator, PreviewLayer, PreviewViewport, ValidBits
 from vxl.system import System, remote_store_fingerprint
 
@@ -304,9 +310,11 @@ class CameraController(DeviceController["Camera"]):
         self._frame_numbers: list[int] = []
         self._frame_numbers_reported = True
         self._stack_record: _StackRecord | None = None
+        self._emit_preview = True
         self._stop_requested = False
         self._previewer = PreviewGenerator(sink=self._on_preview_frame, uid=device.uid)
         self._writer: OMEZarrWriter | None = None
+        self._live_resample: LiveResamplePipeline | None = None
         self._task: asyncio.Task[None] | None = None
         self._task_kind: Literal["batch", "close"] | None = None
         self._publish_tasks: dict[PreviewLayer, asyncio.Task[None]] = {}
@@ -687,6 +695,8 @@ class CameraController(DeviceController["Camera"]):
         channel_color: str = "FFFFFF",
         darkfield: dict[str, Any] | None = None,
         identity: StackIdentity | None = None,
+        live_resample: LiveResamplePlan | None = None,
+        emit_preview: bool = True,
     ) -> DatasetLocation:
         """Prepare the camera + writer for a stack and return its durable dataset location.
 
@@ -704,12 +714,16 @@ class CameraController(DeviceController["Camera"]):
         """
         if self._mode != CameraMode.IDLE:  # a stack already open (or previewing) → mode is not IDLE
             raise RuntimeError(f"Cannot open stack: camera in {self._mode} mode")
+        if isinstance(live_resample, dict):
+            live_resample = LiveResamplePlan.model_validate(live_resample)
 
         self._mode = CameraMode.ACQUISITION
         self._frame_idx = 0
         self._frame_numbers = []
         self._frame_numbers_reported = True
         self._stack_record = None
+        self._live_resample = None
+        self._emit_preview = emit_preview
         self._previewer.reset_stream()
         self._task = None
         self._task_kind = None
@@ -725,13 +739,13 @@ class CameraController(DeviceController["Camera"]):
         # the Storage; the config is purely the dataset spec.
         dest = self._system.resolve_storage(storage, subpath)
 
-        def read_settings() -> tuple[WriterConfig, SensorToStore | None]:
+        def read_settings() -> tuple[WriterConfig, WriterConfig, tuple[int, int], SensorToStore | None]:
             frame = self.device.frame_size_px
             out_frame = self.device.output_frame_size_px
             eff_px = self.device.effective_pixel_size_um(magnification)
             vy, vx = voxel_size_yx if voxel_size_yx is not None else (eff_px.y, eff_px.x)
             bin_kwargs = self.device.gpu_binning_kwargs
-            cfg = WriterConfig(
+            s1_cfg = WriterConfig(
                 **settings.model_dump(),
                 volume_shape=UIVec3D(z=num_frames, y=out_frame.y, x=out_frame.x),
                 voxel_size=UVec3D(z=z_step, y=vy * bin_kwargs["bin_y"], x=vx * bin_kwargs["bin_x"]),
@@ -746,11 +760,38 @@ class CameraController(DeviceController["Camera"]):
                 raw_frame_x=frame.x,
                 darkfield=darkfield,
             )
-            return cfg, None if identity is None else _describe_sensor_to_store(self.device, cfg)
+            if live_resample is not None:
+                c1_origin = (
+                    Vec3D(z=live_resample.c1_origin[0], y=live_resample.c1_origin[1], x=live_resample.c1_origin[2])
+                    if live_resample.c1_origin is not None
+                    else None
+                )
+                writer_cfg = WriterConfig(
+                    **settings.model_dump(),
+                    volume_shape=UIVec3D(
+                        z=live_resample.c1_shape[0], y=live_resample.c1_shape[1], x=live_resample.c1_shape[2]
+                    ),
+                    voxel_size=UVec3D(
+                        z=live_resample.c1_voxel_size[0],
+                        y=live_resample.c1_voxel_size[1],
+                        x=live_resample.c1_voxel_size[2],
+                    ),
+                    dtype=self.device.pixel_type,
+                    origin=c1_origin,
+                    shear_xz=live_resample.c1_shear_xz,
+                    shear_yz=live_resample.c1_shear_yz,
+                    channel_label=channel_label,
+                    channel_color=channel_color,
+                    darkfield=darkfield,
+                )
+            else:
+                writer_cfg = s1_cfg
+            sensor_desc = None if identity is None else _describe_sensor_to_store(self.device, s1_cfg)
+            return writer_cfg, s1_cfg, (frame.y, frame.x), sensor_desc
 
         # One reading, on the device's thread where every setting change also runs, sizes the store and
         # describes the camera for its acquisition record, so a change cannot fall between the two.
-        cfg, sensor_to_store = await self._run_sync(read_settings)
+        cfg, s1_cfg, raw_shape, sensor_to_store = await self._run_sync(read_settings)
 
         # The coordinator persists across volumes so its ring is reused. Ring sizing happens inside
         # begin_stack via `_size_ring`, and only when it actually (re)allocates — reusing a ring
@@ -758,12 +799,45 @@ class CameraController(DeviceController["Camera"]):
         if self._writer is None:
             self._writer = OMEZarrWriter()
         _t = time.perf_counter()
-        await self._run_sync(self._writer.begin_stack, cfg, dest, sizer=self._size_ring)
+        # During direct GPU resampling, cap per-camera writer worker subprocesses (each holds ~270 MiB of
+        # CUDA context VRAM) and serialize GPU batch flushes to 1 at a time so StreamingCudaResampler and
+        # OMEZarrWriter stay comfortably inside 24 GB VRAM even on dual full-frame cameras.
+        ring_sizer = (lambda c: min(4, self._size_ring(c))) if live_resample is not None else self._size_ring
+        gpu_workers = 1 if live_resample is not None else None
+        await self._run_sync(
+            self._writer.begin_stack,
+            cfg,
+            dest,
+            sizer=ring_sizer,
+            gpu_concurrent_workers=gpu_workers,
+        )
         log.info(
             "OMEZarrWriter begin_stack for %s took %.1fs",
             self.device.uid,
             time.perf_counter() - _t,
         )
+
+        if live_resample is not None:
+            loop = asyncio.get_running_loop()
+            try:
+                self._live_resample = await self._run_sync(
+                    lambda: LiveResamplePipeline(
+                        plan=live_resample,
+                        raw_shape=raw_shape,
+                        preprocess=s1_cfg.preprocess_config,
+                        writer=self._writer,  # type: ignore[arg-type]
+                        writer_config=cfg,
+                        ram_budget_bytes=self.ram_budget_bytes,
+                        on_plane=lambda lease, idx: self._on_live_resample_plane(loop, lease, idx),
+                    )
+                )
+            except BaseException:
+                with suppress(Exception):
+                    await self._run_sync(self._writer.end_stack)
+                with suppress(Exception):
+                    await self._run_sync(self.device.free_buffer)
+                self._mode = CameraMode.IDLE
+                raise
 
         log.info(
             "Stack init for %s → %s: batch_z=%d",
@@ -868,6 +942,11 @@ class CameraController(DeviceController["Camera"]):
         if collecting is not None:
             # Capture errors are reported through capture_state; cleanup must still run.
             await asyncio.gather(collecting, return_exceptions=True)
+        if self._live_resample is not None:
+            pipeline, self._live_resample = self._live_resample, None
+            with suppress(Exception):
+                await self._run_sync(pipeline.abort)
+            self._stack_record = None
         if self._mode is CameraMode.ACQUISITION:
             await self._run_sync(self.device.stop)
         self._previewer.cancel_pending()
@@ -980,21 +1059,125 @@ class CameraController(DeviceController["Camera"]):
         For a camera on its internal trigger, whose frame count is a bound rather than a plan.
         """
         self._stop_requested = True
+        if self._live_resample is not None:
+            self._live_resample.stop_accepting_frames()
+
+    def _on_live_resample_plane(self, loop: asyncio.AbstractEventLoop, frame: FrameLease, plane_idx: int) -> None:
+        def _submit() -> None:
+            try:
+                self._previewer.submit_frame(frame, plane_idx, valid_bits=self._valid_bits())
+            except Exception:
+                frame.close()
+                raise
+
+        try:
+            loop.call_soon_threadsafe(_submit)
+        except RuntimeError:
+            frame.close()
+
+    @describe(label="Push Resample Timing")
+    async def push_resample_timing(
+        self,
+        exposure_s: list[float],
+        encoder_t_s: list[float],
+        encoder_um: list[float],
+    ) -> None:
+        """Stream incremental DAQ exposure and encoder timing to the active direct-GPU resampler."""
+        if (pipeline := self._live_resample) is not None:
+            pipeline.push_timing(exposure_s, encoder_t_s, encoder_um)
+
+    @describe(label="Finish Live Resample")
+    async def finish_live_resample(
+        self,
+        exposure_s: list[float],
+        encoder_t_s: list[float],
+        encoder_um: list[float],
+    ) -> LiveResampleResult:
+        """Deliver final DAQ timing, wait for the in-flight GPU resampler to drain all C1 planes, and return stats."""
+        pipeline = self._live_resample
+        if pipeline is None:
+            raise RuntimeError(f"Camera {self.device.uid} has no active direct-GPU resample pipeline")
+        record, self._stack_record = self._stack_record, None
+        acq_dict = (
+            None
+            if record is None
+            else acquisition_record(
+                record.sensor_to_store,
+                image_id=record.identity.image_id,
+                acquisition_id=record.identity.acquisition_id,
+                volume=record.identity.volume,
+                image_axes_to_stage=record.identity.image_axes_to_stage,
+                frame_count=self._frame_idx,
+                frame_number_source=self._frame_number_source(),
+                first_frame_number=self._frame_numbers[0] if self._frame_numbers else None,
+                dropped_frames_file=record.identity.dropped_frames_file,
+                software=software_version(),
+            )
+        )
+        try:
+            return await self._run_sync(
+                lambda: pipeline.finish(
+                    exposure_s,
+                    encoder_t_s,
+                    encoder_um,
+                    frames_delivered=self._frame_idx,
+                    acquisition_record_dict=acq_dict,
+                )
+            )
+        finally:
+            self._live_resample = None
 
     async def _collect_batch(self, num_frames: int, writer: OMEZarrWriter) -> None:
-        """Grab up to ``num_frames`` frames into the writer, then stop the camera."""
+        """Grab up to ``num_frames`` frames into the writer (or direct-GPU resampler), then stop the camera."""
+        pipeline = self._live_resample
         try:
             for _ in range(num_frames):
                 if self._stop_requested:
                     break
-                frame, index = await self._capture_into_writer(writer)
-                try:
-                    self._previewer.submit_frame(frame, index, valid_bits=self._valid_bits())
-                except Exception:
-                    frame.close()
-                    raise
+                if pipeline is not None:
+                    try:
+                        await self._capture_into_resampler(pipeline)
+                    except StopGrabbingError:
+                        break
+                else:
+                    frame, index = await self._capture_into_writer(writer)
+                    if self._emit_preview:
+                        try:
+                            self._previewer.submit_frame(frame, index, valid_bits=self._valid_bits())
+                        except Exception:
+                            frame.close()
+                            raise
+                    else:
+                        frame.close()
         finally:
+            if pipeline is not None:
+                pipeline.mark_frames_done()
             await self._run_sync(self.device.stop)
+
+    async def _capture_into_resampler(self, pipeline: LiveResamplePipeline) -> None:
+        """Grab one raw frame into a pooled buffer and hand it to the in-flight GPU resampler."""
+
+        def _grab_raw() -> tuple[np.ndarray, int | None]:
+            buf = pipeline.acquire_buffer()
+            try:
+                self.device.grab_frame(out=buf)
+                number = self.device.last_frame_number
+            except BaseException:
+                pipeline.release_unused_buffer(buf)
+                raise
+            return buf, number
+
+        task = asyncio.create_task(self._run_sync(_grab_raw))
+        try:
+            buf, number = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            with suppress(Exception):
+                buf, number = await task
+                stack_idx = self._count_frame(number)
+                pipeline.submit_frame(buf, stack_idx, self._frame_numbers[-1])
+            raise
+        stack_idx = self._count_frame(number)
+        pipeline.submit_frame(buf, stack_idx, self._frame_numbers[-1])
 
     def _count_frame(self, number: int | None) -> int:
         """Count a frame the writer has committed under the camera's ``number`` for it; return its stack index."""

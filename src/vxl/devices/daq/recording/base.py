@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field, TypeAdapter, model_validator
 from rigup import Device, DeviceController, DeviceHandle, describe
 from vxl.devices.base import DeviceType
 
-from .free_run import FreeRunArm, FreeRunRecording
+from .free_run import FreeRunArm, FreeRunLiveDelta, FreeRunRecording
 
 RecorderState = Literal["idle", "recording"]
 _MARKERS_ADAPTER = TypeAdapter(dict[str, str])
@@ -325,6 +325,12 @@ class PositionRecorderController(DeviceController["PositionRecorder"]):
     async def finish(self, timeout_s: float) -> RecordedPass:
         return await self._run_sync(self.device.finish, timeout_s)
 
+    @describe(label="Read Live Free Run", desc="Return incremental encoder and exposure timing drained so far")
+    async def read_live_free_run(
+        self, trace_from: int = 0, exposure_from: Mapping[str, int] | None = None
+    ) -> FreeRunLiveDelta:
+        return await self._run_sync(self.device.read_live_free_run, trace_from, exposure_from)
+
     @describe(label="Finish Free Run", desc="Stop recording and return every event of the free-run pass")
     async def finish_free_run(self, timeout_s: float) -> FreeRunRecording:
         return await self._run_sync(self.device.finish_free_run, timeout_s)
@@ -408,6 +414,18 @@ class PositionRecorder(Device):
             RuntimeError: If recording itself failed, such as an input buffer overrun.
         """
 
+    def read_live_free_run(
+        self, trace_from: int = 0, exposure_from: Mapping[str, int] | None = None
+    ) -> FreeRunLiveDelta:
+        """Return incremental encoder/exposure timing drained during an active free-run pass.
+
+        Simulated recorders that synthesize the pass at ``finish_free_run`` return an empty delta here.
+        """
+        return FreeRunLiveDelta(
+            trace_next=trace_from,
+            exposure_next={k: int(v) for k, v in (exposure_from or {}).items()},
+        )
+
     @abstractmethod
     def finish_free_run(self, timeout_s: float) -> FreeRunRecording:
         """Stop a free-run recording, release the hardware, and return everything it kept.
@@ -438,6 +456,12 @@ class PositionRecorderHandle(DeviceHandle["PositionRecorder"]):
 
     async def mark_motion(self) -> None:
         await self.call("mark_motion")
+
+    async def read_live_free_run(
+        self, trace_from: int = 0, exposure_from: Mapping[str, int] | None = None
+    ) -> FreeRunLiveDelta:
+        value = await self.call("read_live_free_run", trace_from, exposure_from)
+        return value if isinstance(value, FreeRunLiveDelta) else FreeRunLiveDelta.model_validate(value)
 
     async def finish_free_run(self, timeout_s: float) -> FreeRunRecording:
         value = await self.call("finish_free_run", timeout_s)

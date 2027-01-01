@@ -71,21 +71,22 @@ _GPU_CONCURRENT_WORKERS = max(1, int(os.environ.get("VOXEL_GPU_CONCURRENT_WORKER
 
 
 @contextmanager
-def _gpu_worker_slot() -> Generator[None]:
+def _gpu_worker_slot(max_concurrent: int | None = None) -> Generator[None]:
     """Cross-process flock semaphore capping concurrent GPU VRAM workers across camera nodes."""
     try:
         import fcntl  # noqa: PLC0415
     except ImportError:
         yield
         return
+    limit = _GPU_CONCURRENT_WORKERS if max_concurrent is None else max(1, min(_GPU_CONCURRENT_WORKERS, max_concurrent))
     lock_dir = Path(tempfile.gettempdir()) / f"voxel_ozw_locks_{getattr(os, 'getuid', lambda: 0)()}"
     lock_dir.mkdir(parents=True, exist_ok=True)
-    start_idx = os.getpid() % _GPU_CONCURRENT_WORKERS
+    start_idx = os.getpid() % limit
     fd: int | None = None
     try:
         while fd is None:
-            for offset in range(_GPU_CONCURRENT_WORKERS):
-                idx = (start_idx + offset) % _GPU_CONCURRENT_WORKERS
+            for offset in range(limit):
+                idx = (start_idx + offset) % limit
                 cand = os.open(lock_dir / f"gpu_worker_{idx}.lock", os.O_CREAT | os.O_RDWR, 0o600)
                 try:
                     fcntl.flock(cand, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -151,6 +152,7 @@ class OutputSetup(BaseModel):
     volume_z: int  # total L0 depth → clamps the final partial batch
     reduction: DownscaleType = DownscaleType.MEAN  # pyramid downsample method (mirrors config.downscale_type)
     use_gpu: bool = False
+    gpu_concurrent_workers: int | None = None
     skip_empty_chunks: bool = False
     preprocess: PreprocessConfig = Field(default_factory=PreprocessConfig)
 
@@ -253,7 +255,12 @@ def _worker_bind_output(setup: OutputSetup) -> None:
             src_full = _WORKER_RAW.get("raw", _WORKER_ARRAYS.get(ScaleLevel.L0))
             if src_full is not None:
                 _ensure_pinned_l0(src_full, register_pinned_host_memory)
-            with _gpu_worker_slot():
+            slot_ctx = (
+                _gpu_worker_slot()
+                if setup.gpu_concurrent_workers is None
+                else _gpu_worker_slot(setup.gpu_concurrent_workers)
+            )
+            with slot_ctx:
                 if src_full is not None:
                     warmup_gpu_pyramid(src_full.dtype, setup.reduction)
                 for writer in _WORKER_WRITERS.values():
@@ -425,7 +432,12 @@ def _worker_process_and_write_gpu(max_level_value: int, filled_l0: int, batch_id
     flushed = 0
     written_bytes: int | None = None
     try:
-        with _gpu_worker_slot():
+        slot_ctx = (
+            _gpu_worker_slot()
+            if setup.gpu_concurrent_workers is None
+            else _gpu_worker_slot(setup.gpu_concurrent_workers)
+        )
+        with slot_ctx:
             ws = _get_worker_gpu_workspace(l0_full, raw_full, max_level, setup.preprocess.has_spatial_op)
             try:
                 process_started = datetime.now(UTC)

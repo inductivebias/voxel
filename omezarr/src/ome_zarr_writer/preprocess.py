@@ -493,19 +493,20 @@ def _cuda_bin_dispatch(
     bm: BinningMode,
     highpass_add: float,
     dtype: np.dtype,
+    stream: Any = 0,
 ) -> None:
     is_int, max_val_f = _dtype_int_bounds(dtype)
     grid = _grid_3d(z, y_out, x_out)
     if pf is PreFilterType.NONE and bm is BinningMode.MEAN:
-        _cuda_mean_bin_kernel[grid, _THREADS_3D](d_in, d_out, bin_y, bin_x, is_int, max_val_f)  # type: ignore[index]
+        _cuda_mean_bin_kernel[grid, _THREADS_3D, stream](d_in, d_out, bin_y, bin_x, is_int, max_val_f)  # type: ignore[index]
     elif pf is PreFilterType.NONE and bm is BinningMode.SUM:
-        _cuda_sum_bin_kernel[grid, _THREADS_3D](d_in, d_out, bin_y, bin_x, is_int, max_val_f)  # type: ignore[index]
+        _cuda_sum_bin_kernel[grid, _THREADS_3D, stream](d_in, d_out, bin_y, bin_x, is_int, max_val_f)  # type: ignore[index]
     elif pf is PreFilterType.MEDIAN and filter_size == 3 and bm in (BinningMode.MEAN, BinningMode.SUM):
-        _cuda_median3_bin_kernel[grid, _THREADS_3D](  # type: ignore[index]
+        _cuda_median3_bin_kernel[grid, _THREADS_3D, stream](  # type: ignore[index]
             d_in, d_out, bin_y, bin_x, 1 if bm is BinningMode.SUM else 0, is_int, max_val_f
         )
     else:
-        _cuda_prefilter_and_bin_kernel[grid, _THREADS_3D](  # type: ignore[index]
+        _cuda_prefilter_and_bin_kernel[grid, _THREADS_3D, stream](  # type: ignore[index]
             d_in,
             d_out,
             bin_y,
