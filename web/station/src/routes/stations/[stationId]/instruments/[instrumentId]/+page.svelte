@@ -21,16 +21,17 @@
     type PlannedVolume,
     planningFov,
     freeRunTiming,
-    recommendedFreeRunDwellMs,
     type RunEtaState,
     scanTimingWarnings,
+    taskKindLabel,
     updateRunEta,
     type ScaleLevel,
-    type VolumeStatus,
-    type XYDefinition
+    type StageCameraCalibration,
+    type VolumeStatus
   } from '$lib/core/model';
   import { planOverlap, prefs } from '$lib/core/prefs';
   import { formatSpatialValue, getSpatialUnit } from '$lib/core/spatial-units';
+  import CalibrationReports from '$lib/features/run/CalibrationReports.svelte';
   import MetadataEditor from '$lib/features/run/MetadataEditor.svelte';
   import { acquisitionHref, deviceHref } from '$lib/navigation';
   import PageHeader from '$lib/shell/PageHeader.svelte';
@@ -59,11 +60,6 @@
   const COMPRESSION_SHUFFLES: ('auto' | CompressionShuffle)[] = ['auto', 'noshuffle', 'shuffle', 'bitshuffle'];
   const DOWNSCALE_TYPES: DownscaleType[] = ['gaussian', 'mean', 'min', 'max'];
   const PYRAMID_LEVELS: ScaleLevel[] = [0, 1, 2, 3, 4, 5, 6, 7];
-  const TASK_TYPES: Record<XYDefinition['mode'], string> = {
-    explicit_points: 'Positions',
-    bounding_box: 'Area',
-    convex_hull: 'Hull'
-  };
   const STATUS: Record<
     AcquisitionStatus,
     { label: string; heading: string; tone: 'neutral' | 'success' | 'warning' | 'danger' }
@@ -247,6 +243,34 @@
     }
   );
 
+  // The calibration a finished run solved: undefined when it held no calibration task, null when none was written.
+  let calibration = $state<StageCameraCalibration | null | undefined>(undefined);
+  let openedCalibrationRunId: string | null = null;
+  watch(
+    () => result?.id,
+    (id) => {
+      calibration = undefined;
+      const target = instrument;
+      const finishedRun = result;
+      if (!id || !target || finishedRun?.status !== 'completed') return;
+      const calibrationTasks = new Set(
+        target.plan.filter((task) => task.kind === 'stage_camera_calibration').map((task) => task.id)
+      );
+      if (!finishedRun.volumes.some((item) => calibrationTasks.has(item.task))) return;
+      reportFailure(
+        target.stageCameraCalibrations().then((found) => {
+          if (result?.id !== id) return;
+          const matched = found.find((item) => item.run_id === id) ?? null;
+          calibration = matched;
+          if (matched?.report_url && openedCalibrationRunId !== id) {
+            openedCalibrationRunId = id;
+            window.open(matched.report_url, '_blank', 'noopener');
+          }
+        })
+      );
+    }
+  );
+
   let store = $state(LOCAL_STORE);
   let root = $state('');
   let stage = $state(false);
@@ -259,6 +283,7 @@
   let destinationOpen = $state(false);
   let formatOpen = $state(false);
   let resampleOpen = $state(false);
+  let calibrationReportsOpen = $state(false);
   let checksOpen = $state(true);
 
   const missing = $derived(
@@ -660,19 +685,10 @@
       task.scan.target_frame_rate_hz ??= sync ? 1 / (sync.duration + sync.rest_time) : 100;
       task.scan.camera_rate_fraction = null;
       if (wiring?.mode === 'free_run') {
-        const scanAxis = target.stage[task.scan.axis];
-        const scanInfo = scanAxis?.getProp('continuous_scan_info')?.value as { max_speed?: number } | undefined;
-        task.scan.dwell_time_ms ??= recommendedFreeRunDwellMs(
-          profileCameraIds(target, currentProfile).map((id) => {
-            const propExp = profile?.props[id]?.exposure_time_ms;
-            const liveExp = target.devices.get(id)?.getProp('exposure_time_ms')?.value;
-            return {
-              rateLimitHz: cameraRateLimit(target, currentProfile, id),
-              exposureMs: typeof propExp === 'number' ? propExp : typeof liveExp === 'number' ? liveExp : null
-            };
-          }),
-          wiring.speed_tolerance,
-          { spacingUm: task.scan.spacing, maxSpeedUmS: scanInfo?.max_speed }
+        task.scan.dwell_time_ms ??= target.recommendedFreeRunDwellMs(
+          [currentProfile],
+          task.scan.spacing,
+          task.scan.axis
         );
       }
       if (isArray) {
@@ -685,6 +701,21 @@
       }
     }
     await target.addTask(task);
+    if (instrument === target) await goto(resolve(TASK_ROUTE, { ...routeParams, taskId: task.id }));
+  }
+
+  async function addCalibration(): Promise<void> {
+    const target = instrument;
+    if (!target || !currentPosition || target.stage.z.position?.value == null || !currentProfile || locked) return;
+    const spacingUm = 1;
+    const task = await target.addStageCameraTask({
+      volume_um: 500,
+      shift_x_um: 100,
+      shift_y_um: 220,
+      shift_z_um: 90,
+      spacing_um: spacingUm,
+      dwell_time_ms: target.recommendedFreeRunDwellMs([currentProfile], spacingUm, 'x')
+    });
     if (instrument === target) await goto(resolve(TASK_ROUTE, { ...routeParams, taskId: task.id }));
   }
 
@@ -827,6 +858,16 @@
       disabled={!canAddPosition ||
         instrument?.stage.z.position?.value == null ||
         instrument?.hal.continuous_scan?.axis !== 'x'}
+      onclick={() => reportFailure(addCalibration())}
+      title="5-strip offset pattern (origin, +ΔY, +ΔZ, +ΔX, origin repeat) to solve stage-to-camera mapping"
+    >
+      <Plus class="size-3.5" /> Calibration
+    </Button>
+    <Button
+      variant="outline"
+      disabled={!canAddPosition ||
+        instrument?.stage.z.position?.value == null ||
+        instrument?.hal.continuous_scan?.axis !== 'x'}
       onclick={() => reportFailure(addOverview())}
       title="Fast 10 mm/s free-run XY overview sweep"
     >
@@ -904,19 +945,7 @@
                   {#if task.acquire_dark_frames}
                     <Badge tone="neutral">Dark ({task.dark_frame_count ?? 256})</Badge>
                   {/if}
-                  <Badge>
-                    {task.scan?.overview
-                      ? '2D overview'
-                      : task.scan?.strips?.length
-                        ? 'Scout ROI'
-                        : task.scan?.z_stack
-                          ? 'XYZ-Scan'
-                          : task.scan?.y_stack
-                            ? 'XY-Scan'
-                            : task.scan
-                              ? 'X-Scan'
-                              : TASK_TYPES[task.xy.mode]}
-                  </Badge>
+                  <Badge>{taskKindLabel(task)}</Badge>
                   {#if instrument}
                     <span class="text-sm text-fg-muted tabular-nums">{plural(taskVolumes(task.id), 'volume')}</span>
                   {/if}
@@ -1086,6 +1115,12 @@
           {/snippet}
           <OutputProcessingControls {instrument} disabled={Boolean(capture)} reportError={reportFailure} />
         </CollapsibleSection>
+        <CollapsibleSection heading="Calibration reports" bind:open={calibrationReportsOpen}>
+          {#snippet trailing()}
+            <span class="truncate text-sm text-fg-muted">Stage to camera</span>
+          {/snippet}
+          <CalibrationReports {instrument} />
+        </CollapsibleSection>
       </Section>
     {/if}
   </div>
@@ -1193,6 +1228,16 @@
           <dd class="font-mono wrap-anywhere">{storageLabel(result)}</dd>
         </dl>
         {@render volumes(result)}
+        {#if calibration?.report_url}
+          <a href={calibration.report_url} target="_blank" rel="noopener" class={cn(LINK, 'text-sm')}
+            >Open calibration report ({calibration.calibration_id})<ArrowRight class="size-3" aria-hidden="true" /></a
+          >
+        {:else if calibration === null}
+          <p class="text-sm text-warning-fg">
+            The stage-to-camera calibration could not be solved from this run; the log says why. Run
+            <code>vxl calibrate-stage</code> on the run folder to try again.
+          </p>
+        {/if}
         <a href={acquisitionHref(routeParams, result.id)} class={cn(LINK, 'self-start text-sm text-fg-muted')}
           >Open in History<ArrowRight class="size-3" aria-hidden="true" /></a
         >
