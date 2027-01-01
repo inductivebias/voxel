@@ -121,6 +121,7 @@ class CameraHandle(DeviceHandle[Camera]):
         darkfield: dict[str, Any] | None = None,
         identity: StackIdentity | None = None,
         live_resample: LiveResamplePlan | None = None,
+        emit_preview: bool = True,
     ) -> DatasetLocation:
         """Prepare camera and writer for a stack acquisition; return its durable dataset location.
 
@@ -148,6 +149,7 @@ class CameraHandle(DeviceHandle[Camera]):
             darkfield=darkfield,
             identity=identity,
             live_resample=live_resample,
+            emit_preview=emit_preview,
         )
         return _DATASET_LOCATION_ADAPTER.validate_python(result)
 
