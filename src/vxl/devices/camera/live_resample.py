@@ -161,7 +161,7 @@ class LiveResamplePipeline:
         frame_nbytes = max(1, raw_shape[0] * raw_shape[1] * self._dtype.itemsize)
         # Keep raw-frame queue comfortably bounded within 25% of this camera's RAM budget (min 64, max 8192 frames).
         self._max_bufs = min(8192, max(64, int(ram_budget_bytes * 0.25 // frame_nbytes)))
-        self._max_pinned = min(64, self._max_bufs)
+        self._max_pinned = min(32, self._max_bufs)
         self._allocated_bufs = 0
         self._free_bufs: deque[np.ndarray] = deque()
         self._pending_frames: deque[tuple[np.ndarray, int, int]] = deque()  # (buf, stack_idx, frame_number)
@@ -211,13 +211,7 @@ class LiveResamplePipeline:
                 if self._free_bufs:
                     return self._free_bufs.popleft()
                 if self._allocated_bufs < self._max_bufs:
-                    idx = self._allocated_bufs
                     self._allocated_bufs += 1
-                    if idx < self._max_pinned:
-                        try:
-                            return cuda.pinned_array(self._raw_shape, dtype=self._dtype.type)  # type: ignore[arg-type]
-                        except Exception:
-                            self._max_pinned = idx
                     return np.empty(self._raw_shape, dtype=self._dtype)
                 self._cond.wait(timeout=0.05)
 
@@ -379,6 +373,15 @@ class LiveResamplePipeline:
         self._image_2d_meta = PictureMeta.from_projection(image_2d)
         self._overview_written_meta = PictureMeta.from_projection(overview_2d)
 
+    def _preallocate_pinned_buffers(self) -> None:
+        for _ in range(self._max_pinned):
+            try:
+                pinned = cuda.pinned_array(self._raw_shape, dtype=self._dtype.type)  # type: ignore[arg-type]
+            except Exception:
+                break
+            self._free_bufs.append(pinned)
+            self._allocated_bufs += 1
+
     def _run(self) -> None:  # noqa: C901
         plan = self._plan
         resampler: StreamingCudaResampler | None = None
@@ -404,6 +407,7 @@ class LiveResamplePipeline:
             )
             self._open_slots = resampler.n_slots
             self._open_planes = resampler.open_planes
+            self._preallocate_pinned_buffers()
         except BaseException as exc:
             self._init_error = exc
             self._error = exc
