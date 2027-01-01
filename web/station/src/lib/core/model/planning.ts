@@ -4,6 +4,8 @@ import type {
   CameraSamplingYZ,
   DetectionAssemblyConfig,
   DetectionOpticsConfig,
+  HALConfig,
+  LineScan,
   Point2D,
   ScanStrip,
   SensorROI,
@@ -429,6 +431,30 @@ export function recommendedFreeRunDwellMs(
   // Round upward to a clean, human-readable step so it always clears the 2-frames/plane threshold.
   const step = targetMs < 10 ? 0.5 : targetMs < 100 ? 1 : 5;
   return Number((Math.ceil(targetMs / step - 1e-9) * step).toFixed(3));
+}
+
+/** Resolve a line scan's effective clocking mode (per-task override, else instrument default). */
+export function effectiveScanMode(
+  scan: Pick<LineScan, 'mode'> | null | undefined,
+  wiring: Pick<NonNullable<HALConfig['continuous_scan']>, 'mode'> | null | undefined
+): 'free_run' | 'triggered' {
+  if (scan?.mode === 'free_run' || scan?.mode === 'triggered') return scan.mode;
+  return wiring?.mode === 'free_run' ? 'free_run' : 'triggered';
+}
+
+/** Return camera IDs in `cameraIds` whose HAL device init forces `free_run: true` (cannot TTL-trigger). */
+export function forcedFreeRunCameras(
+  hal: Pick<HALConfig, 'devices' | 'nodes'> | null | undefined,
+  cameraIds: readonly string[]
+): string[] {
+  if (!hal) return [];
+  const forced: string[] = [];
+  for (const id of cameraIds) {
+    const dev =
+      hal.devices[id] ?? Object.values(hal.nodes).find((node) => Object.hasOwn(node.devices, id))?.devices[id];
+    if (dev?.init?.free_run === true) forced.push(id);
+  }
+  return forced;
 }
 
 /**

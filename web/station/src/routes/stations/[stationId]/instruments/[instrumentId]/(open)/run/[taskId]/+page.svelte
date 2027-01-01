@@ -18,9 +18,12 @@
   import {
     buildCalibrationStrips,
     calibrationOffsets,
+    effectiveScanMode,
     effectiveSensorPixelSizeUm,
+    forcedFreeRunCameras,
     type FreeRunTiming,
     freeRunTiming,
+    recommendedFreeRunDwellMs,
     roundScanEnd,
     scanTimingWarnings,
     taskKindLabel
@@ -200,8 +203,49 @@
   }
 
   const cameraIds = $derived(instrument ? Object.keys(instrument.hal.detection) : []);
-  /** Free-run instruments set line-scan speed from the dwell time; triggered ones from camera timing. */
-  const freeRun = $derived(instrument?.hal.continuous_scan?.mode === 'free_run');
+  /** Effective per-task clocking mode (per-task override, else instrument default). */
+  const scanMode = $derived(effectiveScanMode(task?.scan, instrument?.hal.continuous_scan));
+  const freeRun = $derived(scanMode === 'free_run');
+  const taskForcedFreeRunCams = $derived.by(() => {
+    if (!instrument || !task) return [];
+    const ids = [
+      ...new Set(
+        task.profiles.flatMap((pid) =>
+          (instrument.imaging.profiles[pid]?.channels ?? [])
+            .map((cid) => instrument.imaging.channels[cid]?.detection)
+            .filter((id): id is string => Boolean(id))
+        )
+      )
+    ];
+    return forcedFreeRunCameras(instrument.hal, ids);
+  });
+
+  function updateScanMode(mode: 'free_run' | 'triggered'): void {
+    if (!task?.scan || !instrument) return;
+    const patch: Partial<LineScan> = { mode };
+    if (mode === 'free_run' && task.scan.dwell_time_ms == null) {
+      const wiring = instrument.hal.continuous_scan;
+      const cameras = task.profiles.flatMap((profileId) => {
+        const profile = instrument.imaging.profiles[profileId];
+        return profileCameraIds(profileId).map((id) => {
+          const propExp = profile?.props[id]?.exposure_time_ms;
+          const liveExp = instrument.devices.get(id)?.getProp('exposure_time_ms')?.value;
+          return {
+            rateLimitHz: cameraRateLimit(profileId, id),
+            exposureMs: typeof propExp === 'number' ? propExp : typeof liveExp === 'number' ? liveExp : null
+          };
+        });
+      });
+      const scanInfo = instrument.stage[task.scan.axis]?.getProp('continuous_scan_info')?.value as
+        | { max_speed?: number }
+        | undefined;
+      patch.dwell_time_ms = recommendedFreeRunDwellMs(cameras, wiring?.speed_tolerance ?? 0.05, {
+        spacingUm: task.scan.spacing,
+        maxSpeedUmS: scanInfo?.max_speed
+      });
+    }
+    updateScan(patch);
+  }
 
   /** Live sample-space output pixel sampling (Y, Z in µm/px) derived from camera optics and binning. */
   function derivedCameraSampling(cameraId: string): { y: number; z: number; tooltip: string } | null {
@@ -648,6 +692,24 @@
               {disabled}
             />
           </FieldRow>
+          {#if instrument.hal.continuous_scan && !task.scan.overview}
+            <FieldRow label="Clocking">
+              <Select
+                value={scanMode}
+                options={['free_run', 'triggered'] as const}
+                formatLabel={(mode) => (mode === 'free_run' ? 'Free-run' : 'TTL-triggered')}
+                onChange={(mode) => updateScanMode(mode)}
+                {disabled}
+              />
+            </FieldRow>
+            {#if !freeRun && taskForcedFreeRunCams.length > 0}
+              <p class="text-xs text-warning">
+                TTL-triggered mode is unavailable for {taskForcedFreeRunCams.join(', ')} (configured with
+                <code>free_run: true</code> in <code>config.yaml</code>). Switch to Free-run or use a TTL-wired camera
+                profile.
+              </p>
+            {/if}
+          {/if}
           <FieldRow label="Window">
             <StageNumericField
               stage={instrument.stage}

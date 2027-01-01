@@ -8,7 +8,9 @@ import {
   calibrationOpticsMismatch,
   DEFAULT_FREE_RUN_DWELL_MS,
   effectiveFrameAreaUm,
+  effectiveScanMode,
   effectiveSensorPixelSizeUm,
+  forcedFreeRunCameras,
   freeRunTiming,
   recommendedFreeRunDwellMs,
   roundScanEnd,
@@ -256,4 +258,27 @@ test('calibratedPreviewAlignment projects 3D inter-camera offset, ROI shift, and
   assert.ok(Math.abs(c2.offsetXUm - 6.64) < 0.05, `expected ~6.64, got ${c2.offsetXUm}`);
   assert.ok(Math.abs(c2.offsetYUm - 12.66) < 0.05, `expected ~12.66, got ${c2.offsetYUm}`);
   assert.ok(Math.abs(c2.fineRotationDeg - 1.77) < 0.05, `expected ~1.77 deg, got ${c2.fineRotationDeg}`);
+});
+
+test('effectiveScanMode respects per-task override and forcedFreeRunCameras detects free_run init', () => {
+  assert.equal(effectiveScanMode({ mode: null }, { mode: 'free_run' }), 'free_run');
+  assert.equal(effectiveScanMode({ mode: 'triggered' }, { mode: 'free_run' }), 'triggered');
+  assert.equal(effectiveScanMode({ mode: 'free_run' }, { mode: 'triggered' }), 'free_run');
+  assert.equal(effectiveScanMode(undefined, undefined), 'triggered');
+
+  const hal = {
+    devices: {},
+    nodes: {
+      cam_node_1: {
+        kind: 'subprocess' as const,
+        devices: { camera_1: { target: 'tucsen', init: { free_run: true } } }
+      },
+      cam_node_2: {
+        kind: 'subprocess' as const,
+        devices: { camera_2: { target: 'kinetix', init: {} } }
+      }
+    }
+  };
+  assert.deepEqual(forcedFreeRunCameras(hal, ['camera_1', 'camera_2']), ['camera_1']);
+  assert.deepEqual(forcedFreeRunCameras(hal, ['camera_2']), []);
 });
