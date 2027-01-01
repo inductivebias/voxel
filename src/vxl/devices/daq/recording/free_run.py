@@ -112,6 +112,17 @@ class FreeRunRecording(BaseModel, frozen=True):
         return [message for message in self.violations if message not in self.warnings]
 
 
+class FreeRunLiveDelta(BaseModel, frozen=True):
+    """Incremental free-run timing delta drained while a pass is still moving."""
+
+    trace_t_s: list[float] = Field(default_factory=list)
+    trace_um: list[float] = Field(default_factory=list)
+    exposure_s: dict[str, list[float]] = Field(default_factory=dict)
+    trace_next: int = 0
+    exposure_next: dict[str, int] = Field(default_factory=dict)
+    latest_sample_s: float = 0.0
+
+
 @dataclass
 class _Growing:
     """Append-only float64 or int64 storage in chunks, keeping at most ``limit`` values."""
@@ -133,6 +144,24 @@ class _Growing:
 
     def array(self) -> np.ndarray:
         return np.concatenate(self.chunks) if self.chunks else np.empty(0, dtype=self.dtype)
+
+    def slice_from(self, start: int) -> np.ndarray:
+        """Return entries from ``start`` through ``size`` without concatenating earlier chunks."""
+        if start >= self.size:
+            return np.empty(0, dtype=self.dtype)
+        idx = max(0, int(start))
+        # Walk backwards from the newest chunk so incremental tail reads are O(new chunks).
+        pos = self.size
+        tail: list[np.ndarray] = []
+        for chunk in reversed(self.chunks):
+            chunk_start = pos - len(chunk)
+            if chunk_start <= idx:
+                tail.append(chunk[idx - chunk_start :])
+                break
+            tail.append(chunk)
+            pos = chunk_start
+        tail.reverse()
+        return tail[0] if len(tail) == 1 else np.concatenate(tail)
 
 
 @dataclass
@@ -205,6 +234,28 @@ class FreeRunTracker:
     @property
     def samples(self) -> int:
         return self._samples
+
+    def read_live_delta(self, trace_from: int = 0, exposure_from: Mapping[str, int] | None = None) -> FreeRunLiveDelta:
+        """Return incremental encoder trace and per-marker exposure timestamps accumulated since the given cursors."""
+        rate = self._rate_hz
+        exp_from = exposure_from or {}
+        t_samples = self._trace_samples.slice_from(trace_from)
+        t_pos = self._trace_positions.slice_from(trace_from)
+        exp_delta: dict[str, list[float]] = {}
+        exp_next: dict[str, int] = {}
+        for name, marker in self._markers.items():
+            cursor = int(exp_from.get(name, 0))
+            exp_delta[name] = (marker.samples.slice_from(cursor) / rate).tolist()
+            exp_next[name] = marker.samples.size
+        latest_s = (self._samples - 1) / rate if self._samples > 0 else 0.0
+        return FreeRunLiveDelta(
+            trace_t_s=(t_samples / rate).tolist(),
+            trace_um=t_pos.tolist(),
+            exposure_s=exp_delta,
+            trace_next=self._trace_samples.size,
+            exposure_next=exp_next,
+            latest_sample_s=latest_s,
+        )
 
     def mark_motion(self, sample: int) -> None:
         """Mark ``sample`` as the motion start; it must not precede samples already added."""
