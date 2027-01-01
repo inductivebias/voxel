@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -139,6 +140,7 @@ class LiveResamplePipeline:
         writer_config: WriterConfig,
         ram_budget_bytes: int,
         on_plane: Callable[[Any, int], None] | None = None,
+        preview_max_hz: float = 20.0,
     ) -> None:
         self._plan = plan
         self._raw_shape = raw_shape
@@ -147,6 +149,9 @@ class LiveResamplePipeline:
         self._writer_config = writer_config
         self._dtype = writer_config.dtype.dtype
         self._on_plane = on_plane
+        self._preview_min_interval_s = 1.0 / preview_max_hz if preview_max_hz > 0 else 0.0
+        self._last_preview_t = float("-inf")
+        self._last_preview_idx = -1
 
         binned_h = max(1, raw_shape[0] // preprocess.bin_y)
         self._row_delay_s = row_delays(binned_h, plan.line_time_s, plan.readout_order)
@@ -317,7 +322,20 @@ class LiveResamplePipeline:
         plane_idx = self._planes_written
         self._planes_written += 1
         if self._on_plane is not None:
-            self._on_plane(self._writer.latest_frame(), plane_idx)
+            now = time.monotonic()
+            if (now - self._last_preview_t) >= self._preview_min_interval_s:
+                self._last_preview_t = now
+                self._last_preview_idx = plane_idx
+                self._on_plane(self._writer.latest_frame(), plane_idx)
+
+    def _flush_final_preview(self) -> None:
+        if (
+            self._on_plane is not None
+            and self._planes_written > 0
+            and self._last_preview_idx != self._planes_written - 1
+        ):
+            self._last_preview_idx = self._planes_written - 1
+            self._on_plane(self._writer.latest_frame(), self._last_preview_idx)
 
     def _write_2d_outputs(self, overview: _OverviewAccumulator) -> None:
         plan = self._plan
@@ -442,6 +460,7 @@ class LiveResamplePipeline:
                 if self._abort:
                     return
                 self._emit_plane(plane, overview)
+            self._flush_final_preview()
             self._frames_used = resampler.frames_used
 
             if overview is not None and not self._abort:
