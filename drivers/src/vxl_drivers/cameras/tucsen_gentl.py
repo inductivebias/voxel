@@ -20,6 +20,7 @@ from vxl.devices.camera.base import (
     IntRange,
     PixelFormat,
     ROIGrid,
+    SensorReadout,
     SensorROI,
     StreamInfo,
     TriggerMode,
@@ -37,6 +38,7 @@ _ACQ_START_FLAGS_DEFAULT = 0
 _ACQ_STOP_FLAGS_DEFAULT = 0
 _ACQ_QUEUE_ALL_DISCARD = 2
 _GENTL_INFINITE = 0xFFFFFFFFFFFFFFFF
+_DEVICE_INFO_MODEL = 2
 _DEVICE_INFO_SERIAL_NUMBER = 7
 
 # L5514 Pro-100G GenICam big-endian 32-bit registers (from Leo5514_CXP.xml)
@@ -269,7 +271,7 @@ class TucsenGenTLCamera(Camera):
         num_if = ctypes.c_uint32()
         _check("TLGetNumInterfaces", cti.TLGetNumInterfaces(self._tl, ctypes.byref(num_if)))
 
-        candidates: list[tuple[ctypes.c_void_p, bytes, str]] = []
+        candidates: list[tuple[ctypes.c_void_p, bytes, str, str]] = []
         for i in range(num_if.value):
             if_id = ctypes.create_string_buffer(256)
             if_sz = ctypes.c_size_t(256)
@@ -287,19 +289,9 @@ class TucsenGenTLCamera(Camera):
                 dev_id = ctypes.create_string_buffer(256)
                 dev_sz = ctypes.c_size_t(256)
                 _check("IFGetDeviceID", cti.IFGetDeviceID(iface, ctypes.c_uint32(j), dev_id, ctypes.byref(dev_sz)))
-                ser_buf = ctypes.create_string_buffer(256)
-                ser_sz = ctypes.c_size_t(256)
-                dtype = ctypes.c_int32()
-                ret = cti.IFGetDeviceInfo(
-                    iface,
-                    dev_id,
-                    ctypes.c_int32(_DEVICE_INFO_SERIAL_NUMBER),
-                    ctypes.byref(dtype),
-                    ser_buf,
-                    ctypes.byref(ser_sz),
-                )
-                ser = ser_buf.value.decode(errors="replace") if ret == 0 else ""
-                candidates.append((iface, dev_id.value, ser))
+                ser = self._query_device_info_str(iface, dev_id, _DEVICE_INFO_SERIAL_NUMBER)
+                model = self._query_device_info_str(iface, dev_id, _DEVICE_INFO_MODEL)
+                candidates.append((iface, dev_id.value, ser, model))
             if not candidates or candidates[-1][0] is not iface:
                 cti.IFClose(iface)
 
@@ -310,20 +302,20 @@ class TucsenGenTLCamera(Camera):
             match = next((c for c in candidates if c[2] == serial_number), None)
             if match is None:
                 found = [c[2] for c in candidates]
-                for iface, _, _ in candidates:
+                for iface, _, _, _ in candidates:
                     with suppress(Exception):
                         cti.IFClose(iface)
                 raise RuntimeError(f"Tucsen GenTL camera serial {serial_number!r} not found (found {found})")
-            chosen_iface, chosen_dev_id, self._cti_serial = match
+            chosen_iface, chosen_dev_id, self._cti_serial, self._cti_model = match
         else:
             if index >= len(candidates):
-                for iface, _, _ in candidates:
+                for iface, _, _, _ in candidates:
                     with suppress(Exception):
                         cti.IFClose(iface)
                 raise RuntimeError(f"Tucsen GenTL camera index {index} not found ({len(candidates)} connected)")
-            chosen_iface, chosen_dev_id, self._cti_serial = candidates[index]
+            chosen_iface, chosen_dev_id, self._cti_serial, self._cti_model = candidates[index]
 
-        for iface, _, _ in candidates:
+        for iface, _, _, _ in candidates:
             if iface is not chosen_iface:
                 with suppress(Exception):
                     cti.IFClose(iface)
@@ -341,6 +333,28 @@ class TucsenGenTLCamera(Camera):
         port = ctypes.c_void_p()
         _check("DevGetPort", cti.DevGetPort(self._dev, ctypes.byref(port)))
         self._reg = _GenTLPort(cti, port)
+
+    def _query_device_info_str(self, iface: ctypes.c_void_p, dev_id: ctypes.Array[ctypes.c_char], info_cmd: int) -> str:
+        buf = ctypes.create_string_buffer(256)
+        sz = ctypes.c_size_t(256)
+        dtype = ctypes.c_int32()
+        ret = self._cti.IFGetDeviceInfo(
+            iface, dev_id, ctypes.c_int32(info_cmd), ctypes.byref(dtype), buf, ctypes.byref(sz)
+        )
+        return buf.value.decode(errors="replace").strip() if ret == 0 else ""
+
+    @property
+    def serial(self) -> str | None:
+        return self._cti_serial or None
+
+    @property
+    def model(self) -> str | None:
+        return self._cti_model or None
+
+    @property
+    def sensor_readout(self) -> SensorReadout:
+        mode = _HW_TO_SENSOR_OP_MODE.get(self._sensor_op_mode)
+        return SensorReadout(sensor_mode=mode)
 
     @property
     def sensor_size_px(self) -> IVec2D:
