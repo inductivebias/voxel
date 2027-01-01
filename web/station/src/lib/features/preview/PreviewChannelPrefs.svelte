@@ -13,9 +13,10 @@
   interface Props {
     previewer: PreviewSession;
     channel: PreviewChannel;
+    histogramHeight?: number;
   }
 
-  let { previewer, channel }: Props = $props();
+  let { previewer, channel, histogramHeight = 52 }: Props = $props();
 
   const label = $derived(channel.label ?? channel.config?.label ?? channel.name ?? '');
   const colormapPreference = $derived(channel.preferences.colormap);
@@ -97,6 +98,7 @@
   {colormap}
   catalog={previewer.catalog}
   {dataTypeMax}
+  svgHeight={histogramHeight}
   visible={channel.visible}
   onVisibilityChange={(visible) => {
     if (channel.name) previewer.setChannelVisible(channel.name, visible);
