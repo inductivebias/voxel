@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
+from numba import cuda
 from ome_zarr_writer import OMEZarrWriter, UVec3D, Vec3D, WriterConfig
 from ome_zarr_writer.array.base import ArrayWriter
 from ome_zarr_writer.resample import (
@@ -160,6 +161,7 @@ class LiveResamplePipeline:
         frame_nbytes = max(1, raw_shape[0] * raw_shape[1] * self._dtype.itemsize)
         # Keep raw-frame queue comfortably bounded within 25% of this camera's RAM budget (min 64, max 8192 frames).
         self._max_bufs = min(8192, max(64, int(ram_budget_bytes * 0.25 // frame_nbytes)))
+        self._max_pinned = min(64, self._max_bufs)
         self._allocated_bufs = 0
         self._free_bufs: deque[np.ndarray] = deque()
         self._pending_frames: deque[tuple[np.ndarray, int, int]] = deque()  # (buf, stack_idx, frame_number)
@@ -209,7 +211,13 @@ class LiveResamplePipeline:
                 if self._free_bufs:
                     return self._free_bufs.popleft()
                 if self._allocated_bufs < self._max_bufs:
+                    idx = self._allocated_bufs
                     self._allocated_bufs += 1
+                    if idx < self._max_pinned:
+                        try:
+                            return cuda.pinned_array(self._raw_shape, dtype=self._dtype.type)  # type: ignore[arg-type]
+                        except Exception:
+                            self._max_pinned = idx
                     return np.empty(self._raw_shape, dtype=self._dtype)
                 self._cond.wait(timeout=0.05)
 

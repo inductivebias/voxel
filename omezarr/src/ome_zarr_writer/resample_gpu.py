@@ -244,6 +244,136 @@ def _cuda_splat_pixels(
 
 
 @cuda.jit
+def _cuda_gather_splat_stage(
+    frame: Any,
+    t0: Any,
+    t1: Any,
+    row_z0: Any,
+    row_z1: Any,
+    row_jlo: Any,
+    row_jhi: Any,
+    knots: Any,
+    n_planes: float,
+    t_first: float,
+    t_last: float,
+    first_span: float,
+    last_span: float,
+    src_r: Any,
+    src_c: Any,
+    src_off: Any,
+    g: Any,
+    total: Any,
+    weight: Any,
+) -> None:
+    """Zero-atomic gather splat for stage-frame mappings (`m[1, 2] == m[2, 2] == 0`).
+
+    Each thread owns one output pixel `(u, v)` exclusively, bilinearly samples the binned
+    frame at its precomputed inverse-affine + inverse-keystone sensor coordinate `(r, c)`,
+    and accumulates with plain non-atomic additions.
+    """
+    v, u = cuda.grid(2)  # type: ignore[misc]
+    n_slots, out_h, out_w = total.shape
+    if u >= out_h or v >= out_w:
+        return
+    rf = src_r[u, v]
+    cf = src_c[u, v]
+    h, w_in = frame.shape
+    if rf < float32(0.0) or rf > float32(h - 1) or cf < float32(0.0) or cf > float32(w_in - 1):
+        return
+    r0 = int(math.floor(rf))  # noqa: RUF046
+    c0 = int(math.floor(cf))  # noqa: RUF046
+    r1 = r0 + 1 if r0 + 1 < h else r0
+    c1 = c0 + 1 if c0 + 1 < w_in else c0
+    fr = rf - float32(r0)
+    fc = cf - float32(c0)
+    v00 = float32(frame[r0, c0])
+    v01 = float32(frame[r0, c1])
+    v10 = float32(frame[r1, c0])
+    v11 = float32(frame[r1, c1])
+    val = (v00 * (float32(1.0) - fc) + v01 * fc) * (float32(1.0) - fr) + (v10 * (float32(1.0) - fc) + v11 * fc) * fr
+
+    ry = int(math.floor(rf + float32(0.5)))  # noqa: RUF046
+    if ry < 0:
+        ry = 0
+    elif ry >= h:
+        ry = h - 1
+    t_start = t0[ry]
+    t_end = t1[ry]
+    if not (t_end > t_start):
+        return
+    z0 = row_z0[ry]
+    z1 = row_z1[ry]
+    lo_z = z0 if z0 >= 0.0 else 0.0  # noqa: FURB136
+    hi_z = z1 if z1 <= n_planes else n_planes  # noqa: FURB136
+    if hi_z <= lo_z:
+        return
+    j_lo = int(row_jlo[ry])
+    j_hi = int(row_jhi[ry])
+    inv_duration = 1.0 / (t_end - t_start)
+    offset = float(src_off[u, v])
+    skew_s = _skew_shift(g[0], g[1], g[2], u, v)
+
+    k = int(math.floor(lo_z + offset))  # noqa: RUF046
+    while k < hi_z + offset:
+        k_lo = k - offset
+        k_hi = k + 1.0 - offset
+        lo = lo_z if lo_z >= k_lo else k_lo  # noqa: FURB136
+        hi = hi_z if hi_z <= k_hi else k_hi  # noqa: FURB136
+        if hi - lo > _MIN_PLANE_OVERLAP:
+            t_lo = (
+                t_start
+                if lo == z0
+                else _plane_time(lo, knots, j_lo, j_hi, n_planes, t_first, t_last, first_span, last_span)
+            )
+            t_hi = (
+                t_end
+                if hi == z1
+                else _plane_time(hi, knots, j_lo, j_hi, n_planes, t_first, t_last, first_span, last_span)
+            )
+            w = float32((t_hi - t_lo) * inv_duration)
+            slot = (k - skew_s) % n_slots
+            total[slot, u, v] += float32(w * val)
+            weight[slot, u, v] += w
+        k += 1
+
+
+def _build_stage_gather_lut(
+    m: np.ndarray,
+    out_shape: tuple[int, int, int],
+    keystone: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Precompute `(src_r, src_c, src_off)` float32 LUTs for zero-atomic stage-frame gather, or None."""
+    if abs(float(m[1, 2])) > 1e-12 or abs(float(m[2, 2])) > 1e-12:
+        return None
+    sub = m[1:3, 0:2]
+    if abs(float(np.linalg.det(sub))) <= 1e-12:
+        return None
+    inv = np.linalg.inv(sub)
+    _, out_h, out_w = out_shape
+    us = np.arange(out_h, dtype=np.float64)[:, None] - float(m[1, 3])
+    vs = np.arange(out_w, dtype=np.float64)[None, :] - float(m[2, 3])
+    rw = inv[0, 0] * us + inv[0, 1] * vs
+    cw = inv[1, 0] * us + inv[1, 1] * vs
+    off = float(m[0, 0]) * rw + float(m[0, 1]) * cw + float(m[0, 3])
+    if keystone is not None:
+        ks = np.asarray(keystone, dtype=np.float64)
+        r = rw.copy()
+        c = cw.copy()
+        for _ in range(4):
+            uk = ks[0] * r + ks[1]
+            vk = ks[2] * c + ks[3]
+            r = rw - (ks[4] * uk * uk + ks[5] * uk * vk + ks[6] * vk * vk)
+            c = cw - (ks[7] * uk * uk + ks[8] * uk * vk + ks[9] * vk * vk)
+    else:
+        r, c = rw, cw
+    return (
+        np.ascontiguousarray(r, dtype=np.float32),
+        np.ascontiguousarray(c, dtype=np.float32),
+        np.ascontiguousarray(off, dtype=np.float32),
+    )
+
+
+@cuda.jit
 def _cuda_close_slot(
     total: Any,
     weight: Any,
@@ -685,6 +815,16 @@ class StreamingCudaResampler:
         self._d_z1: Any = _device_array(binned_h, dtype=np.float64)
         self._d_jlo: Any = _device_array(binned_h, dtype=np.int32)
         self._d_jhi: Any = _device_array(binned_h, dtype=np.int32)
+        lut = _build_stage_gather_lut(m, self.out_shape, keystone)
+        self._use_gather = lut is not None
+        if lut is not None:
+            self._d_src_r: Any = cuda.to_device(lut[0])
+            self._d_src_c: Any = cuda.to_device(lut[1])
+            self._d_src_off: Any = cuda.to_device(lut[2])
+        else:
+            self._d_src_r = None
+            self._d_src_c = None
+            self._d_src_off = None
         self._host_staging: tuple[Any, ...] = ()
         # Reserve 1 extra trailing slot for a live flat-hold tail point when encoder pauses mid-sweep.
         self._knot_cap = cap
@@ -715,6 +855,9 @@ class StreamingCudaResampler:
             "_d_z1",
             "_d_jlo",
             "_d_jhi",
+            "_d_src_r",
+            "_d_src_c",
+            "_d_src_off",
         ):
             setattr(self, attr, None)
         flush_gpu_deallocations()
@@ -989,27 +1132,50 @@ class StreamingCudaResampler:
             self._d_jlo,
             self._d_jhi,
         )
-        _cuda_splat_pixels[self._splat_grid, self._splat_block, self._stream](  # type: ignore[index]
-            self._d_binned,
-            self._d_t0,
-            self._d_t1,
-            self._d_z0,
-            self._d_z1,
-            self._d_jlo,
-            self._d_jhi,
-            self._d_knots,
-            float(self.n_planes),
-            self._t_first,
-            t_last_arg,
-            self._first_span,
-            self._last_span,
-            self._d_m,
-            self._d_g,
-            self._d_ks,
-            self._has_keystone,
-            self._d_total,
-            self._d_weight,
-        )
+        if self._use_gather:
+            _cuda_gather_splat_stage[self._close_grid, self._splat_block, self._stream](  # type: ignore[index]
+                self._d_binned,
+                self._d_t0,
+                self._d_t1,
+                self._d_z0,
+                self._d_z1,
+                self._d_jlo,
+                self._d_jhi,
+                self._d_knots,
+                float(self.n_planes),
+                self._t_first,
+                t_last_arg,
+                self._first_span,
+                self._last_span,
+                self._d_src_r,
+                self._d_src_c,
+                self._d_src_off,
+                self._d_g,
+                self._d_total,
+                self._d_weight,
+            )
+        else:
+            _cuda_splat_pixels[self._splat_grid, self._splat_block, self._stream](  # type: ignore[index]
+                self._d_binned,
+                self._d_t0,
+                self._d_t1,
+                self._d_z0,
+                self._d_z1,
+                self._d_jlo,
+                self._d_jhi,
+                self._d_knots,
+                float(self.n_planes),
+                self._t_first,
+                t_last_arg,
+                self._first_span,
+                self._last_span,
+                self._d_m,
+                self._d_g,
+                self._d_ks,
+                self._has_keystone,
+                self._d_total,
+                self._d_weight,
+            )
         self.frames_used += 1
 
     def close_all(self) -> Iterator[np.ndarray]:
