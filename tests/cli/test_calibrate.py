@@ -258,3 +258,145 @@ def test_calibrate_run_file_of_another_task_of_the_run_is_not_replaced(calibrati
         calibrate_run(calibration_run, output=tmp_path, **_REGISTRATION)
 
     assert json.loads(earlier.read_text()) == {"task": "stage-camera-0"}
+
+
+def test_calibrate_stage_dual_camera_run_records_and_reports_inter_camera_offset(tmp_path: Path) -> None:
+    """A 2-camera calibration run computes inter-camera offset, prints it, and renders the report section."""
+    run_dir = tmp_path / "dual-run"
+    target = _target(np.random.default_rng(seed=29))
+    # Camera B sees the target shifted by (+4 um X, -3 um Y, +2 um Z) in stage space (2, 3, 2 stored voxels).
+    cam_b_offset_um = np.array([4.0, -3.0, 2.0])
+    cam_b_voxel_shift = np.rint(cam_b_offset_um / _VOXEL_UM).astype(int)  # [2, 3, 2]
+    shifts: list[dict[str, float]] = [{}, {"y": _SHIFT_UM}, {"z": _SHIFT_UM}, {"x": _SHIFT_UM}, {}]
+    volumes = []
+    for index, shift in enumerate(shifts, start=1):
+        actual = {axis: _ORIGIN_UM[axis] + shift.get(axis, 0.0) for axis in "xyz"}
+        corner_a = 16 + np.rint(
+            [(actual[axis] - _ORIGIN_UM[axis]) / um for axis, um in zip("xyz", _VOXEL_UM, strict=True)]
+        ).astype(int)
+        corner_b = corner_a + cam_b_voxel_shift
+        frames_a = target[tuple(slice(c, c + size) for c, size in zip(corner_a, _SHAPE, strict=True))]
+        frames_b = target[tuple(slice(c, c + size) for c, size in zip(corner_b, _SHAPE, strict=True))]
+
+        folder = run_dir / "volumes" / f"{index:06d}" / "dual"
+        folder.mkdir(parents=True)
+        for ch, cam_id, frames in (("green", "cam_a", frames_a), ("red", "cam_b", frames_b)):
+            store = folder / f"{ch}.ome.zarr"
+            WriterConfig(
+                volume_shape=UIVec3D(z=frames.shape[0], y=frames.shape[1], x=frames.shape[2]),
+                voxel_size=UVec3D(z=2.0, y=1.0, x=1.0),
+                dtype=Dtype.UINT16,
+                max_level=ScaleLevel.L0,
+            ).dataset.write_metadata(store)
+            array = TSArrayWriter()
+            array.open(store / "0")
+            try:
+                array.write_slice(0, 0, frames)
+            finally:
+                array.close()
+            acq_rec = {
+                "camera": {"id": cam_id, "serial": cam_id, "model": None, "sensor_shape_yx": [512, 512]},
+                "steps": [
+                    {"kind": "sensor_region", "offset_yx": [8, 16], "shape_yx": [128, 128]},
+                    {"kind": "camera_binning", "factor_yx": [2, 2]},
+                ],
+            }
+            (store / ACQUISITION_RECORD).parent.mkdir(parents=True)
+            (store / ACQUISITION_RECORD).write_text(json.dumps(acq_rec), encoding="utf-8")
+
+        n_frames = _SHAPE[0]
+        starts = np.arange(n_frames, dtype=np.float64) * 0.01
+        positions = actual["x"] + 2.0 * np.arange(n_frames, dtype=np.float64)
+        np.savez(
+            folder / "scan_events.npz",
+            ttl_s=starts,
+            virtual_ttl_s=starts,
+            encoder_t_s=starts + 0.001,
+            encoder_um=positions,
+            **{
+                "cam_a/frame_start_s": starts,
+                "cam_a/frame_end_s": starts + 0.002,
+                "cam_a/frame_number": np.arange(n_frames),
+                "cam_b/frame_start_s": starts,
+                "cam_b/frame_end_s": starts + 0.002,
+                "cam_b/frame_number": np.arange(n_frames),
+            },
+        )
+        scan = {
+            "mode": "free_run",
+            "stage_position_um": actual,
+            "line_scan": {
+                "axis": "x",
+                "start": actual["x"],
+                "end": actual["x"] + 2.0 * n_frames,
+                "spacing": 2.0,
+            },
+            "free_run": {
+                "events_file": "scan_events.npz",
+                "scan_axis": "x",
+                "scan_direction": 1,
+                "stage_speed_um_s": 200.0,
+                "dwell_time_ms": 10.0,
+                "plane_spacing_um": 2.0,
+                "cameras": {
+                    "cam_a": {"channel": "green", "frames_delivered": n_frames},
+                    "cam_b": {"channel": "red", "frames_delivered": n_frames},
+                },
+            },
+        }
+        (folder / "scan.json").write_text(json.dumps(scan), encoding="utf-8")
+        volumes.append(
+            {
+                "task": "stage-camera-dual",
+                "profile": "dual",
+                "x": actual["x"],
+                "y": actual["y"],
+                "z_start": actual["z"],
+                "datasets": {
+                    "green": {"image_id": f"img-a-{index}"},
+                    "red": {"image_id": f"img-b-{index}"},
+                },
+            }
+        )
+
+    manifest = {
+        "instrument": "scope",
+        "created_at": "2026-12-31T18:00:00+00:00",
+        "state_snapshot": {
+            "plan": [{"id": "stage-camera-dual", "kind": "stage_camera_calibration"}],
+            "output": {"sheet_angle_deg": 45.0},
+        },
+        "hardware_snapshot": {"stage": {"x": "x_axis", "y": "y_axis", "z": "z_axis"}},
+        "volumes": volumes,
+    }
+    (run_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    stdout, stderr = io.StringIO(), io.StringIO()
+    code = run(
+        [
+            "calibrate-stage",
+            str(run_dir),
+            "-o",
+            str(tmp_path / "out"),
+            "--coarse-size",
+            "32",
+            "--block",
+            "16",
+            "32",
+            "32",
+        ],
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+    assert (code, stderr.getvalue()) == (0, "")
+    record = json.loads((tmp_path / "out" / "stage-camera-20261231-180000.json").read_text())
+    offsets = record["camera_offsets"]
+    assert len(offsets) == 1
+    pair = offsets[0]
+    assert (pair["reference"], pair["camera"]) == ("cam_a", "cam_b")
+    assert pair["strips_used"] == 5
+    assert np.array(pair["offset_center_um"]) == pytest.approx(cam_b_offset_um, abs=0.2)
+    assert np.array(pair["offset_origin_um"]) == pytest.approx(cam_b_offset_um, abs=0.2)
+    assert float(np.max(pair["offset_scatter_um"])) < 0.2
+    assert "cam_b vs cam_a: center offset" in stdout.getvalue()
