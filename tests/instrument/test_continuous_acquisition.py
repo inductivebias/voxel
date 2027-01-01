@@ -2064,3 +2064,58 @@ async def test_live_resample_writes_raw_l0_s1_when_sensor_stream_not_kept(
         assert s1_settings.compression == Compression.NONE
         assert s1_settings.skip_empty_chunks is False
         assert s1_settings.use_gpu is False
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "free_run": {}}], indirect=True)
+async def test_line_scan_per_task_mode_overrides_instrument_default_and_guards_forced_free_run_camera(
+    opened_instrument: Instrument,
+) -> None:
+    instrument = opened_instrument
+    profile_id = instrument.active_profile_id.value
+
+    # Default (mode=None) inherits free_run from hal.continuous_scan; mode="triggered" overrides it per task.
+    triggered_task = AcquisitionTask(
+        id="ttl-override",
+        xy=XYDefinition(mode=XYMode.EXPLICIT_POINTS, points=[Point2D(x=0, y=0)]),
+        scan=LineScan(axis="x", mode="triggered", start=0, end=200, spacing=50, dwell_time_ms=10),
+        profiles=[profile_id],
+        z=ZRange(start=0, end=0),
+    )
+    free_task = AcquisitionTask(
+        id="free-default",
+        xy=XYDefinition(mode=XYMode.EXPLICIT_POINTS, points=[Point2D(x=0, y=0)]),
+        scan=LineScan(axis="x", start=0, end=200, spacing=50, dwell_time_ms=10),
+        profiles=[profile_id],
+        z=ZRange(start=0, end=0),
+    )
+    await instrument.add_task(triggered_task)
+    await instrument.add_task(free_task)
+    vols = {v.task: v for v in instrument.planned_volumes.value}
+    assert instrument._free_runs(vols["free-default"]) is True
+    assert instrument._free_runs(vols["ttl-override"]) is False
+
+    # If a profile camera has init.free_run=True, TTL-triggered preflight rejects it clearly.
+    cam_id = next(iter(instrument._hal.topology.detection))
+    topo = instrument._hal.topology
+    patched_devices = dict(topo.devices)
+    if cam_id in patched_devices:
+        patched_devices[cam_id] = patched_devices[cam_id].model_copy(
+            update={"init": {**patched_devices[cam_id].init, "free_run": True}}
+        )
+        instrument._hal.update_topology(topo.model_copy(update={"devices": patched_devices}))
+    else:
+        patched_nodes = {
+            nid: node.model_copy(
+                update={
+                    "devices": {
+                        uid: (cfg.model_copy(update={"init": {**cfg.init, "free_run": True}}) if uid == cam_id else cfg)
+                        for uid, cfg in node.devices.items()
+                    }
+                }
+            )
+            for nid, node in topo.nodes.items()
+        }
+        instrument._hal.update_topology(topo.model_copy(update={"nodes": patched_nodes}))
+
+    violations = await instrument._pass_violations([vols["ttl-override"]])
+    assert any("free_run=true" in msg and cam_id in msg for msg in violations)
