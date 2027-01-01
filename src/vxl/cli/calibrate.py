@@ -32,8 +32,10 @@ from vxl.instrument.stage_camera import (
     calibrate_camera,
     describe,
     frame_line,
+    nominal_camera_to_stage,
     solve_camera_offset,
 )
+from vxl.instrument.stage_camera_report import render_report
 
 from .resample import CameraEvents, FreeRunPass, load_free_run_pass
 
@@ -59,6 +61,7 @@ class CalibrationFiles:
 
     calibration_id: str
     record: Path
+    report: Path
     results: Mapping[str, CameraCalibration] = field(default_factory=dict)
     channels: Mapping[str, str] = field(default_factory=dict)
     camera_offsets: tuple[CameraPairOffset, ...] = ()
@@ -314,8 +317,17 @@ def _calibrate_camera(
     sensor_shape_yx, sensor_offset_yx = _sensor_geometry(first_record)
     timing = _timing_model(strips[0].scan, camera_id, binning[0], first_record)
     logger.info("Stage-to-camera calibration: reading and registering %d strips of %s", len(volumes), camera_id)
+    sheet_angle = float(nominal_angle) if isinstance(nominal_angle, int | float) else None
     result = calibrate_camera(
         volumes,
+        expected_matrix=lambda c2s: nominal_camera_to_stage(
+            c2s,
+            frame_pitch_um=encoder_pitch,
+            pixel_row_um=pixels[0][0],
+            pixel_col_um=pixels[0][1],
+            sheet_angle_deg=sheet_angle,
+            scan_axis=scan_axis,
+        ),
         encoder_frame_pitch_um=signed_encoder_pitch,
         scan_axis=scan_axis,
         timing_model=timing,
@@ -521,6 +533,7 @@ def calibrate_run(
     files = CalibrationFiles(
         calibration_id,
         out_dir / f"{calibration_id}.json",
+        out_dir / f"{calibration_id}.html",
         results=results,
         channels={cam_id: str(cam["channel"]) for cam_id, cam in cameras.items()},
         camera_offsets=tuple(camera_offsets),
@@ -528,6 +541,7 @@ def calibrate_run(
     if files.record.exists() and json.loads(files.record.read_text(encoding="utf-8")).get("task") != task:
         raise CalibrationError(f"{files.record} holds another task's calibration; give this one its own --output")
     write_whole(files.record, f"{json.dumps(record, indent=2)}\n")
+    write_whole(files.report, render_report(record, results, camera_offsets=camera_offsets))
     return files
 
 
@@ -574,5 +588,5 @@ def run_calibrate_stage(
             f"center offset ({ctr}) ± ({scat}) um, origin offset ({org}) um\n"
         )
     stdout.writelines(f"warning: {warning}\n" for warning in record["warnings"])
-    stdout.write(f"wrote {files.record}\n")
+    stdout.write(f"wrote {files.record}\nwrote {files.report}\n")
     return 0

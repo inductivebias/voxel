@@ -178,6 +178,7 @@ def test_calibrate_stage_command_writes_the_matrices_and_report_named_by_when_th
 
     assert (code, stderr.getvalue()) == (0, "")
     assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "stage-camera-20261230-153012.html",
         "stage-camera-20261230-153012.json",
     ]
     record = json.loads((tmp_path / "stage-camera-20261230-153012.json").read_text())
@@ -219,6 +220,13 @@ def test_calibrate_stage_command_writes_the_matrices_and_report_named_by_when_th
     assert camera["residual_max_um"] < 0.1
     assert camera["repeat_um"] == pytest.approx([0.0, 0.0, 0.0], abs=0.1), "the reported positions explain the repeat"
     assert "cam_a: 2.00" in stdout.getvalue()
+    report = (tmp_path / "stage-camera-20261230-153012.html").read_text()
+    assert "origin → origin_repeat" in report
+    assert "pinned to encoder" in report
+    assert "Timing:" in report
+    assert report.count("data:image/png") == 5 + 6 + 10 * 6, (
+        "a picture of every strip, all-strips expected/calculated composites, and every pair overlaid along three axes"
+    )
 
 
 def test_calibrate_run_without_reported_positions_uses_the_commanded_ones_and_says_so(tmp_path: Path) -> None:
