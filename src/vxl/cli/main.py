@@ -82,6 +82,16 @@ def build_parser() -> argparse.ArgumentParser:
     resample.add_argument("--cval", type=float, default=0.0, help="value for voxels no exposure observed")
     resample.add_argument("--gpu", action="store_true", help="accelerate resampling on CUDA GPU")
     resample.add_argument(
+        "--no-calibration",
+        action="store_true",
+        help="ignore accepted stage-to-camera calibration in scan.json -> optics and use S1 shear / --angle-deg",
+    )
+    resample.add_argument(
+        "--no-keystone",
+        action="store_true",
+        help="apply calibrated affine sensor_to_stage without quadratic sensor-plane keystone correction",
+    )
+    resample.add_argument(
         "--overwrite",
         action="store_true",
         help="replace each camera's earlier outputs once its new ones are complete; a new dataset gets a new image ID",
@@ -231,6 +241,8 @@ def run(
             voxel_size_yx=tuple(args.voxel_size) if args.voxel_size else None,
             cval=args.cval,
             use_gpu=args.gpu,
+            use_calibration=not args.no_calibration,
+            apply_keystone=not args.no_keystone,
             overwrite=args.overwrite,
             stdout=output,
             stderr=errors,

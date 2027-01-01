@@ -266,6 +266,91 @@ def _accumulate_coverage(coverage: np.ndarray, t0: np.ndarray, t1: np.ndarray, t
             k += 1
 
 
+_NO_KEYSTONE = np.zeros(10, dtype=np.float64)
+
+
+@dataclass(frozen=True)
+class KeystoneSpec:
+    """Quadratic sensor-plane keystone displacement model in whole-sensor pixels.
+
+    Matches ``vxl.instrument.stage_camera.KeystoneModel``:
+        ``u = (r - center_r) / scale_r``, ``v = (c - center_c) / scale_c``
+        ``r' = r + row_coeffs[0]*u^2 + row_coeffs[1]*u*v + row_coeffs[2]*v^2``
+        ``c' = c + col_coeffs[0]*u^2 + col_coeffs[1]*u*v + col_coeffs[2]*v^2``
+    """
+
+    center_yx_px: tuple[float, float]
+    scale_yx_px: tuple[float, float]
+    row_coeffs_px: tuple[float, float, float]
+    col_coeffs_px: tuple[float, float, float]
+
+    def to_stored_coeffs(
+        self,
+        roi_offset_yx: tuple[int, int] = (0, 0),
+        binning_yx: tuple[int, int] = (1, 1),
+    ) -> np.ndarray:
+        """Pack into the 10-float stored-pixel quadratic vector ``[ay, by, ax, bx, dr0..2, dc0..2]``."""
+        r_off, c_off = roi_offset_yx
+        b_r, b_c = max(1, int(binning_yx[0])), max(1, int(binning_yx[1]))
+        cr, cc = self.center_yx_px
+        sr, sc = max(abs(self.scale_yx_px[0]), 1.0), max(abs(self.scale_yx_px[1]), 1.0)
+        ay = b_r / sr
+        by = (r_off + 0.5 * (b_r - 1) - cr) / sr
+        ax = b_c / sc
+        bx = (c_off + 0.5 * (b_c - 1) - cc) / sc
+        return np.array(
+            [
+                ay,
+                by,
+                ax,
+                bx,
+                self.row_coeffs_px[0] / b_r,
+                self.row_coeffs_px[1] / b_r,
+                self.row_coeffs_px[2] / b_r,
+                self.col_coeffs_px[0] / b_c,
+                self.col_coeffs_px[1] / b_c,
+                self.col_coeffs_px[2] / b_c,
+            ],
+            dtype=np.float64,
+        )
+
+
+@dataclass(frozen=True)
+class CalibratedGeometry:
+    """Calibrated stage-to-camera optics, ROI placement, inter-camera offset, and optional keystone.
+
+    ``sensor_to_stage`` is ``(3, 2)`` giving stage ``(x, y, z)`` um per whole-sensor ``(row, column)``.
+    ``stage_start_um`` is the stage ``(x, y, z)`` position at TTL 0 (um).
+    """
+
+    sensor_to_stage: np.ndarray
+    scan_axis: Literal["x", "y", "z"]
+    stage_start_um: np.ndarray
+    binning_yx: tuple[int, int] = (1, 1)
+    roi_offset_yx: tuple[int, int] = (0, 0)
+    offset_origin_um: np.ndarray | None = None
+    keystone: KeystoneSpec | None = None
+
+    def p0_stage_um(self) -> np.ndarray:
+        """Physical stage `(x, y, z)` position (um) of stored pixel `(0, 0)` at TTL 0."""
+        b_r, b_c = max(1, int(self.binning_yx[0])), max(1, int(self.binning_yx[1]))
+        r_off, c_off = self.roi_offset_yx
+        p0_sensor = np.array([r_off + 0.5 * (b_r - 1), c_off + 0.5 * (b_c - 1)], dtype=np.float64)
+        offset_um = (
+            np.zeros(3, dtype=np.float64)
+            if self.offset_origin_um is None
+            else np.asarray(self.offset_origin_um, dtype=np.float64)
+        )
+        return (
+            np.asarray(self.stage_start_um, dtype=np.float64) + offset_um + np.asarray(self.sensor_to_stage) @ p0_sensor
+        )
+
+    def low_scan_origin_um(self, n_planes: int, plane_spacing: float, scan_direction: Literal[1, -1]) -> float:
+        """Low-end stage coordinate along `scan_axis` for stored pixel `(0, 0)` across a forward or reverse sweep."""
+        z_ttl0 = float(self.p0_stage_um()[("x", "y", "z").index(self.scan_axis)])
+        return z_ttl0 if scan_direction == 1 else z_ttl0 - n_planes * plane_spacing
+
+
 @dataclass(frozen=True)
 class OutputMapping:
     """Where S1 pixels land in C1, for one output frame.
@@ -276,6 +361,10 @@ class OutputMapping:
     the receiving plane's centre, so a camera-frame plane keeps the layout of a frame exposed at
     that centre; in the stage frame they do not depend on Z' at all.
 
+    When `keystone` (shape `(10,)`) is supplied, stored coordinates `(row, column)` are first mapped
+    through the quadratic sensor-plane displacement `(row', column')` before multiplying by `matrix`.
+    Because both `(u, v)` and `a - Z'` remain linear functions of `(row', column')`, `skew` is unchanged.
+
     C1 plane 0 is plane `first_plane` along the motion; `out_shape` is C1's (planes, rows, columns).
     """
 
@@ -284,12 +373,15 @@ class OutputMapping:
     in_shape: tuple[int, int]
     out_shape: tuple[int, int, int]
     first_plane: int
+    keystone: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         if self.matrix.shape != (4, 4) or self.matrix[0, 2] != 1.0:
             raise ValueError("matrix must be 4 x 4 with unit slope of a in Z'")
         if (self.matrix[0, :2] != 0.0).any() and (self.matrix[1:3, 2] != 0.0).any():
             raise ValueError("C1 rows and columns may depend on Z' only when a depends on Z' alone")
+        if self.keystone is not None and self.keystone.shape != (10,):
+            raise ValueError(f"keystone must have shape (10,), got {self.keystone.shape}")
 
     @property
     def skew(self) -> np.ndarray:
@@ -411,6 +503,103 @@ def stage_frame_mapping(
     return mapping, (float(u.min() * du), float(v.min() * dv)), (float(du), float(dv))
 
 
+def _apply_keystone_stored(y: np.ndarray, x: np.ndarray, ks: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    uk = ks[0] * y + ks[1]
+    vk = ks[2] * x + ks[3]
+    uk2, ukvk, vk2 = uk * uk, uk * vk, vk * vk
+    return y + ks[4] * uk2 + ks[5] * ukvk + ks[6] * vk2, x + ks[7] * uk2 + ks[8] * ukvk + ks[9] * vk2
+
+
+def calibrated_stage_frame_mapping(
+    in_shape: tuple[int, int],
+    n_planes: int,
+    calibration: CalibratedGeometry,
+    *,
+    scan_direction: Literal[1, -1] = 1,
+    plane_spacing: float,
+    voxel_size_yx: tuple[float, float] | None = None,
+) -> tuple[OutputMapping, Vec3D, UVec3D, tuple[str, str, str]]:
+    """Build an orthogonal stage-frame mapping directly from a calibrated ``sensor_to_stage`` matrix.
+
+    Places every pixel at its calibrated stage ``(x, y, z)`` position — removing sheet tilt, sheet yaw,
+    row-column shear, inter-camera roll, and (when provided) quadratic sensor-plane keystone — while setting
+    the OME-Zarr origin to the true physical stage coordinates (including ROI offset and ``offset_origin_um``).
+
+    Returns:
+        ``(mapping, origin, voxel_size, stage_axes)`` where ``stage_axes`` names the stage axes along C1
+        ``(plane, row, column)`` (e.g. ``("x", "z", "y")``).
+    """
+    stage_axes = ("x", "y", "z")
+    scan_idx = stage_axes.index(calibration.scan_axis)
+    b_r, b_c = max(1, int(calibration.binning_yx[0])), max(1, int(calibration.binning_yx[1]))
+    a_mat = np.asarray(calibration.sensor_to_stage, dtype=np.float64)
+    if a_mat.shape != (3, 2):
+        raise ValueError(f"sensor_to_stage must have shape (3, 2), got {a_mat.shape}")
+    b_mat = a_mat * np.array([[float(b_r), float(b_c)]], dtype=np.float64)
+
+    other = [idx for idx in range(3) if idx != scan_idx]
+    u_idx = other[0] if abs(b_mat[other[0], 0]) >= abs(b_mat[other[1], 0]) else other[1]
+    v_idx = other[1] if u_idx == other[0] else other[0]
+    lateral_det = b_mat[u_idx, 0] * b_mat[v_idx, 1] - b_mat[u_idx, 1] * b_mat[v_idx, 0]
+    if abs(lateral_det) < 1e-12:
+        raise NoStageFrameError("Calibrated sensor_to_stage does not span two axes orthogonal to the scan")
+
+    if voxel_size_yx is None:
+        du = math.hypot(float(b_mat[u_idx, 0]), float(b_mat[u_idx, 1]))
+        dv = math.hypot(float(b_mat[v_idx, 0]), float(b_mat[v_idx, 1]))
+    else:
+        du, dv = voxel_size_yx
+    if not (du > 0.0 and dv > 0.0):
+        raise ValueError(f"voxel_size_yx must be positive, got {(du, dv)}")
+
+    ks = (
+        calibration.keystone.to_stored_coeffs(calibration.roi_offset_yx, (b_r, b_c))
+        if calibration.keystone is not None
+        else None
+    )
+    height, width = in_shape
+    # Sample across the whole field (not only corners) so quadratic keystone curvature never clips at edges.
+    ys = np.linspace(0.0, float(max(height - 1, 0)), 9)
+    xs = np.linspace(0.0, float(max(width - 1, 0)), 9)
+    yg, xg = np.meshgrid(ys, xs, indexing="ij")
+    yp, xp = _apply_keystone_stored(yg, xg, ks) if ks is not None else (yg, xg)
+
+    sign = float(scan_direction)
+    along = sign * (b_mat[scan_idx, 0] * yp + b_mat[scan_idx, 1] * xp) / plane_spacing
+    u_raw = (b_mat[u_idx, 0] * yp + b_mat[u_idx, 1] * xp) / du
+    v_raw = (b_mat[v_idx, 0] * yp + b_mat[v_idx, 1] * xp) / dv
+    u_min, u_max = float(u_raw.min()), float(u_raw.max())
+    v_min, v_max = float(v_raw.min()), float(v_raw.max())
+
+    matrix = np.eye(4, dtype=np.float64)
+    matrix[0] = [sign * b_mat[scan_idx, 0] / plane_spacing, sign * b_mat[scan_idx, 1] / plane_spacing, 1.0, 0.0]
+    matrix[1] = [b_mat[u_idx, 0] / du, b_mat[u_idx, 1] / du, 0.0, -u_min]
+    matrix[2] = [b_mat[v_idx, 0] / dv, b_mat[v_idx, 1] / dv, 0.0, -v_min]
+    first = math.floor(float(along.min()) + _EXTENT_TOLERANCE)
+    out_planes = math.ceil(n_planes + float(along.max()) - _EXTENT_TOLERANCE) - first
+    out_rows = math.ceil(u_max - u_min - _EXTENT_TOLERANCE) + 1
+    out_cols = math.ceil(v_max - v_min - _EXTENT_TOLERANCE) + 1
+
+    p0_stage = calibration.p0_stage_um()
+    low_z = calibration.low_scan_origin_um(n_planes, plane_spacing, scan_direction)
+    origin = Vec3D(
+        z=float(low_z + (first + 0.5) * plane_spacing),
+        y=float(p0_stage[u_idx] + u_min * du),
+        x=float(p0_stage[v_idx] + v_min * dv),
+    )
+    mapping = OutputMapping("stage", matrix, in_shape, (out_planes, out_rows, out_cols), first_plane=first, keystone=ks)
+    return (
+        mapping,
+        origin,
+        UVec3D(z=plane_spacing, y=float(du), x=float(dv)),
+        (
+            stage_axes[scan_idx],
+            stage_axes[u_idx],
+            stage_axes[v_idx],
+        ),
+    )
+
+
 @njit(cache=True, inline="always")
 def _skew_shift(g0: float, g1: float, g2: float, u: int, v: int) -> int:
     return math.floor(g0 * u + g1 * v + g2)
@@ -420,6 +609,16 @@ def _skew_shift(g0: float, g1: float, g2: float, u: int, v: int) -> int:
 # a sensor row whose taps straddle a band edge is visited by both bands, each keeping its own taps.
 # Per-pixel work is written out in the kernel rather than in helpers taking arrays: numba's per-call
 # overhead on array arguments costs several times the arithmetic.
+
+
+@njit(cache=True, inline="always")
+def _warp_keystone(yf: float, xf: float, ks: np.ndarray) -> tuple[float, float]:
+    uk = ks[0] * yf + ks[1]
+    vk = ks[2] * xf + ks[3]
+    uk2 = uk * uk
+    ukvk = uk * vk
+    vk2 = vk * vk
+    return yf + ks[4] * uk2 + ks[5] * ukvk + ks[6] * vk2, xf + ks[7] * uk2 + ks[8] * ukvk + ks[9] * vk2
 
 
 @njit(cache=True, parallel=True)
@@ -440,6 +639,8 @@ def _splat_pixels(  # noqa: C901
     row_u_lo: np.ndarray,
     row_u_hi: np.ndarray,
     uniform_rows: bool,
+    ks: np.ndarray,
+    has_keystone: bool,
 ) -> None:
     """Splat one frame into the slot accumulator, hoisting per-row work when offsets are row-uniform."""
     height, width = frame.shape
@@ -505,7 +706,8 @@ def _splat_pixels(  # noqa: C901
                     k += 1
                 continue
             for x in range(width):
-                offset = m[0, 0] * y + m[0, 1] * x + m[0, 3]
+                yf, xf = _warp_keystone(float(y), float(x), ks) if has_keystone else (float(y), float(x))
+                offset = m[0, 0] * yf + m[0, 1] * xf + m[0, 3]
                 k = math.floor(lo_z + offset)
                 while k < hi_z + offset:
                     lo = max(lo_z, k - offset)
@@ -523,8 +725,8 @@ def _splat_pixels(  # noqa: C901
                         )
                         w = (t_hi - t_lo) * inv_duration
                         d = 0.5 * (lo + hi) + offset - (k + 0.5)
-                        iu, wu0, wu1 = two_tap(m[1, 0] * y + m[1, 1] * x + m[1, 2] * d + m[1, 3])
-                        iv, wv0, wv1 = two_tap(m[2, 0] * y + m[2, 1] * x + m[2, 2] * d + m[2, 3])
+                        iu, wu0, wu1 = two_tap(m[1, 0] * yf + m[1, 1] * xf + m[1, 2] * d + m[1, 3])
+                        iv, wv0, wv1 = two_tap(m[2, 0] * yf + m[2, 1] * xf + m[2, 2] * d + m[2, 3])
                         for du in range(2):
                             uu = iu + du
                             wu = (wu0 if du == 0 else wu1) * w
@@ -633,11 +835,20 @@ class PlaneAccumulator:
         self._next_slot = min(mapping.first_plane - self._shift_max, -self._margin)
         self._last_slot = mapping.first_plane + n_out - 1 - self._shift_min
         self._bands = np.linspace(0, out_h, min(out_h, 64) + 1).astype(np.int64)
+        self._has_keystone = mapping.keystone is not None
+        self._ks = (
+            np.ascontiguousarray(mapping.keystone, dtype=np.float64) if mapping.keystone is not None else _NO_KEYSTONE
+        )
         self._row_u = self._row_extents()
         m = self._m
         # A row's pieces, C1 row and column shift are then the same for all its pixels (camera frame).
         self._uniform_rows = bool(
-            m[0, 1] == 0.0 and m[1, 1] == 0.0 and m[2, 1] == 1.0 and self._g[0] == 0.0 and self._g[1] == 0.0
+            not self._has_keystone
+            and m[0, 1] == 0.0
+            and m[1, 1] == 0.0
+            and m[2, 1] == 1.0
+            and self._g[0] == 0.0
+            and self._g[1] == 0.0
         )
 
     @property
@@ -662,6 +873,15 @@ class PlaneAccumulator:
         height, width = self.mapping.in_shape
         m = self._m
         y = np.arange(height, dtype=np.float64)[:, None]
+        if self._has_keystone:
+            xs = np.linspace(0.0, float(max(width - 1, 0)), 9)[None, :]
+            yp, xp = _apply_keystone_stored(y, xs, self._ks)
+            u_base = m[1, 0] * yp + m[1, 1] * xp + m[1, 3]
+            d_pad = 0.5 * abs(m[1, 2]) + 1.0
+            return (
+                np.floor(u_base.min(axis=1) - d_pad).astype(np.int64),
+                np.floor(u_base.max(axis=1) + d_pad).astype(np.int64) + 1,
+            )
         corners = np.array([[x, d] for x in (0.0, width - 1.0) for d in (-0.5, 0.5)])
         u = m[1, 0] * y + m[1, 1] * corners[:, 0] + m[1, 2] * corners[:, 1] + m[1, 3]
         return np.floor(u.min(axis=1)).astype(np.int64), np.floor(u.max(axis=1)).astype(np.int64) + 1
@@ -683,6 +903,7 @@ class PlaneAccumulator:
         _splat_pixels(
             frame, t0, t1, z0, z1, self._knots, self._first_span, self._last_span,
             self._m, self._g, self._total, self._weight, self._bands, row_u_lo, row_u_hi, self._uniform_rows,
+            self._ks, self._has_keystone,
         )  # fmt: skip
         _accumulate_coverage(self.coverage, t0, t1, self._ttl)
 
@@ -838,6 +1059,7 @@ class FrameResampler:
                 cval=cval,
                 light_range=(z_first, z_last),
                 ttl_s=self._model.ttl_s,
+                keystone=mapping.keystone,
             )
         except Exception as exc:
             log.warning("Failed to initialize GPU resampler (%s); falling back to CPU", exc)
@@ -1001,6 +1223,7 @@ class ResampleResult:
     open_planes: int
     image_2d: Projection | None = None
     overview: Projection | None = None
+    stage_axes: tuple[str, str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -1271,6 +1494,46 @@ def _write_overview_outputs(
     return image_2d, overview_2d
 
 
+def _resolve_source_geometry(
+    meta: OmeZarrDataset,
+    calibration: CalibratedGeometry | None,
+    sheet_angle_deg: float | None,
+    sheet_axis: Literal["x", "y"],
+    *,
+    n_planes: int = 0,
+    plane_spacing: float = 1.0,
+    scan_direction: Literal[1, -1] = 1,
+) -> SourceGeometry:
+    geometry = SourceGeometry.read(meta)
+    if calibration is not None and sheet_angle_deg is None:
+        a_mat = np.asarray(calibration.sensor_to_stage, dtype=np.float64)
+        b_r, b_c = max(1, int(calibration.binning_yx[0])), max(1, int(calibration.binning_yx[1]))
+        b_mat = a_mat * np.array([[float(b_r), float(b_c)]], dtype=np.float64)
+        scan_idx = ("x", "y", "z").index(calibration.scan_axis)
+        other = [idx for idx in range(3) if idx != scan_idx]
+        u_idx = other[0] if abs(b_mat[other[0], 0]) >= abs(b_mat[other[1], 0]) else other[1]
+        v_idx = other[1] if u_idx == other[0] else other[0]
+        p0_stage = calibration.p0_stage_um()
+        low_z = calibration.low_scan_origin_um(n_planes, plane_spacing, scan_direction)
+        row_step, col_step = float(np.linalg.norm(b_mat[:, 0])), float(np.linalg.norm(b_mat[:, 1]))
+        return SourceGeometry(
+            UVec3D(z=geometry.voxel_size.z, y=row_step, x=col_step),
+            Vec3D(z=low_z, y=float(p0_stage[u_idx]), x=float(p0_stage[v_idx])),
+            float(b_mat[scan_idx, 1] / max(col_step, 1e-12)),
+            float(b_mat[scan_idx, 0] / max(row_step, 1e-12)),
+        )
+    if sheet_angle_deg is not None:
+        tilt = shear_xz_from_angle(sheet_angle_deg)
+        if sheet_axis == "y":
+            return SourceGeometry(
+                geometry.voxel_size, geometry.origin, 0.0, math.copysign(tilt, geometry.shear_yz or 1.0)
+            )
+        return SourceGeometry(
+            geometry.voxel_size, geometry.origin, math.copysign(tilt, geometry.shear_xz or 1.0), geometry.shear_yz
+        )
+    return geometry
+
+
 def resample_dataset(  # noqa: C901
     source: Path | S3Path,
     storage: Storage,
@@ -1295,6 +1558,7 @@ def resample_dataset(  # noqa: C901
     on_plane: Callable[[np.ndarray], None] | None = None,
     reverse_pass: bool = False,
     output_settings: WriterSettings | None = None,
+    calibration: CalibratedGeometry | None = None,
 ) -> ResampleResult:
     """Stream S1 frames from `source` onto the TTL planes and write C1 to `storage`.
 
@@ -1325,28 +1589,39 @@ def resample_dataset(  # noqa: C901
     n_frames = timing.frame_start_s.size
     if n_frames > shape.z:
         raise ValueError(f"Timing lists {n_frames} frames but {source} holds {shape.z}")
-    geometry = SourceGeometry.read(meta)
-    if sheet_angle_deg is not None:
-        tilt = shear_xz_from_angle(sheet_angle_deg)
-        if sheet_axis == "y":
-            shear_xz = 0.0
-            shear_yz = math.copysign(tilt, geometry.shear_yz or 1.0)
-        else:
-            shear_xz = math.copysign(tilt, geometry.shear_xz or 1.0)
-            shear_yz = geometry.shear_yz
-        geometry = SourceGeometry(geometry.voxel_size, geometry.origin, shear_xz, shear_yz)
+    geometry = _resolve_source_geometry(
+        meta,
+        calibration,
+        sheet_angle_deg,
+        sheet_axis,
+        n_planes=model.n_planes,
+        plane_spacing=plane_spacing,
+        scan_direction=scan_direction,
+    )
+    calibrated_stage_axes: tuple[str, str, str] | None = None
     anchor_geometry = geometry
     if scan_direction == -1:
         geometry = SourceGeometry(geometry.voxel_size, geometry.origin, -geometry.shear_xz, -geometry.shear_yz)
-    mapping, voxel, origin, shear_xz, shear_yz = _output_geometry(
-        geometry,
-        shape,
-        model.n_planes,
-        output_frame=output_frame,
-        plane_spacing=plane_spacing,
-        voxel_size_yx=voxel_size_yx,
-        anchor_source=anchor_geometry,
-    )
+    if calibration is not None and sheet_angle_deg is None and output_frame == "stage":
+        mapping, origin, voxel, calibrated_stage_axes = calibrated_stage_frame_mapping(
+            (shape.y, shape.x),
+            model.n_planes,
+            calibration,
+            scan_direction=scan_direction,
+            plane_spacing=plane_spacing,
+            voxel_size_yx=voxel_size_yx,
+        )
+        shear_xz, shear_yz = 0.0, 0.0
+    else:
+        mapping, voxel, origin, shear_xz, shear_yz = _output_geometry(
+            geometry,
+            shape,
+            model.n_planes,
+            output_frame=output_frame,
+            plane_spacing=plane_spacing,
+            voxel_size_yx=voxel_size_yx,
+            anchor_source=anchor_geometry,
+        )
 
     resampler = FrameResampler(model, timing, mapping, dtype=meta.dtype.dtype, cval=cval, use_gpu=use_gpu)
 
@@ -1453,6 +1728,7 @@ def resample_dataset(  # noqa: C901
         open_planes=accumulator.open_planes,
         image_2d=image_2d,
         overview=overview_2d,
+        stage_axes=calibrated_stage_axes,
     )
 
 

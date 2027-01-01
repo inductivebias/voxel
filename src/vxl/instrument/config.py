@@ -514,6 +514,7 @@ class WriterPatch(Patch):
     sheet_angle_deg: float | None = None
     sheet_axis: Literal["x", "y"] | None = None
     compensate_rolling_shutter: bool | None = None
+    apply_keystone: bool | None = None
     downscale_type: DownscaleType | None = None
     target_shard_gb: Annotated[float, Field(gt=0)] | None = None
 

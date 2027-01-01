@@ -61,6 +61,15 @@ export interface OpticsUpdate {
   tube_lenses?: Record<string, string>;
 }
 
+/** Compact quadratic sensor-plane keystone displacement model accepted alongside a calibrated affine. */
+export interface CalibratedKeystoneConfig {
+  center_yx_px: number[];
+  scale_yx_px: number[];
+  row_coeffs_px: number[];
+  col_coeffs_px: number[];
+  joint_sensor_to_stage: number[][];
+}
+
 /** Measured unbinned sample-space sensor pixel size (µm) accepted from a stage-to-camera calibration. */
 export interface CalibratedPixelSizeConfig {
   row_um: number;
@@ -68,6 +77,7 @@ export interface CalibratedPixelSizeConfig {
   calibration_id?: string | null;
   sha256?: string | null;
   sensor_to_stage?: number[][] | null;
+  keystone?: CalibratedKeystoneConfig | null;
   accepted_at?: string | null;
   o3?: string | null;
   tube_lens?: string | null;
@@ -381,6 +391,7 @@ export interface StageCameraCalibration {
   task: string | null;
   cameras?: string[];
   has_offsets?: boolean;
+  has_keystone?: boolean;
   report_url: string | null;
 }
 
@@ -415,6 +426,7 @@ export interface WriterSettings {
   sheet_angle_deg: number | null;
   sheet_axis: 'x' | 'y';
   compensate_rolling_shutter: boolean;
+  apply_keystone: boolean;
   downscale_type: DownscaleType;
   target_shard_gb: number;
 }
@@ -487,6 +499,7 @@ export interface WriterPatch {
   sheet_angle_deg?: number | null;
   sheet_axis?: 'x' | 'y' | null;
   compensate_rolling_shutter?: boolean | null;
+  apply_keystone?: boolean | null;
   downscale_type?: DownscaleType | null;
   target_shard_gb?: number | null;
 }

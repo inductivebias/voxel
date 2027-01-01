@@ -153,6 +153,41 @@ class DetectionOptics(FrozenModel):
         return meta
 
 
+class CalibratedKeystone(FrozenModel):
+    """Compact quadratic sensor-plane keystone displacement model accepted alongside a calibrated affine."""
+
+    center_yx_px: list[float] = Field(..., description="Whole-sensor [row, col] centre in pixels")
+    scale_yx_px: list[float] = Field(..., description="Whole-sensor [row, col] normalization half-span in pixels")
+    row_coeffs_px: list[float] = Field(..., description="Quadratic row displacement coeffs [u^2, u*v, v^2] in px")
+    col_coeffs_px: list[float] = Field(..., description="Quadratic column displacement coeffs [u^2, u*v, v^2] in px")
+    joint_sensor_to_stage: list[list[float]] = Field(
+        ..., description="3x2 sensor_to_stage affine co-fitted with the quadratic keystone terms (µm/px)"
+    )
+
+    @field_validator("center_yx_px", "scale_yx_px")
+    @classmethod
+    def _validate_pair(cls, value: list[float]) -> list[float]:
+        if len(value) != 2 or any(not math.isfinite(entry) for entry in value):
+            raise ValueError("keystone center/scale must be finite 2-vectors [row, col]")
+        return value
+
+    @field_validator("row_coeffs_px", "col_coeffs_px")
+    @classmethod
+    def _validate_coeffs(cls, value: list[float]) -> list[float]:
+        if len(value) != 3 or any(not math.isfinite(entry) for entry in value):
+            raise ValueError("keystone coefficients must be finite 3-vectors [u^2, u*v, v^2]")
+        return value
+
+    @field_validator("joint_sensor_to_stage")
+    @classmethod
+    def _validate_joint_matrix(cls, value: list[list[float]]) -> list[list[float]]:
+        if len(value) != 3 or any(len(row) != 2 for row in value):
+            raise ValueError("joint_sensor_to_stage must be a 3x2 matrix")
+        if any(not math.isfinite(entry) for row in value for entry in row):
+            raise ValueError("joint_sensor_to_stage entries must be finite")
+        return value
+
+
 class CalibratedPixelSize(FrozenModel):
     """Measured unbinned sample-space sensor pixel size (µm) accepted from a stage-to-camera calibration."""
 
@@ -167,6 +202,10 @@ class CalibratedPixelSize(FrozenModel):
     sensor_to_stage: list[list[float]] | None = Field(
         default=None,
         description="3x2 calibrated sensor (row, column) to stage (x, y, z) matrix in µm per sensor pixel",
+    )
+    keystone: CalibratedKeystone | None = Field(
+        default=None,
+        description="Accepted quadratic sensor-plane keystone correction paired with its joint 3x2 affine",
     )
     accepted_at: str | None = Field(default=None, description="UTC ISO-8601 timestamp when accepted")
     o3: str | None = Field(default=None, description="Installed O3 objective ID when the calibration was accepted")
