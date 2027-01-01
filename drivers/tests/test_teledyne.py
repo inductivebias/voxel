@@ -744,6 +744,30 @@ def test_scan_direction_hot_swap(camera: tuple[teledyne.Kinetix, FakeDevice]) ->
     assert device_camera.scan_direction == "Down"
 
 
+def test_refused_scan_direction_preserves_previous_value_for_subsequent_start(
+    camera: tuple[teledyne.Kinetix, FakeDevice], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    device_camera, device = camera
+    assert device_camera.scan_direction == "Down"
+
+    orig_set = device.set_scan_direction
+
+    def refuse_up(direction: int) -> None:
+        if direction == 1:
+            raise RuntimeError("The device did not accept new value (PL_ERR_VALUE_REFUSED_BY_DEVICE)")
+        orig_set(direction)
+
+    monkeypatch.setattr(device, "set_scan_direction", refuse_up)
+
+    with pytest.raises(RuntimeError, match="PL_ERR_VALUE_REFUSED_BY_DEVICE"):
+        device_camera.scan_direction = "Up"
+
+    assert device_camera.scan_direction == "Down"
+    # Subsequent start() re-applies settings and must not fail with the refused direction.
+    device_camera.start(frame_count=1, trigger_mode=TriggerMode.OFF)
+    device_camera.stop()
+
+
 def test_frame_rate_uses_exposure_estimate_then_measured_rate_and_setter_is_inert(
     camera: tuple[teledyne.Kinetix, FakeDevice],
 ) -> None:
