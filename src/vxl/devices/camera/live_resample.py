@@ -12,7 +12,9 @@ import numpy as np
 from ome_zarr_writer import OMEZarrWriter, UVec3D, Vec3D, WriterConfig
 from ome_zarr_writer.array.base import ArrayWriter
 from ome_zarr_writer.resample import (
+    Projection,
     _OverviewAccumulator,
+    _reverse_pass_positions,
     _write_overview_outputs,
     row_delays,
 )
@@ -30,6 +32,37 @@ log = logging.getLogger(__name__)
 
 class StopGrabbingError(Exception):
     """Raised by ``acquire_buffer`` when ``stop_accepting_frames`` ends a full-pool wait cleanly."""
+
+
+class PictureMeta(BaseModel, frozen=True):
+    """Serializable 2D projection metadata returned from the camera subprocess for ``tform_track.json``."""
+
+    target: str
+    dropped_axis: Literal["x", "y", "z"]
+    pixel_to_um: list[list[float]]
+    averaged_um: tuple[float, float, float]
+    resampled_to_um: float | None = None
+
+    @classmethod
+    def from_projection(cls, proj: Projection | None) -> PictureMeta | None:
+        if proj is None:
+            return None
+        return cls(
+            target=str(proj.target),
+            dropped_axis=proj.dropped_axis,
+            pixel_to_um=proj.pixel_to_um.tolist(),
+            averaged_um=proj.averaged_um,
+            resampled_to_um=proj.resampled_to_um,
+        )
+
+    def to_projection(self) -> Projection:
+        return Projection(
+            target=Path(self.target),
+            dropped_axis=self.dropped_axis,
+            pixel_to_um=np.asarray(self.pixel_to_um, dtype=np.float64),
+            averaged_um=self.averaged_um,
+            resampled_to_um=self.resampled_to_um,
+        )
 
 
 class LiveResamplePlan(BaseModel, frozen=True):
@@ -59,6 +92,7 @@ class LiveResamplePlan(BaseModel, frozen=True):
     image_2d_target: str | None = None
     overview_target: str | None = None
     reverse_pass: bool = False
+    source_z_um: float = 0.0
     output_frame: Literal["stage", "camera"] = "stage"
     camera_frame_matrix: list[list[float]] | None = None
     stage_frame_matrix: list[list[float]] | None = None
@@ -81,6 +115,8 @@ class LiveResampleResult(BaseModel, frozen=True):
     open_planes: int
     image_2d_target: str | None = None
     overview_target: str | None = None
+    image_2d_meta: PictureMeta | None = None
+    overview_meta: PictureMeta | None = None
     source_shape_zyx: tuple[int, int, int]
     source_voxel_zyx: tuple[float, float, float]
     acquisition_record_dict: dict[str, Any] | None = None
@@ -141,6 +177,8 @@ class LiveResamplePipeline:
         self._open_planes = 0
         self._image_2d_written: str | None = None
         self._overview_written: str | None = None
+        self._image_2d_meta: PictureMeta | None = None
+        self._overview_written_meta: PictureMeta | None = None
 
         self._thread = threading.Thread(target=self._run, name="direct-gpu-resample", daemon=True)
         self._thread.start()
@@ -252,6 +290,8 @@ class LiveResamplePipeline:
             open_planes=self._open_planes,
             image_2d_target=self._image_2d_written,
             overview_target=self._overview_written,
+            image_2d_meta=self._image_2d_meta,
+            overview_meta=self._overview_written_meta,
             source_shape_zyx=(frames_delivered, binned_h, binned_w),
             source_voxel_zyx=(
                 self._plan.plane_spacing,
@@ -287,16 +327,12 @@ class LiveResamplePipeline:
             if plan.c1_origin is not None
             else Vec3D(z=0.0, y=0.0, x=0.0)
         )
-        n_out = plan.c1_shape[0]
         positions = (
-            np.array(
-                [
-                    [-(plan.plane_spacing), 0.0, 0.0, origin.z + (n_out - 1) * plan.plane_spacing],
-                    [0.0, voxel.y, 0.0, origin.y],
-                    [0.0, 0.0, voxel.x, origin.x],
-                    [0.0, 0.0, 0.0, 1.0],
-                ],
-                dtype=np.float64,
+            _reverse_pass_positions(
+                self._writer_config,
+                source_z=plan.source_z_um,
+                n_planes=plan.n_planes,
+                plane_spacing=plan.plane_spacing,
             )
             if plan.reverse_pass
             else None
@@ -314,6 +350,8 @@ class LiveResamplePipeline:
         )
         self._image_2d_written = None if image_2d is None else str(image_2d.target)
         self._overview_written = None if overview_2d is None else str(overview_2d.target)
+        self._image_2d_meta = PictureMeta.from_projection(image_2d)
+        self._overview_written_meta = PictureMeta.from_projection(overview_2d)
 
     def _run(self) -> None:  # noqa: C901
         plan = self._plan

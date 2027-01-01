@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import datetime
 import json
+import logging
 import math
 import os
-from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -15,8 +15,6 @@ import numpy as np
 from ome_zarr_writer import UIVec3D, UVec3D, Vec3D, WriterSettings
 from ome_zarr_writer.resample import (
     RESAMPLING_METHOD,
-    CalibratedGeometry,
-    KeystoneSpec,
     SourceGeometry,
     _accumulate_coverage,
     _output_geometry,
@@ -33,8 +31,11 @@ from vxl_records.tform.resample import resample_record
 
 from vxl._utils.files import write_whole
 from vxl._utils.software import software_version
+from vxl.cli.resample import parse_calibrated_optics, write_picture_records
 from vxl.devices.camera.live_resample import LiveResamplePlan, LiveResampleResult
 from vxl.instrument.free_run import EVENTS_FILE, FreeRunOutputs
+
+logger = logging.getLogger(__name__)
 
 
 def _relative(path: Path, start: Path) -> str:
@@ -42,83 +43,6 @@ def _relative(path: Path, start: Path) -> str:
         return Path(os.path.relpath(path, start)).as_posix()
     except ValueError:
         return path.as_posix()
-
-
-def _parse_calibration(
-    optics: Mapping[str, Any] | None,
-    *,
-    scan_axis: Literal["x", "y", "z"],
-    stage_position_um: Mapping[str, float],
-    first_boundary: float,
-    roi_offset_yx: tuple[int, int],
-    binning_yx: tuple[int, int],
-    apply_keystone: bool,
-) -> tuple[CalibratedGeometry | None, dict[str, Any]]:
-    provenance: dict[str, Any] = {
-        "geometry_source": "manual",
-        "calibration_id": None,
-        "calibration_sha256": None,
-        "keystone_applied": False,
-    }
-    if not isinstance(optics, Mapping):
-        return None, provenance
-    raw_s2s = optics.get("sensor_to_stage")
-    if not (
-        isinstance(raw_s2s, Sequence)
-        and len(raw_s2s) == 3
-        and all(isinstance(r, Sequence) and len(r) == 2 and all(isinstance(v, int | float) for v in r) for r in raw_s2s)
-    ):
-        return None, provenance
-
-    sensor_to_stage = np.array([[float(r[0]), float(r[1])] for r in raw_s2s], dtype=np.float64)
-    raw_off = optics.get("offset_origin_um")
-    offset_origin = (
-        np.array([float(v) for v in raw_off], dtype=np.float64)
-        if isinstance(raw_off, Sequence) and len(raw_off) == 3 and all(isinstance(v, int | float) for v in raw_off)
-        else None
-    )
-
-    keystone_spec: KeystoneSpec | None = None
-    raw_ks = optics.get("keystone") if apply_keystone else None
-    if isinstance(raw_ks, Mapping):
-        with suppress(KeyError, TypeError, ValueError):
-            c_yx = raw_ks["center_yx_px"]
-            s_yx = raw_ks["scale_yx_px"]
-            r_c = raw_ks["row_coeffs_px"]
-            c_c = raw_ks["col_coeffs_px"]
-            j_mat = raw_ks["joint_sensor_to_stage"]
-            keystone_spec = KeystoneSpec(
-                center_yx_px=(float(c_yx[0]), float(c_yx[1])),
-                scale_yx_px=(float(s_yx[0]), float(s_yx[1])),
-                row_coeffs_px=(float(r_c[0]), float(r_c[1]), float(r_c[2])),
-                col_coeffs_px=(float(c_c[0]), float(c_c[1]), float(c_c[2])),
-            )
-            joint_s2s = np.array([[float(r[0]), float(r[1])] for r in j_mat], dtype=np.float64)
-            center_shift = (sensor_to_stage - joint_s2s) @ np.array(keystone_spec.center_yx_px, dtype=np.float64)
-            offset_origin = center_shift if offset_origin is None else offset_origin + center_shift
-            sensor_to_stage = joint_s2s
-
-    stage_pos = dict(stage_position_um)
-    stage_pos[scan_axis] = first_boundary
-    stage_start = np.array([float(stage_pos.get(axis, 0.0)) for axis in ("x", "y", "z")], dtype=np.float64)
-    provenance = {
-        "geometry_source": "calibrated",
-        "calibration_id": optics.get("calibration_id"),
-        "calibration_sha256": optics.get("calibration_sha256"),
-        "keystone_applied": keystone_spec is not None,
-    }
-    return (
-        CalibratedGeometry(
-            sensor_to_stage=sensor_to_stage,
-            scan_axis=scan_axis,
-            stage_start_um=stage_start,
-            roi_offset_yx=roi_offset_yx,
-            binning_yx=binning_yx,
-            offset_origin_um=offset_origin,
-            keystone=keystone_spec,
-        ),
-        provenance,
-    )
 
 
 def build_live_resample_plan(
@@ -149,26 +73,24 @@ def build_live_resample_plan(
     """Compute the exact C1 output mapping & geometry before capture starts for Straight-to-GPU resampling."""
     output_frame: Literal["stage", "camera"] = "stage" if output.deskew else "camera"
     binned_h, binned_w = binned_shape_yx
-    cal, cal_prov = _parse_calibration(
+    cal, cal_prov = parse_calibrated_optics(
         optics_meta,
         scan_axis=scan_axis,
         stage_position_um=stage_position_um,
-        first_boundary=first_boundary,
+        start_along_scan=first_boundary,
         roi_offset_yx=roi_offset_yx,
         binning_yx=binning_yx,
         apply_keystone=output.apply_keystone,
     )
 
     stage_axes: tuple[str, str, str] | None = None
-    src_vy = raw_voxel_yx[0] * binning_yx[0]
-    src_vx = raw_voxel_yx[1] * binning_yx[1]
+    src_vy, src_vx = raw_voxel_yx[0] * binning_yx[0], raw_voxel_yx[1] * binning_yx[1]
     s_xz, s_yz = source_shear_xz, source_shear_yz
     if cal is not None:
-        a_mat = np.asarray(cal.sensor_to_stage, dtype=np.float64)
-        b_mat = a_mat * np.array([[float(binning_yx[0]), float(binning_yx[1])]], dtype=np.float64)
+        bin_scale = np.array([[float(binning_yx[0]), float(binning_yx[1])]])
+        b_mat = np.asarray(cal.sensor_to_stage, dtype=np.float64) * bin_scale
         scan_idx = ("x", "y", "z").index(scan_axis)
-        src_vy = float(np.linalg.norm(b_mat[:, 0]))
-        src_vx = float(np.linalg.norm(b_mat[:, 1]))
+        src_vy, src_vx = float(np.linalg.norm(b_mat[:, 0])), float(np.linalg.norm(b_mat[:, 1]))
         s_xz = float(b_mat[scan_idx, 1] / max(src_vx, 1e-12))
         s_yz = float(b_mat[scan_idx, 0] / max(src_vy, 1e-12))
     elif output.sheet_angle_deg is not None:
@@ -199,8 +121,19 @@ def build_live_resample_plan(
         shear_xz, shear_yz = 0.0, 0.0
         stg_mat: list[list[float]] | None = mapping.matrix.tolist()
         reverse_pass = direction == -1
+        source_z_um = cal.low_scan_origin_um(n_planes, plane_spacing, direction)
     else:
-        src_origin = source_origin if source_origin is not None else Vec3D(z=0.0, y=0.0, x=0.0)
+        if cal is not None:
+            p0_stage = cal.p0_stage_um()
+            scan_idx = ("x", "y", "z").index(scan_axis)
+            other = [idx for idx in range(3) if idx != scan_idx]
+            src_origin = Vec3D(
+                z=cal.low_scan_origin_um(n_planes, plane_spacing, direction),
+                y=float(p0_stage[other[0]]),
+                x=float(p0_stage[other[1]]),
+            )
+        else:
+            src_origin = source_origin if source_origin is not None else Vec3D(z=0.0, y=0.0, x=0.0)
         anchor = SourceGeometry(UVec3D(z=plane_spacing, y=src_vy, x=src_vx), src_origin, s_xz, s_yz)
         geom = SourceGeometry(anchor.voxel_size, anchor.origin, eff_s_xz, eff_s_yz)
         mapping, voxel, origin, shear_xz, shear_yz = _output_geometry(
@@ -214,6 +147,7 @@ def build_live_resample_plan(
         )
         stg_mat = mapping.matrix.tolist() if output_frame == "stage" else None
         reverse_pass = (in_stage_coordinates or cal is not None) and direction == -1
+        source_z_um = float(src_origin.z)
         if output_frame == "camera":
             cal_prov = {**cal_prov, "keystone_applied": False}
 
@@ -225,11 +159,7 @@ def build_live_resample_plan(
     delta_s = float(row_timing.get("delta_s") or 0.0)
     row_timing_source = str(row_timing.get("source") or "nominal")
 
-    image_2d_target = str(pass_dir / f"{channel_id}.2d.ome.zarr") if (save_2d_image and pass_dir is not None) else None
-    overview_target = (
-        str(pass_dir / f"{channel_id}.overview.ome.zarr") if (save_2d_image and pass_dir is not None) else None
-    )
-
+    want_2d = save_2d_image and pass_dir is not None
     return LiveResamplePlan(
         matrix=mapping.matrix.tolist(),
         keystone_coeffs=None if mapping.keystone is None else mapping.keystone.tolist(),
@@ -252,9 +182,10 @@ def build_live_resample_plan(
         save_2d_image=save_2d_image,
         overview_pixel_um=1.0,
         overview_drop_axis="y" if scan_axis == "x" else "z",
-        image_2d_target=image_2d_target,
-        overview_target=overview_target,
+        image_2d_target=str(pass_dir / f"{channel_id}.2d.ome.zarr") if want_2d and pass_dir is not None else None,
+        overview_target=str(pass_dir / f"{channel_id}.overview.ome.zarr") if want_2d and pass_dir is not None else None,
         reverse_pass=reverse_pass,
+        source_z_um=source_z_um,
         output_frame=output_frame,
         camera_frame_matrix=cam_mat,
         stage_frame_matrix=stg_mat,
@@ -278,8 +209,17 @@ def write_direct_resample_records(
     outputs: FreeRunOutputs,
     dtype_str: str,
 ) -> None:
-    """Write ``*.coverage.npz``, ``*.resample.json``, and C1 ``tform/voxel/`` records after direct-GPU capture."""
+    """Write ``*.coverage.npz``, ``*.resample.json``, and C1/2D ``tform/voxel/`` records after direct-GPU capture."""
     c1_dir = pass_dir / f"{channel_id}.ome.zarr"
+    cam_summary = (outputs.summary.get("cameras") or {}).get(camera_id) or {}
+    if edge_notes := cam_summary.get("notes"):
+        logger.warning(
+            "Direct-GPU resample (%s / %s): post-pass edge reconciliation noted %s; "
+            "live resampling indexed raw exposure edges directly",
+            camera_id,
+            channel_id,
+            "; ".join(str(n) for n in edge_notes),
+        )
     ttl_s = np.asarray(outputs.events["ttl_s"], dtype=np.float64)
     f_start = np.asarray(outputs.events[f"{camera_id}/frame_start_s"], dtype=np.float64)
     f_end = np.asarray(outputs.events[f"{camera_id}/frame_end_s"], dtype=np.float64)
@@ -347,12 +287,13 @@ def write_direct_resample_records(
 
     if c1_dir.exists():
         image_id = new_image_id(datetime.datetime.now(tz=datetime.UTC))
+        acq_dict = result.acquisition_record_dict
         record_dir = (c1_dir / RESAMPLE_RECORD).parent
         events_file = _relative((pass_dir / EVENTS_FILE).resolve(), record_dir)
         located: dict[str, str | None] = {
             "source": None,
             "scan_json": _relative((pass_dir / "scan.json").resolve(), record_dir),
-            "source_record": None if result.acquisition_record_dict is None else SOURCE_ACQUISITION_RECORD.name,
+            "source_record": None if acq_dict is None else SOURCE_ACQUISITION_RECORD.name,
             "image_2d": (
                 None
                 if result.image_2d_target is None
@@ -366,9 +307,7 @@ def write_direct_resample_records(
         }
         record = resample_record(
             image_id=image_id,
-            input_image_id=(
-                None if result.acquisition_record_dict is None else result.acquisition_record_dict.get("image_id")
-            ),
+            input_image_id=None if acq_dict is None else acq_dict.get("image_id"),
             ttl_source=str(outputs.block.get("ttl_source", "virtual")),
             between_ttls="encoder_trace",
             events_file=events_file,
@@ -393,10 +332,24 @@ def write_direct_resample_records(
             beside={**beside, **located},
         )
         write_whole(c1_dir / RESAMPLE_RECORD, f"{json.dumps(record, indent=2)}\n")
-        if result.acquisition_record_dict is not None:
+        if acq_dict is not None:
             source_record = acquisition_record_copy(
-                result.acquisition_record_dict,
+                acq_dict,
                 dropped_frames_in=events_file,
                 stored=stored_array(result.source_shape_zyx, result.source_voxel_zyx),
             )
             write_whole(c1_dir / SOURCE_ACQUISITION_RECORD, f"{json.dumps(source_record, indent=2)}\n")
+        raw_axes = None if acq_dict is None else acq_dict.get("image_axes_to_stage")
+        write_picture_records(
+            (
+                None if result.image_2d_meta is None else result.image_2d_meta.to_projection(),
+                None if result.overview_meta is None else result.overview_meta.to_projection(),
+            ),
+            c1=c1_dir,
+            frame=plan.output_frame,
+            scan_direction=plan.direction,
+            image_id=image_id,
+            acquisition_id=None if acq_dict is None else acq_dict.get("acquisition_id"),
+            image_axes_to_stage=raw_axes if isinstance(raw_axes, Mapping) else None,
+            stage_axes=plan.stage_axes,
+        )

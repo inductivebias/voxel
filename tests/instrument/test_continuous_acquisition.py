@@ -13,8 +13,10 @@ from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
-from ome_zarr_writer import Compression, OMEZarrWriter, ScaleLevel, WriterConfig
+from ome_zarr_writer import Compression, OMEZarrWriter, ScaleLevel, WriterConfig, WriterSettings
+from ome_zarr_writer.array.base import ArrayWriter
 from ome_zarr_writer.array.ts import TSArrayReader
+from ome_zarr_writer.resample import _OverviewAccumulator, _reverse_pass_positions, _write_overview_outputs
 from ome_zarr_writer.resample_gpu import gpu_resample_available
 from ome_zarr_writer.storage import Local
 from vxl_records import (
@@ -33,11 +35,12 @@ from vxl_records import (
 from vxl_records.models.acquisition import YScanRows, ZScanPlanes
 from vxl_records.tform import ACQUISITION_RECORD, SOURCE_ACQUISITION_RECORD
 from vxlib.dtype import Dtype
-from vxlib.vector import UIVec3D, UVec3D
+from vxlib.vector import UIVec3D, UVec3D, Vec3D
 
 from vxl.cli.resample import resample_pass
 from vxl.devices.camera import CaptureState, FrameNumbers
 from vxl.devices.camera.base import TriggerMode
+from vxl.devices.camera.live_resample import LiveResampleResult, PictureMeta
 from vxl.devices.daq.clocked import EdgeDivision, GenerationCountDiscrepancy, Signals
 from vxl.devices.daq.recording import FreeRunArm, FreeRunTracker
 from vxl.devices.daq.recording.base import RecordedPass
@@ -57,6 +60,8 @@ from vxl.instrument import (
 )
 from vxl.instrument.config import TaskKind, TaskPatch, WriterPatch
 from vxl.instrument.core import _nominal_calibration, _warn_frame_shortfalls
+from vxl.instrument.direct_resample import build_live_resample_plan, write_direct_resample_records
+from vxl.instrument.free_run import FreeRunOutputs
 from vxl.instrument.scanning import FreeRunPlan
 
 if TYPE_CHECKING:
@@ -2400,9 +2405,120 @@ async def test_direct_gpu_resample_streams_c1_without_writing_s1(
     c1_record = json.loads((volume / "gfp.ome.zarr/tform/voxel/resample.json").read_text())
     assert c1_record["kind"] == "free_run_resample"
     assert (volume / "gfp.ome.zarr/tform/voxel/source_acquisition.json").is_file()
+    assert (volume / "gfp.2d.ome.zarr/tform/voxel/tform_track.json").is_file()
+    assert (volume / "gfp.overview.ome.zarr/tform/voxel/tform_track.json").is_file()
     assert not (volume / "gfp.ome.zarr/tform/voxel/acquisition.json").exists()
 
     reader = TSArrayReader(volume / "gfp.ome.zarr/0")
     arr = reader.read_3d(0, z1=reader.shape[-3])
     assert arr.shape == tuple(beside["c1_shape"])
     assert int(arr.max()) > 0
+
+
+def test_direct_resample_reverse_plan_and_picture_tform_records(tmp_path: Path) -> None:
+    """Reverse calibrated direct-resample plan anchors C1 at low end and writes 3x3 tform_track.json on 2D outputs."""
+    pass_dir = tmp_path / "pass"
+    pass_dir.mkdir(parents=True)
+    (pass_dir / "scan.json").write_text("{}", encoding="utf-8")
+    (pass_dir / "scan_events.npz").write_bytes(b"")
+    (pass_dir / "gfp.ome.zarr").mkdir()
+
+    plan = build_live_resample_plan(
+        pass_dir=pass_dir,
+        channel_id="gfp",
+        binned_shape_yx=(16, 20),
+        raw_voxel_yx=(0.2, 0.2),
+        roi_offset_yx=(0, 0),
+        binning_yx=(1, 1),
+        optics_meta={
+            "calibration_id": "stage-camera-20261231-230112",
+            "calibration_sha256": "abc123",
+            "sensor_to_stage": [[0.2, 0.0], [0.0, 0.4], [0.35, 0.0]],
+        },
+        stage_position_um={"x": 1006.0, "y": 50.0, "z": 20.0},
+        scan_axis="x",
+        first_boundary=1006.0,
+        n_planes=3,
+        plane_spacing=2.0,
+        direction=-1,
+        planned_speed=200.0,
+        exposure_s=0.005,
+        row_timing={"delta_s": 0.0, "line_time_s": 0.0, "readout_order": "top_down", "source": "nominal"},
+        output=WriterSettings(deskew=True, apply_keystone=True),
+        save_2d_image=True,
+    )
+    assert plan.reverse_pass is True
+    assert plan.source_z_um == pytest.approx(1000.0)
+    assert plan.c1_origin is not None
+    assert 996.0 <= plan.c1_origin[0] <= 1001.0
+
+    voxel = UVec3D(z=plan.c1_voxel_size[0], y=plan.c1_voxel_size[1], x=plan.c1_voxel_size[2])
+    origin = Vec3D(z=plan.c1_origin[0], y=plan.c1_origin[1], x=plan.c1_origin[2])
+    cfg = WriterConfig(
+        volume_shape=UIVec3D(z=plan.c1_shape[0], y=plan.c1_shape[1], x=plan.c1_shape[2]),
+        voxel_size=voxel,
+        dtype=Dtype.UINT16,
+        max_level=ScaleLevel.L0,
+        origin=origin,
+    )
+    ov = _OverviewAccumulator(plan.overview_drop_axis, plan.c1_shape)
+    for _ in range(plan.c1_shape[0]):
+        ov.add(np.full(plan.c1_shape[1:], 100, dtype=np.uint16))
+    pos = _reverse_pass_positions(
+        cfg,
+        source_z=plan.source_z_um,
+        n_planes=plan.n_planes,
+        plane_spacing=plan.plane_spacing,
+    )
+    assert pos.shape == (3, 4)
+    img_2d, ov_2d = _write_overview_outputs(
+        ov,
+        voxel=voxel,
+        origin=origin,
+        config=cfg,
+        positions=pos,
+        backend=ArrayWriter.Backend.TS,
+        image_2d_storage=Local(target=Path(plan.image_2d_target)) if plan.image_2d_target else None,
+        overview_storage=Local(target=Path(plan.overview_target)) if plan.overview_target else None,
+        overview_pixel_um=plan.overview_pixel_um,
+    )
+    res = LiveResampleResult(
+        planes_written=plan.c1_shape[0],
+        frames_used=6,
+        frames_skipped=[],
+        open_slots=4,
+        open_planes=4,
+        image_2d_target=plan.image_2d_target,
+        overview_target=plan.overview_target,
+        image_2d_meta=PictureMeta.from_projection(img_2d),
+        overview_meta=PictureMeta.from_projection(ov_2d),
+        source_shape_zyx=(6, 16, 20),
+        source_voxel_zyx=(2.0, 0.2, 0.2),
+    )
+    outputs = FreeRunOutputs(
+        block={"ttl_source": "virtual", "cameras": {"camera_1": {"frames_delivered": 6, "frames_dropped": 0}}},
+        events={
+            "ttl_s": np.array([0.0, 0.01, 0.02, 0.03]),
+            "camera_1/frame_start_s": np.arange(6) * 0.005,
+            "camera_1/frame_end_s": np.arange(6) * 0.005 + 0.004,
+        },
+        summary={"cameras": {"camera_1": {"notes": []}}},
+        warnings=[],
+        errors=[],
+    )
+    write_direct_resample_records(
+        pass_dir=pass_dir,
+        channel_id="gfp",
+        camera_id="camera_1",
+        plan=plan,
+        result=res,
+        outputs=outputs,
+        dtype_str="uint16",
+    )
+    track_2d = json.loads((pass_dir / "gfp.2d.ome.zarr/tform/voxel/tform_track.json").read_text())
+    track_ov = json.loads((pass_dir / "gfp.overview.ome.zarr/tform/voxel/tform_track.json").read_text())
+    p2u = np.asarray(track_2d["position"]["pixel_to_um"])
+    assert p2u.shape == (3, 3)
+    assert p2u[0, 1] == pytest.approx(-2.0)
+    assert track_2d["position"]["stage_axes"] == ["x", "z", "y"]
+    assert np.asarray(track_ov["position"]["pixel_to_um"]).shape == (3, 3)
