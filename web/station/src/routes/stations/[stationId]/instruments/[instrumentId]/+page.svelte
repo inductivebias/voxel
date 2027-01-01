@@ -1229,9 +1229,69 @@
         </dl>
         {@render volumes(result)}
         {#if calibration?.report_url}
-          <a href={calibration.report_url} target="_blank" rel="noopener" class={cn(LINK, 'text-sm')}
-            >Open calibration report ({calibration.calibration_id})<ArrowRight class="size-3" aria-hidden="true" /></a
-          >
+          {@const calCams = calibration.cameras ?? []}
+          {@const calAccepted =
+            instrument != null &&
+            (calCams.length > 0
+              ? calCams.every(
+                  (camId) =>
+                    instrument.hal.detection[camId]?.calibrated_pixel_size_um?.calibration_id ===
+                    calibration?.calibration_id
+                )
+              : Object.values(instrument.hal.detection).some(
+                  (det) => det.calibrated_pixel_size_um?.calibration_id === calibration?.calibration_id
+                ))}
+          <div class="flex flex-col gap-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <a href={calibration.report_url} target="_blank" rel="noopener" class={cn(LINK, 'text-sm')}
+                >Open calibration report ({calibration.calibration_id})<ArrowRight
+                  class="size-3"
+                  aria-hidden="true"
+                /></a
+              >
+              {#if instrument}
+                {#if calAccepted}
+                  <Badge tone="success">{calCams.length > 1 ? 'All cameras accepted' : 'Pixel sizes accepted'}</Badge>
+                {:else}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={locked || instrument.edits.pending}
+                    title="Persist this calibration's measured sensor pixel sizes in config.yaml (overriding theoretical optics)"
+                    onclick={() =>
+                      calibration && reportFailure(instrument.acceptStageCameraCalibration(calibration.calibration_id))}
+                  >
+                    {calCams.length > 1
+                      ? 'Accept all cameras'
+                      : calCams.length === 1
+                        ? `Accept ${displayName(calCams[0])}`
+                        : 'Accept pixel sizes'}
+                  </Button>
+                {/if}
+              {/if}
+            </div>
+            {#if instrument && calCams.length > 1}
+              <div class="flex flex-wrap items-center gap-1.5">
+                {#each calCams as camId (camId)}
+                  {#if instrument.hal.detection[camId]?.calibrated_pixel_size_um?.calibration_id === calibration.calibration_id}
+                    <Badge tone="success">{displayName(camId)} active</Badge>
+                  {:else}
+                    <Button
+                      variant="quiet"
+                      size="xs"
+                      disabled={locked || instrument.edits.pending}
+                      title={`Accept this calibration for ${displayName(camId)} only`}
+                      onclick={() =>
+                        calibration &&
+                        reportFailure(instrument.acceptStageCameraCalibration(calibration.calibration_id, [camId]))}
+                    >
+                      Accept {displayName(camId)}
+                    </Button>
+                  {/if}
+                {/each}
+              </div>
+            {/if}
+          </div>
         {:else if calibration === null}
           <p class="text-sm text-warning-fg">
             The stage-to-camera calibration could not be solved from this run; the log says why. Run

@@ -3,7 +3,7 @@
   import { onMount } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
 
-  import type { Instrument } from '$lib/core/model';
+  import { effectiveFrameAreaUm, type Instrument } from '$lib/core/model';
   import { prefs } from '$lib/core/prefs';
   import { clampTopLeft, fittedDrawBounds } from '$lib/core/utils/vec';
   import { RadioBar } from '@voxel/kit';
@@ -323,13 +323,9 @@
     const rotationDeg = channel?.rotationDeg ?? det?.rotation_deg ?? 0;
 
     // `frameAreaUm` is the camera's physical ROI area on the sensor (binning-independent, matching backend FOV).
-    if (camera?.frameAreaUm && det) {
-      const extent = computePhysicalExtent(
-        camera.frameAreaUm,
-        det.magnification,
-        rotationDeg,
-        zProjectionFactor(det.acquisition_geometry)
-      );
+    const sampleArea = effectiveFrameAreaUm(camera?.frameAreaUm, camera?.pixelSizeUm, det);
+    if (sampleArea && det) {
+      const extent = computePhysicalExtent(sampleArea, 1, rotationDeg, zProjectionFactor(det.acquisition_geometry));
       if (extent) return extent;
     }
 

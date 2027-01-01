@@ -516,6 +516,23 @@ export class Instrument {
     return this.#client.get<StageCameraCalibration[]>(`${this.#base}/calibrations/stage-camera`);
   }
 
+  /** Accept measured sensor pixel sizes from a stage-to-camera calibration record into `config.yaml`. */
+  acceptStageCameraCalibration(calibrationId: string, cameraIds?: string[]): Promise<void> {
+    return this.edits.run(() =>
+      this.#client.post(
+        `${this.#base}/calibrations/stage-camera/${encodeURIComponent(calibrationId)}/accept`,
+        cameraIds ? { camera_ids: cameraIds } : {}
+      )
+    );
+  }
+
+  /** Clear a camera's accepted measured pixel size so it reverts to optical theoretical pixel size. */
+  clearCalibratedPixelSize(cameraId: string): Promise<void> {
+    return this.edits.run(() =>
+      this.#client.del(`${this.#base}/optics/cameras/${encodeURIComponent(cameraId)}/calibrated-pixel-size`)
+    );
+  }
+
   /** Recommended zero-warning free-run dwell time (ms/plane) for the given profiles and plane spacing. */
   recommendedFreeRunDwellMs(profileIds: readonly string[], spacingUm: number, axis: StageAxis = 'x'): number {
     const wiring = this.hal.continuous_scan;
