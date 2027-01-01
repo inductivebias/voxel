@@ -49,7 +49,7 @@ from vxl.devices.camera import CameraHandle, CaptureState, FrameNumbers, SensorR
 from vxl.devices.camera.base import SnapshotFrameInfo, TriggerMode
 from vxl.devices.daq.clocked import EdgePacing, GenerationCountDiscrepancy, Signals
 from vxl.devices.daq.recording import FreeRunArm, FreeRunRecording, PositionRecorderHandle, RecordedPass, RecorderArm
-from vxl.hal import HAL, CalibratedPixelSize, ContinuousScan, HardwareTopology
+from vxl.hal import HAL, CalibratedKeystone, CalibratedPixelSize, ContinuousScan, HardwareTopology
 from vxl.preview import PreviewLayer, PreviewSourceEmission, PreviewViewport, preview_source_header
 from vxl.preview.protocol import PreviewFrame, StagePosition
 from vxl.system import Remote, System, remote_store_fingerprint
@@ -885,6 +885,8 @@ class Instrument:
             ):
                 if (val := getattr(cal, attr)) is not None:
                     meta[key] = val
+            if cal.keystone is not None:
+                meta["keystone"] = cal.keystone.model_dump(mode="json")
             if (optics is not None and cal.o3 is not None and cal.o3 != optics.o3) or (
                 cal.tube_lens is not None and cal.tube_lens != det.tube_lens
             ):
@@ -991,6 +993,16 @@ class Instrument:
                         f"Calibration '{calibration_id}' has no measured sensor_pixel_um for '{cam_id}'."
                     )
                 sensor_to_stage = _parse_sensor_to_stage(cam_record) if isinstance(cam_record, dict) else None
+                keystone_model: CalibratedKeystone | None = None
+                if isinstance(cam_record, dict) and isinstance(raw_ks := cam_record.get("keystone"), dict):
+                    with suppress(ValueError, TypeError, KeyError):
+                        keystone_model = CalibratedKeystone(
+                            center_yx_px=[float(v) for v in raw_ks["center_yx_px"]],
+                            scale_yx_px=[float(v) for v in raw_ks["scale_yx_px"]],
+                            row_coeffs_px=[float(v) for v in raw_ks["row_coeffs_px"]],
+                            col_coeffs_px=[float(v) for v in raw_ks["col_coeffs_px"]],
+                            joint_sensor_to_stage=[[float(r[0]), float(r[1])] for r in raw_ks["joint_sensor_to_stage"]],
+                        )
                 det = new_detection[cam_id]
                 offset_entry = offsets_by_cam.get(cam_id)
                 ref_cam = (
@@ -1006,6 +1018,7 @@ class Instrument:
                             calibration_id=calibration_id,
                             sha256=sha256,
                             sensor_to_stage=sensor_to_stage,
+                            keystone=keystone_model,
                             accepted_at=accepted_at,
                             o3=o3_id,
                             tube_lens=det.tube_lens,
@@ -3951,8 +3964,9 @@ class Instrument:
                 discard_source=not output.keep_sensor_stream,
                 output=pass_dir,
                 output_frame="stage" if output.deskew else "camera",
-                sheet_angle_deg=output.sheet_angle_deg,
+                fallback_sheet_angle_deg=output.sheet_angle_deg,
                 sheet_axis=output.sheet_axis,
+                compensate_rolling_shutter=output.compensate_rolling_shutter,
                 use_gpu=output.use_gpu,
                 output_settings=output,
                 on_plane=_on_plane if loop is not None else None,
