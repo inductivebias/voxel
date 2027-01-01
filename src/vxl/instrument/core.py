@@ -3966,6 +3966,7 @@ class Instrument:
                 output_frame="stage" if output.deskew else "camera",
                 fallback_sheet_angle_deg=output.sheet_angle_deg,
                 sheet_axis=output.sheet_axis,
+                apply_keystone=output.apply_keystone,
                 compensate_rolling_shutter=output.compensate_rolling_shutter,
                 use_gpu=output.use_gpu,
                 output_settings=output,

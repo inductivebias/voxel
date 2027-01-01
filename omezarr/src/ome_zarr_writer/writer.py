@@ -133,6 +133,10 @@ class WriterSettings(BaseModel):
         default=False,
         description="Shift each camera row's stage X destination using rolling-shutter readout time and stage velocity",
     )
+    apply_keystone: bool = Field(
+        default=True,
+        description="Apply accepted quadratic sensor-plane keystone correction during calibrated live resampling",
+    )
 
     @property
     def chunk_shape(self) -> UIVec3D:

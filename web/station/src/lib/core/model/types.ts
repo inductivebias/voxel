@@ -425,6 +425,7 @@ export interface WriterSettings {
   sheet_angle_deg: number | null;
   sheet_axis: 'x' | 'y';
   compensate_rolling_shutter: boolean;
+  apply_keystone: boolean;
   downscale_type: DownscaleType;
   target_shard_gb: number;
 }
@@ -497,6 +498,7 @@ export interface WriterPatch {
   sheet_angle_deg?: number | null;
   sheet_axis?: 'x' | 'y' | null;
   compensate_rolling_shutter?: boolean | null;
+  apply_keystone?: boolean | null;
   downscale_type?: DownscaleType | null;
   target_shard_gb?: number | null;
 }
