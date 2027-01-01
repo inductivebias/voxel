@@ -522,3 +522,33 @@ records survive an interrupted process. S3 output is spooled locally and uploade
 finalization; failed uploads retain the spool and log its path. Telemetry failures are logged
 without failing image acquisition. Existing datasets are not modified or backfilled. The new
 writer takes effect after the next Voxel service restart.
+
+## Stage-to-camera calibration
+
+A calibration measures, for each camera, how a step of the stage moves the picture. It grounds everything
+that later places camera pixels in stage space.
+
+`vxl calibrate-stage <run_dir>` solves any free-run acquisition of four or more strips of one target whose
+stage shifts span all three axes (for example, five X strips: `origin`, shifted along `y`, `z`, `x`, and
+`origin_repeat`), and writes `stage-camera-<UTC date>-<time>.json` into `<run_dir>/stage_camera/` (or
+`--output`).
+
+For each camera the JSON gives `camera_to_stage` (3×3), `sensor_to_stage` (3×2, with the frame column pinned
+identically to the encoder line), `stage_to_camera` (inverse), analytical standard errors (`uncertainty`),
+the unconstrained `frame_step_check`, and the `timing_model` used for rolling-shutter compensation:
+
+```
+sample position (stage um) = strip start position + camera_to_stage @ (frame, sensor_row, sensor_column)
+```
+
+- Stage positions are the positions the stage reported, along Voxel's logical `x`, `y`, `z`. Only frames
+  inside a strip's scan window are used (`first_frame` in the stored dataset). Along the scan axis, the strip
+  start position comes from the encoder line through those frames; on the held axes, from `stage_position_um`
+  recorded in `scan.json`.
+- Camera coordinates count stored frames and whole-sensor pixels, so the matrix does not change with binning.
+  When `line_time_s > 0`, rolling-shutter scan travel is compensated out so `sensor_to_stage` is
+  speed-invariant.
+- `geometry` summarizes travel per frame, sensor pixel sizes along rows and columns, the stage axis and sign
+  each camera axis follows, row-to-column angle, and sheet angle to the scan axis.
+- `pairs` lists every pair of strips: stage shift, measured image shift, block scatter, per-block local
+  shifts (`block_shifts`), and fit residuals. `repeat_um` measures drift between `origin` and `origin_repeat`.

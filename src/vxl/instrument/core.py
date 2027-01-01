@@ -3932,6 +3932,12 @@ class Instrument:
         scan = self._hal.topology.continuous_scan
         return volume.scan is not None and scan is not None and scan.mode == "free_run"
 
+    async def _stage_position(self) -> dict[str, float]:
+        """The stage's reported position along x, y and z."""
+        stage = self._hal.stage
+        x, y, z = await _gather_hardware(stage.x.get_position(), stage.y.get_position(), stage.z.get_position())
+        return {"x": float(x), "y": float(y), "z": float(z)}
+
     def _volume_scan_axis(self, volume: PlannedVolume) -> ContinuousAxisHandle:
         return getattr(self._hal.stage, volume.scan.axis if volume.scan else "z")
 
@@ -4203,6 +4209,7 @@ class Instrument:
         if info is None:
             raise RuntimeError(f"stage {scan.axis} axis cannot scan continuously")
 
+        stage_position = await self._stage_position()
         progress.prepared = True
         prepared = await axis.prepare_continuous_scan(planned.start, planned.speed)
         if planned.window is not None:
@@ -4305,6 +4312,7 @@ class Instrument:
             "task": volume.task,
             "profile": volume.profile,
             "axis": getattr(self._hal.topology.stage, volume.scan.axis if volume.scan else "z"),
+            "stage_position_um": stage_position,
             "line_scan": volume.scan.model_dump() if volume.scan else None,
             "camera_sampling_yz": camera_sampling_yz,
             "optics": {
@@ -4389,6 +4397,7 @@ class Instrument:
             (volume.scan.end if direction == -1 else volume.scan.start) if volume.scan is not None else volume.z_start
         )
 
+        stage_position = await self._stage_position()
         progress.prepared = True
         prepared = await axis.prepare_continuous_scan(planned.start, planned.speed)
         if planned.window is not None:
@@ -4448,6 +4457,7 @@ class Instrument:
             "task": volume.task,
             "profile": volume.profile,
             "axis": getattr(self._hal.topology.stage, volume.scan.axis if volume.scan else "z"),
+            "stage_position_um": stage_position,
             "line_scan": volume.scan.model_dump() if volume.scan else None,
             "optics": {cam_id: self._camera_optics_metadata(cam_id) for cam_id in camera_ids},
             "darkfield": (
