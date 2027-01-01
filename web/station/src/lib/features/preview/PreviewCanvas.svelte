@@ -577,7 +577,7 @@
     />
   </div>
 
-  <div class="pointer-events-none absolute bottom-3 left-3 z-10 w-58">
+  <div class="pointer-events-none absolute bottom-3 left-3 z-10">
     <PreviewChannels {previewer} />
   </div>
 
