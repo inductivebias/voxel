@@ -4,7 +4,10 @@ import { test } from 'node:test';
 import {
   buildCalibrationStrips,
   calibrationOffsets,
+  calibrationOpticsMismatch,
   DEFAULT_FREE_RUN_DWELL_MS,
+  effectiveFrameAreaUm,
+  effectiveSensorPixelSizeUm,
   freeRunTiming,
   recommendedFreeRunDwellMs,
   roundScanEnd,
@@ -176,4 +179,32 @@ test('buildCalibrationStrips and calibrationOffsets round-trip independent X, Y,
     { y: 300, z: 40, x_start: 4750, x_end: 5250 }
   ]);
   assert.deepEqual(calibrationOffsets(strips), { x: 80, y: 120, z: 60 });
+});
+
+test('effectiveSensorPixelSizeUm prefers calibrated pixel sizes and detects optics mismatch', () => {
+  const theoreticalDet = { magnification: 32.8, tube_lens: 'mamiya_300', calibrated_pixel_size_um: null };
+  const theo = effectiveSensorPixelSizeUm(theoreticalDet, { x: 5.5, y: 5.5 });
+  assert.equal(theo?.source, 'theoretical');
+  assert.ok(Math.abs((theo?.x ?? 0) - 5.5 / 32.8) < 1e-9);
+  assert.equal(calibrationOpticsMismatch(theoreticalDet, { o3: 'olympus_20x' }), false);
+
+  const calibratedDet = {
+    magnification: 32.8,
+    tube_lens: 'mamiya_300',
+    calibrated_pixel_size_um: {
+      row_um: 0.1804,
+      col_um: 0.1739,
+      calibration_id: 'stage-camera-20261230-224611',
+      o3: 'olympus_20x',
+      tube_lens: 'mamiya_300'
+    }
+  };
+  const meas = effectiveSensorPixelSizeUm(calibratedDet, { x: 5.5, y: 5.5 });
+  assert.deepEqual(meas, { x: 0.1739, y: 0.1804, source: 'calibrated' });
+  assert.equal(calibrationOpticsMismatch(calibratedDet, { o3: 'olympus_20x' }), false);
+  assert.equal(calibrationOpticsMismatch(calibratedDet, { o3: 'nikon_25x' }), true);
+  assert.equal(calibrationOpticsMismatch({ ...calibratedDet, tube_lens: 'mamiya_200' }, { o3: 'olympus_20x' }), true);
+
+  const area = effectiveFrameAreaUm({ x: 5500, y: 5500 }, { x: 5.5, y: 5.5 }, calibratedDet);
+  assert.ok(area && Math.abs(area.x - 173.9) < 1e-6 && Math.abs(area.y - 180.4) < 1e-6);
 });

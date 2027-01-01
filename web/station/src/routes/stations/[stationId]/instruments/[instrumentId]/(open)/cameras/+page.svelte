@@ -1,13 +1,21 @@
 <script lang="ts">
   import { getOpenInstrument } from '$lib/context.svelte';
-  import { deviceLocked, deviceReady, EnumeratedModel, NumericModel, type Prop } from '$lib/core/model';
+  import {
+    calibrationOpticsMismatch,
+    deviceLocked,
+    deviceReady,
+    effectiveSensorPixelSizeUm,
+    EnumeratedModel,
+    NumericModel,
+    type Prop
+  } from '$lib/core/model';
   import { deviceIdentity } from '$lib/features/devices/snippets.svelte';
   import LinkToggle from '$lib/features/imaging/LinkToggle.svelte';
   import PropertyDivergenceDot from '$lib/features/imaging/PropertyDivergenceDot.svelte';
   import { issues, LEVEL_TEXT } from '$lib/features/issues';
   import { deviceHref } from '$lib/navigation';
   import PageHeader from '$lib/shell/PageHeader.svelte';
-  import { Badge, Checkbox, NumberBox, RadioBar, Section, Select, Slider } from '@voxel/kit';
+  import { Badge, Button, Checkbox, NumberBox, RadioBar, Section, Select, Slider } from '@voxel/kit';
   import { cn } from '@voxel/kit/cn';
   import { reportFailure } from '@voxel/kit/failures';
   import { displayName } from '@voxel/kit/format';
@@ -186,7 +194,10 @@
     {#each instrument.cameras.values() as camera (camera.id)}
       {@const det = instrument.hal.detection[camera.id]}
       {@const mag = det?.magnification}
-      {@const effPxX = camera.connected && camera.pixelSizeUm && mag ? camera.pixelSizeUm.x / mag : null}
+      {@const calPx = det?.calibrated_pixel_size_um ?? null}
+      {@const calMismatch = calibrationOpticsMismatch(det, optics)}
+      {@const theoPxX = camera.connected && camera.pixelSizeUm && mag ? camera.pixelSizeUm.x / mag : null}
+      {@const effPx = effectiveSensorPixelSizeUm(det, camera.connected ? camera.pixelSizeUm : null)}
       {@const channel = instrument.activeChannels.find((channel) => channel.camera.id === camera.id)}
       {@const streaming = camera.mode === 'PREVIEW' || camera.mode === 'ACQUISITION'}
       {@const idle = deviceReady(camera) && camera.mode === 'IDLE'}
@@ -305,11 +316,15 @@
             </span>
             <span
               class="flex h-6 items-center justify-end gap-1 border-l border-control-line px-1.5"
-              title="Effective detection magnification and sensor pixel size in sample space"
+              title={calPx
+                ? `Active measured pixel size: ${fixed(calPx.row_um, 4)} × ${fixed(calPx.col_um, 4)} µm/px (${calPx.calibration_id ?? 'calibrated'}); theoretical: ${theoPxX != null ? `${fixed(theoPxX, 4)} µm/px` : '—'} (${fixed(mag, 2)}×)`
+                : 'Theoretical detection magnification and sensor pixel size in sample space'}
             >
               <span>{fixed(mag, 2)}×</span>
-              {#if effPxX != null}
-                <span class="text-fg-muted">· {fixed(effPxX, 3)} µm/px</span>
+              {#if effPx != null}
+                <span class={calPx ? 'text-accent-fg' : 'text-fg-muted'}>
+                  · {calPx ? `${fixed(calPx.row_um, 3)}×${fixed(calPx.col_um, 3)}` : fixed(effPx.x, 3)} µm/px
+                </span>
               {/if}
             </span>
             <span
@@ -319,6 +334,59 @@
               <span class="truncate">{fixed(sizeMb)}</span><span class="text-fg-muted">MB</span>
             </span>
           </div>
+          {#if calPx}
+            {@const refCamId = calPx.reference_camera ?? null}
+            {@const refCalId = refCamId
+              ? (instrument.hal.detection[refCamId]?.calibrated_pixel_size_um?.calibration_id ?? null)
+              : null}
+            {@const offsetRefMismatch =
+              refCamId != null && calPx.calibration_id != null && refCalId !== calPx.calibration_id}
+            <div
+              class={cn(
+                'flex flex-wrap items-center justify-between gap-2 rounded-sm border px-2 py-1 text-xs',
+                calMismatch || offsetRefMismatch
+                  ? 'border-warning-fg/40 bg-warning-tint text-warning-fg'
+                  : 'border-control-line bg-element-bg text-fg-muted'
+              )}
+            >
+              <span class="min-w-0">
+                {#if calMismatch}
+                  <strong>Calibration optics mismatch:</strong> measured
+                  <span class="font-mono tabular-nums">{fixed(calPx.row_um, 4)}×{fixed(calPx.col_um, 4)} µm/px</span>
+                  from {calPx.calibration_id ?? 'calibration'} (taken with
+                  {calPx.o3 ? (optics?.objectives[calPx.o3]?.label ?? calPx.o3) : 'different O3'}{#if calPx.tube_lens},
+                    {optics?.tube_lenses[calPx.tube_lens]?.label ?? calPx.tube_lens}{/if}) still overrides theoretical
+                  {#if theoPxX != null}
+                    <span class="font-mono tabular-nums">{fixed(theoPxX, 4)} µm/px</span>
+                  {/if}.
+                {:else}
+                  Calibrated (<span class="font-mono tabular-nums"
+                    >{fixed(calPx.row_um, 4)}×{fixed(calPx.col_um, 4)} µm/px</span
+                  >{#if calPx.calibration_id}, <span class="font-mono">{calPx.calibration_id}</span
+                    >{/if}{#if theoPxX != null}; theoretical <span class="font-mono tabular-nums"
+                      >{fixed(theoPxX, 4)} µm/px</span
+                    >{/if}).
+                {/if}
+                {#if refCamId && calPx.offset_center_um?.length === 3}
+                  <span class="block font-mono tabular-nums">
+                    Offset vs {displayName(refCamId)}: ({calPx.offset_center_um.map((v) => fixed(v, 2)).join(', ')}) µm
+                    {#if offsetRefMismatch}
+                      — {displayName(refCamId)} is using {refCalId ?? 'theoretical optics'}
+                    {/if}
+                  </span>
+                {/if}
+              </span>
+              <Button
+                variant="quiet"
+                size="xs"
+                disabled={instrument.busy || instrument.edits.pending}
+                title="Clear accepted calibrated pixel size and revert to optical theoretical pixel size"
+                onclick={() => reportFailure(instrument.clearCalibratedPixelSize(camera.id))}
+              >
+                Use theoretical
+              </Button>
+            </div>
+          {/if}
           <div
             class="grid grid-cols-[minmax(0,2.35fr)_minmax(0,0.8fr)_minmax(0,1.05fr)] divide-x divide-control-line overflow-hidden rounded-sm border border-control-line bg-element-bg font-mono text-[10px] tabular-nums"
             role="group"
