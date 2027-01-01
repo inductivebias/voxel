@@ -374,6 +374,7 @@ def _calibrate_camera(
                 "image_implied_um": solution.frame_step_check_um,
                 "diff_pct": solution.frame_step_diff_pct,
             },
+            "keystone": None if result.keystone is None else result.keystone.as_dict(),
             "geometry": describe(solution.camera_to_stage, scan_axis=scan_axis),
             "nominal": {
                 "encoder_frame_pitch_um": encoder_pitch,
