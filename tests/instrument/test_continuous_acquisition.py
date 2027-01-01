@@ -2242,6 +2242,13 @@ async def test_accept_and_clear_stage_camera_calibration_overrides_pixel_sizes_a
                     cam_id: {
                         "sensor_to_stage": sensor_to_stage,
                         "geometry": {"sensor_pixel_um": {"row": measured_row, "column": measured_col}},
+                        "keystone": {
+                            "center_yx_px": [1536.0, 2304.0],
+                            "scale_yx_px": [1536.0, 2304.0],
+                            "row_coeffs_px": [2.5, -1.0, 0.5],
+                            "col_coeffs_px": [-0.4, 3.0, -0.8],
+                            "joint_sensor_to_stage": sensor_to_stage,
+                        },
                     }
                 },
                 "camera_offsets": [
@@ -2265,6 +2272,9 @@ async def test_accept_and_clear_stage_camera_calibration_overrides_pixel_sizes_a
     assert cal.calibration_id == cal_id
     assert cal.sha256 == expected_sha
     assert cal.sensor_to_stage == sensor_to_stage
+    assert cal.keystone is not None
+    assert cal.keystone.row_coeffs_px == [2.5, -1.0, 0.5]
+    assert cal.keystone.joint_sensor_to_stage == sensor_to_stage
     assert cal.reference_camera == "ref_cam"
     assert cal.offset_origin_um == [-80.0, -45.0, -195.0]
     assert cal.offset_center_um == [10.0, 4.5, 24.0]
@@ -2280,6 +2290,7 @@ async def test_accept_and_clear_stage_camera_calibration_overrides_pixel_sizes_a
     assert after_meta["calibration_id"] == cal_id
     assert after_meta["calibration_sha256"] == expected_sha
     assert after_meta["sensor_to_stage"] == sensor_to_stage
+    assert after_meta["keystone"]["row_coeffs_px"] == [2.5, -1.0, 0.5]
     assert after_meta["reference_camera"] == "ref_cam"
     assert after_meta["offset_origin_um"] == [-80.0, -45.0, -195.0]
     assert after_meta["offset_center_um"] == [10.0, 4.5, 24.0]

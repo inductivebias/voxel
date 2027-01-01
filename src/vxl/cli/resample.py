@@ -15,7 +15,7 @@ import secrets
 import shutil
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
@@ -25,7 +25,9 @@ from ome_zarr_writer.dataset import OmeZarrDataset
 from ome_zarr_writer.resample import (
     READOUT_ORDERS,
     RESAMPLING_METHOD,
+    CalibratedGeometry,
     FrameTiming,
+    KeystoneSpec,
     OutputFrame,
     Projection,
     ReadoutOrder,
@@ -77,6 +79,10 @@ class FreeRunPass:
     time_model: TimeModel
     cameras: dict[str, CameraEvents]
     scan_axis: str = "z"
+    optics: Mapping[str, Any] = field(default_factory=dict)
+    stage_position_um: Mapping[str, float] | None = None
+    line_scan_start_um: float | None = None
+    ttl0_encoder_um: float | None = None
 
     @property
     def ttl_s(self) -> np.ndarray:
@@ -166,8 +172,24 @@ def load_free_run_pass(directory: Path) -> FreeRunPass:
             readout_order=_readout_order(calibration.get("readout_order", "top_down"), camera_id),
             calibration_source=str(calibration.get("source", "nominal")),
         )
-    model = time_model(ttl_s, arrays.get("encoder_t_s"), arrays.get("encoder_um"), direction=direction)
-    scan_axis = str((record.get("line_scan") or {}).get("axis") or free_run.get("scan_axis") or "z")
+    enc_t = arrays.get("encoder_t_s")
+    enc_p = arrays.get("encoder_um")
+    model = time_model(ttl_s, enc_t, enc_p, direction=direction)
+    ttl0_enc: float | None = None
+    if enc_t is not None and enc_p is not None and enc_t.size >= 2 and enc_t[0] <= ttl_s[0] <= enc_t[-1]:
+        ttl0_enc = float(np.interp(ttl_s[0], enc_t.astype(np.float64), enc_p.astype(np.float64)))
+    line_scan = record.get("line_scan") if isinstance(record.get("line_scan"), Mapping) else {}
+    raw_start = line_scan.get("start")
+    line_scan_start = float(raw_start) if isinstance(raw_start, int | float) and math.isfinite(raw_start) else None
+    raw_stage = record.get("stage_position_um")
+    stage_pos = (
+        {axis: float(raw_stage[axis]) for axis in ("x", "y", "z") if isinstance(raw_stage.get(axis), int | float)}
+        if isinstance(raw_stage, Mapping)
+        else None
+    )
+    raw_optics = record.get("optics")
+    optics = raw_optics if isinstance(raw_optics, Mapping) else {}
+    scan_axis = str(line_scan.get("axis") or free_run.get("scan_axis") or "z")
     return FreeRunPass(
         directory=directory,
         free_run=free_run,
@@ -175,6 +197,10 @@ def load_free_run_pass(directory: Path) -> FreeRunPass:
         time_model=model,
         cameras=cameras,
         scan_axis=scan_axis,
+        optics=optics,
+        stage_position_um=stage_pos,
+        line_scan_start_um=line_scan_start,
+        ttl0_encoder_um=ttl0_enc,
     )
 
 
@@ -364,6 +390,120 @@ def _write_c1_record(
         write_whole(Path(result.target) / SOURCE_ACQUISITION_RECORD, f"{json.dumps(source_record, indent=2)}\n")
 
 
+def _stored_roi_and_binning(acquired: AcquiredImage | None) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Whole-sensor ROI ``offset_yx`` and total stored ``binning_yx`` from ``acquisition.json``."""
+    if acquired is None:
+        return (0, 0), (1, 1)
+    roi_offset = (0, 0)
+    bin_r, bin_c = 1, 1
+    for step in acquired.record.get("steps") or []:
+        if not isinstance(step, Mapping):
+            continue
+        kind = step.get("kind")
+        if kind == "sensor_region":
+            raw_off = step.get("offset_yx")
+            if isinstance(raw_off, Sequence) and len(raw_off) == 2 and all(isinstance(v, int | float) for v in raw_off):
+                roi_offset = (int(raw_off[0]), int(raw_off[1]))
+        elif kind in ("camera_binning", "software_binning"):
+            raw_fac = step.get("factor_yx")
+            if (
+                isinstance(raw_fac, Sequence)
+                and len(raw_fac) == 2
+                and all(isinstance(v, int | float) and v >= 1 for v in raw_fac)
+            ):
+                bin_r *= int(raw_fac[0])
+                bin_c *= int(raw_fac[1])
+    return roi_offset, (bin_r, bin_c)
+
+
+def _calibrated_geometry(
+    scan: FreeRunPass,
+    camera_id: str,
+    acquired: AcquiredImage | None,
+    *,
+    use_calibration: bool,
+    apply_keystone: bool,
+) -> tuple[CalibratedGeometry | None, dict[str, Any]]:
+    """Build ``CalibratedGeometry`` and provenance metadata from ``scan.json -> optics.<camera_id>``."""
+    provenance: dict[str, Any] = {
+        "geometry_source": "manual",
+        "calibration_id": None,
+        "calibration_sha256": None,
+        "keystone_applied": False,
+    }
+    if not use_calibration or scan.scan_axis not in ("x", "y", "z"):
+        return None, provenance
+    optics = scan.optics.get(camera_id)
+    if not isinstance(optics, Mapping):
+        return None, provenance
+
+    raw_s2s = optics.get("sensor_to_stage")
+    if not (
+        isinstance(raw_s2s, Sequence)
+        and len(raw_s2s) == 3
+        and all(isinstance(r, Sequence) and len(r) == 2 and all(isinstance(v, int | float) for v in r) for r in raw_s2s)
+    ):
+        return None, provenance
+    sensor_to_stage = np.array([[float(r[0]), float(r[1])] for r in raw_s2s], dtype=np.float64)
+
+    raw_off = optics.get("offset_origin_um")
+    offset_origin = (
+        np.array([float(v) for v in raw_off], dtype=np.float64)
+        if isinstance(raw_off, Sequence) and len(raw_off) == 3 and all(isinstance(v, int | float) for v in raw_off)
+        else None
+    )
+
+    keystone_spec: KeystoneSpec | None = None
+    raw_ks = optics.get("keystone") if apply_keystone else None
+    if isinstance(raw_ks, Mapping):
+        with suppress(KeyError, TypeError, ValueError):
+            c_yx = raw_ks["center_yx_px"]
+            s_yx = raw_ks["scale_yx_px"]
+            r_c = raw_ks["row_coeffs_px"]
+            c_c = raw_ks["col_coeffs_px"]
+            j_mat = raw_ks["joint_sensor_to_stage"]
+            keystone_spec = KeystoneSpec(
+                center_yx_px=(float(c_yx[0]), float(c_yx[1])),
+                scale_yx_px=(float(s_yx[0]), float(s_yx[1])),
+                row_coeffs_px=(float(r_c[0]), float(r_c[1]), float(r_c[2])),
+                col_coeffs_px=(float(c_c[0]), float(c_c[1]), float(c_c[2])),
+            )
+            joint_s2s = np.array([[float(r[0]), float(r[1])] for r in j_mat], dtype=np.float64)
+            # Keep the sensor centre (where keystone = 0) anchored at the affine-calibrated stage position so
+            # inter-camera offset_origin_um / offset_center_um remains exact when switching to joint_sensor_to_stage.
+            center_shift = (sensor_to_stage - joint_s2s) @ np.array(keystone_spec.center_yx_px, dtype=np.float64)
+            offset_origin = center_shift if offset_origin is None else offset_origin + center_shift
+            sensor_to_stage = joint_s2s
+
+    stage_pos = dict(scan.stage_position_um or {})
+    scan_axis: Literal["x", "y", "z"] = "x" if scan.scan_axis == "x" else "y" if scan.scan_axis == "y" else "z"
+    if scan.ttl0_encoder_um is not None:
+        stage_pos[scan_axis] = scan.ttl0_encoder_um
+    elif scan.line_scan_start_um is not None:
+        stage_pos[scan_axis] = scan.line_scan_start_um
+    stage_start = np.array([float(stage_pos.get(axis, 0.0)) for axis in ("x", "y", "z")], dtype=np.float64)
+    roi_offset_yx, binning_yx = _stored_roi_and_binning(acquired)
+
+    provenance = {
+        "geometry_source": "calibrated",
+        "calibration_id": optics.get("calibration_id"),
+        "calibration_sha256": optics.get("calibration_sha256"),
+        "keystone_applied": keystone_spec is not None,
+    }
+    return (
+        CalibratedGeometry(
+            sensor_to_stage=sensor_to_stage,
+            scan_axis=scan_axis,
+            stage_start_um=stage_start,
+            binning_yx=binning_yx,
+            roi_offset_yx=roi_offset_yx,
+            offset_origin_um=offset_origin,
+            keystone=keystone_spec,
+        ),
+        provenance,
+    )
+
+
 def _write_picture_records(
     pictures: Sequence[Projection | None],
     *,
@@ -372,8 +512,14 @@ def _write_picture_records(
     scan_direction: Literal[1, -1] | None,
     image_id: str,
     acquired: AcquiredImage | None,
+    stage_axes: tuple[str, str, str] | None = None,
 ) -> None:
     """Write ``tform/voxel/tform_track.json`` inside each generated 2D picture dataset."""
+    axes_to_stage = (
+        acquired.image_axes_to_stage
+        if acquired is not None and acquired.image_axes_to_stage is not None
+        else ({"z": stage_axes[0], "y": stage_axes[1], "x": stage_axes[2]} if stage_axes is not None else None)
+    )
     for picture in pictures:
         if picture is None:
             continue
@@ -388,7 +534,7 @@ def _write_picture_records(
             averaged_um=picture.averaged_um,
             frame=frame,
             scan_direction=scan_direction,
-            image_axes_to_stage=None if acquired is None else acquired.image_axes_to_stage,
+            image_axes_to_stage=axes_to_stage,
             software=software_version(),
         )
         write_whole(staged / TFORM_TRACK_RECORD, f"{json.dumps(record, indent=2)}\n")
@@ -434,10 +580,14 @@ class _Run:
     scan: FreeRunPass
     frame: OutputFrame
     sheet_angle_deg: float | None
+    fallback_sheet_angle_deg: float | None
     sheet_axis: Literal["x", "y"]
     voxel_size_yx: tuple[float, float] | None
     cval: float
     use_gpu: bool
+    use_calibration: bool
+    apply_keystone: bool
+    compensate_rolling_shutter: bool
     source_dir: Path | None
     discard_source: bool
     output_settings: WriterSettings | None
@@ -453,19 +603,46 @@ def _resample_camera(run: _Run, camera_id: str, acquired: AcquiredImage | None, 
     camera = scan.cameras[camera_id]
     outputs = _Outputs.of(camera.channel)
     image_id = new_image_id(datetime.datetime.now(tz=datetime.UTC))
+    effective_line_time_s = camera.line_time_s if run.compensate_rolling_shutter else 0.0
     timing = FrameTiming(
         frame_start_s=camera.frame_start_s,
         frame_end_s=camera.frame_end_s,
         delta_s=camera.delta_s,
-        line_time_s=camera.line_time_s,
+        line_time_s=effective_line_time_s,
         readout_order=camera.readout_order,
+    )
+    calibration, cal_provenance = (
+        (
+            None,
+            {
+                "geometry_source": "manual",
+                "calibration_id": None,
+                "calibration_sha256": None,
+                "keystone_applied": False,
+            },
+        )
+        if run.sheet_angle_deg is not None
+        else _calibrated_geometry(
+            scan,
+            camera_id,
+            acquired,
+            use_calibration=run.use_calibration,
+            apply_keystone=run.apply_keystone,
+        )
+    )
+    effective_sheet_angle = (
+        run.sheet_angle_deg
+        if run.sheet_angle_deg is not None
+        else (None if calibration is not None else run.fallback_sheet_angle_deg)
     )
     source = (run.source_dir or scan.directory) / f"{camera.channel}.ome.zarr"
     save_2d = bool(scan.free_run.get("save_2d_image", True))
     scan_dir: Literal[1, -1] = scan.scan_direction or 1
     # Only a dataset acquired with a calibrated geometry is known to be in stage coordinates. Its z origin is
     # then the low end of the scan window whichever way the pass ran, and its shear is per unit of position.
-    in_stage_coordinates = acquired is not None and acquired.image_axes_to_stage is not None
+    in_stage_coordinates = (acquired is not None and acquired.image_axes_to_stage is not None) or (
+        calibration is not None
+    )
     result = resample_dataset(
         source,
         Local(target=staging / outputs.c1),
@@ -473,7 +650,7 @@ def _resample_camera(run: _Run, camera_id: str, acquired: AcquiredImage | None, 
         timing=timing,
         plane_spacing=scan.plane_spacing_um,
         output_frame=run.frame,
-        sheet_angle_deg=run.sheet_angle_deg,
+        sheet_angle_deg=effective_sheet_angle,
         sheet_axis=run.sheet_axis,
         scan_direction=scan_dir,
         voxel_size_yx=run.voxel_size_yx,
@@ -488,6 +665,7 @@ def _resample_camera(run: _Run, camera_id: str, acquired: AcquiredImage | None, 
         ),
         reverse_pass=in_stage_coordinates and scan.scan_direction == -1,
         output_settings=run.output_settings,
+        calibration=calibration,
     )
     target = out_dir / outputs.c1
     gaps = _planes_with_gaps(result.coverage)
@@ -504,13 +682,15 @@ def _resample_camera(run: _Run, camera_id: str, acquired: AcquiredImage | None, 
         "plane_spacing_um": scan.plane_spacing_um,
         "n_planes": int(result.coverage.shape[0]),
         "output_frame": run.frame,
-        "sheet_angle_deg": run.sheet_angle_deg,
+        "sheet_angle_deg": effective_sheet_angle,
+        **cal_provenance,
+        "stage_axes": None if result.stage_axes is None else list(result.stage_axes),
         "matrix": result.mapping.matrix.tolist(),
         "first_plane": result.mapping.first_plane,
         "c1_shape": list(result.mapping.out_shape),
         "calibration": {
             "delta_s": camera.delta_s,
-            "line_time_s": camera.line_time_s,
+            "line_time_s": effective_line_time_s,
             "readout_order": camera.readout_order,
             "source": camera.calibration_source,
         },
@@ -546,6 +726,7 @@ def _resample_camera(run: _Run, camera_id: str, acquired: AcquiredImage | None, 
         scan_direction=scan.scan_direction,
         image_id=image_id,
         acquired=acquired,
+        stage_axes=result.stage_axes,
     )
     for name in (outputs.c1,):
         _name_final_place(staging / name, out_dir / name)
@@ -580,10 +761,14 @@ def resample_pass(
     cameras: Sequence[str] = (),
     output_frame: OutputFrame | None = None,
     sheet_angle_deg: float | None = None,
+    fallback_sheet_angle_deg: float | None = None,
     sheet_axis: Literal["x", "y"] = "x",
     voxel_size_yx: tuple[float, float] | None = None,
     cval: float = 0.0,
     use_gpu: bool = False,
+    use_calibration: bool = True,
+    apply_keystone: bool = True,
+    compensate_rolling_shutter: bool = True,
     source_dir: Path | None = None,
     discard_source: bool = False,
     output_settings: WriterSettings | None = None,
@@ -619,10 +804,14 @@ def resample_pass(
         scan=scan,
         frame=output_frame if output_frame is not None else scan.output_frame,
         sheet_angle_deg=sheet_angle_deg,
+        fallback_sheet_angle_deg=fallback_sheet_angle_deg,
         sheet_axis=sheet_axis,
         voxel_size_yx=voxel_size_yx,
         cval=cval,
         use_gpu=use_gpu,
+        use_calibration=use_calibration,
+        apply_keystone=apply_keystone,
+        compensate_rolling_shutter=compensate_rolling_shutter,
         source_dir=source_dir,
         discard_source=discard_source,
         output_settings=output_settings,
@@ -656,6 +845,8 @@ def run_resample(
     voxel_size_yx: tuple[float, float] | None,
     cval: float,
     use_gpu: bool = False,
+    use_calibration: bool = True,
+    apply_keystone: bool = True,
     overwrite: bool = False,
     stdout: TextIO,
     stderr: TextIO,
@@ -678,6 +869,8 @@ def run_resample(
             voxel_size_yx=voxel_size_yx,
             cval=cval,
             use_gpu=use_gpu,
+            use_calibration=use_calibration,
+            apply_keystone=apply_keystone,
             overwrite=overwrite,
             stdout=stdout,
         )

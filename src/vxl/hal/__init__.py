@@ -3,6 +3,7 @@
 from .core import HAL, Stage
 from .errors import HALError, HALStartupError, Violation, ViolationLoc, assignment_violations
 from .topology import (
+    CalibratedKeystone,
     CalibratedPixelSize,
     ContinuousScan,
     DetectionAssembly,
@@ -20,6 +21,7 @@ from .topology import (
 
 __all__ = [
     "HAL",
+    "CalibratedKeystone",
     "CalibratedPixelSize",
     "ContinuousScan",
     "DetectionAssembly",

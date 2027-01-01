@@ -108,6 +108,8 @@ def _cuda_splat_pixels(
     last_span: float,
     m: Any,
     g: Any,
+    ks: Any,
+    has_keystone: bool,
     total: Any,
     weight: Any,
 ) -> None:
@@ -144,6 +146,14 @@ def _cuda_splat_pixels(
     val = float32(frame[y, x])
     yf = float32(y)
     xf = float32(x)
+    if has_keystone:
+        uk = float32(ks[0] * yf + ks[1])
+        vk = float32(ks[2] * xf + ks[3])
+        uk2 = float32(uk * uk)
+        ukvk = float32(uk * vk)
+        vk2 = float32(vk * vk)
+        yf = float32(yf + ks[4] * uk2 + ks[5] * ukvk + ks[6] * vk2)
+        xf = float32(xf + ks[7] * uk2 + ks[8] * ukvk + ks[9] * vk2)
     offset = float32(m[0, 0] * yf + m[0, 1] * xf + m[0, 3])
     m1_base = float32(m[1, 0] * yf + m[1, 1] * xf + m[1, 3])
     m2_base = float32(m[2, 0] * yf + m[2, 1] * xf + m[2, 3])
@@ -249,6 +259,7 @@ class CudaPlaneAccumulator:
         cval: float = 0.0,
         light_range: tuple[np.ndarray, np.ndarray] | None = None,
         ttl_s: np.ndarray | None = None,
+        keystone: np.ndarray | None = None,
     ) -> None:
         n_out, out_h, out_w = out_shape
         self.out_shape = out_shape
@@ -295,6 +306,11 @@ class CudaPlaneAccumulator:
         self._d_knots: Any = cuda.to_device(k)
         self._d_m: Any = cuda.to_device(np.ascontiguousarray(m, dtype=np.float32))
         self._d_g: Any = cuda.to_device(g)
+        self._has_keystone = keystone is not None
+        ks_arr = (
+            np.zeros(10, dtype=np.float32) if keystone is None else np.ascontiguousarray(keystone, dtype=np.float32)
+        )
+        self._d_ks: Any = cuda.to_device(ks_arr)
         self._d_total: Any = _device_array((slot_cap, out_h, out_w), dtype=np.float32)
         self._d_weight: Any = _device_array((slot_cap, out_h, out_w), dtype=np.float32)
         self._d_total[:] = 0.0
@@ -329,6 +345,7 @@ class CudaPlaneAccumulator:
             "_d_knots",
             "_d_m",
             "_d_g",
+            "_d_ks",
             "_d_total",
             "_d_weight",
             "_d_out",
@@ -442,6 +459,8 @@ class CudaPlaneAccumulator:
             self._last_span,
             self._d_m,
             self._d_g,
+            self._d_ks,
+            self._has_keystone,
             self._d_total,
             self._d_weight,
         )

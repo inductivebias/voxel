@@ -1,6 +1,7 @@
 <script lang="ts">
   import { EnumeratedModel, type Instrument } from '$lib/core/model';
   import { Checkbox, Field, Select, SpinBox } from '@voxel/kit';
+  import { displayName } from '@voxel/kit/format';
 
   interface Props {
     instrument: Instrument;
@@ -12,6 +13,17 @@
 
   const output = $derived(instrument.state.output);
   const cameras = $derived([...instrument.cameras.values()]);
+  const activeCameraIds = $derived(
+    [...new Set(instrument.activeChannels.map((ch) => ch.camera.id))].filter((id) => id in instrument.hal.detection)
+  );
+  const calibratedCameras = $derived(
+    activeCameraIds
+      .map((id) => ({ id, cal: instrument.hal.detection[id]?.calibrated_pixel_size_um ?? null }))
+      .filter((entry) => entry.cal?.sensor_to_stage != null)
+  );
+  const allActiveCalibrated = $derived(
+    activeCameraIds.length > 0 && calibratedCameras.length === activeCameraIds.length
+  );
   const SHEET_AXES = ['y', 'x'] as const;
 </script>
 
@@ -68,20 +80,41 @@
       </label>
     </div>
 
+    {#if calibratedCameras.length > 0}
+      <p class="rounded-sm border border-control-line bg-element-bg px-2.5 py-1.5 text-xs text-fg-muted">
+        <span class="font-medium text-accent-fg">Calibrated geometry active</span> for
+        {#each calibratedCameras as entry, idx (entry.id)}
+          {@const features = [
+            entry.cal?.keystone ? 'keystone' : null,
+            entry.cal?.offset_origin_um ? 'offset' : null
+          ].filter(Boolean)}
+          {#if idx > 0},
+          {/if}{displayName(entry.id)} (<span class="font-mono">{entry.cal?.calibration_id ?? 'calibrated'}</span
+          >{#if features.length}
+            · {features.join(' + ')}{/if})
+        {/each}.
+        {#if allActiveCalibrated}
+          Manual sheet axis/angle below are fallback only.
+        {:else}
+          Uncalibrated cameras use the manual fallback below.
+        {/if}
+      </p>
+    {/if}
+
     <div class="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
-      <Field label="Sheet tilt axis">
+      <Field label={allActiveCalibrated ? 'Sheet tilt axis (fallback)' : 'Sheet tilt axis'}>
         <Select
           value={output.sheet_axis}
           options={SHEET_AXES}
-          disabled={disabled || !output.live_resample || !output.deskew}
+          disabled={disabled || !output.live_resample || !output.deskew || allActiveCalibrated}
           formatLabel={(axis) => `Camera ${axis.toUpperCase()}`}
           onChange={(sheet_axis) => reportError(instrument.updateOutput({ sheet_axis }))}
         />
       </Field>
-      <Field label="Sheet angle (90° = no skew)">
+      <Field label={allActiveCalibrated ? 'Sheet angle (fallback, 90° = no skew)' : 'Sheet angle (90° = no skew)'}>
         <SpinBox
           value={output.sheet_angle_deg ?? 62}
-          disabled={disabled || !output.live_resample || !output.deskew}
+          disabled={disabled || !output.live_resample || !output.deskew || allActiveCalibrated}
           onChange={(sheet_angle_deg) => reportError(instrument.updateOutput({ sheet_angle_deg }))}
           onEditStart={() => instrument.edits.hold()}
           min={1}
