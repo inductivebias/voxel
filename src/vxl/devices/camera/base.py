@@ -799,7 +799,18 @@ class CameraController(DeviceController["Camera"]):
         if self._writer is None:
             self._writer = OMEZarrWriter()
         _t = time.perf_counter()
-        await self._run_sync(self._writer.begin_stack, cfg, dest, sizer=self._size_ring)
+        # During direct GPU resampling, cap per-camera writer worker subprocesses (each holds ~270 MiB of
+        # CUDA context VRAM) and serialize GPU batch flushes to 1 at a time so StreamingCudaResampler and
+        # OMEZarrWriter stay comfortably inside 24 GB VRAM even on dual full-frame cameras.
+        ring_sizer = (lambda c: min(4, self._size_ring(c))) if live_resample is not None else self._size_ring
+        gpu_workers = 1 if live_resample is not None else None
+        await self._run_sync(
+            self._writer.begin_stack,
+            cfg,
+            dest,
+            sizer=ring_sizer,
+            gpu_concurrent_workers=gpu_workers,
+        )
         log.info(
             "OMEZarrWriter begin_stack for %s took %.1fs",
             self.device.uid,

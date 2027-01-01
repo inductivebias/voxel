@@ -496,6 +496,7 @@ class DatasetWriter:
         *,
         backend: ArrayWriter.Backend,
         use_gpu: bool | None = None,
+        gpu_concurrent_workers: int | None = None,
     ) -> None:
         if not ring.matches(config.batch_shape, config.max_level, config.dtype, config.raw_batch_shape):
             raise ValueError(
@@ -550,6 +551,7 @@ class DatasetWriter:
                 volume_z=self._volume_z,
                 reduction=config.downscale_type,
                 use_gpu=resolved_gpu,
+                gpu_concurrent_workers=gpu_concurrent_workers,
                 skip_empty_chunks=config.skip_empty_chunks,
                 preprocess=config.preprocess_config,
             )
@@ -1021,6 +1023,7 @@ class OMEZarrWriter:
         storage: Storage,
         *,
         sizer: Callable[[WriterConfig], int] | None = None,
+        gpu_concurrent_workers: int | None = None,
     ) -> DatasetWriter:
         """Open a dataset for one volume and return its writer. Reuses the retained ring when its
         geometry matches `config`; otherwise releases it and allocates a ring for the new geometry.
@@ -1043,8 +1046,13 @@ class OMEZarrWriter:
             if effective_use_gpu:
                 free_vram = get_free_gpu_bytes()
                 shard = config.shard_shape if self._backend in (None, ArrayWriter.Backend.GPU) else None
-                # Up to _GPU_CONCURRENT_WORKERS slot workers hold a full workspace on the device at once.
-                needed = _GPU_CONCURRENT_WORKERS * gpu_workspace_bytes(
+                # Up to `concurrent` slot workers hold a full workspace on the device at once.
+                concurrent = (
+                    _GPU_CONCURRENT_WORKERS
+                    if gpu_concurrent_workers is None
+                    else max(1, min(_GPU_CONCURRENT_WORKERS, gpu_concurrent_workers))
+                )
+                needed = concurrent * gpu_workspace_bytes(
                     config.batch_shape,
                     config.max_level,
                     config.dtype,
@@ -1088,7 +1096,14 @@ class OMEZarrWriter:
                 else (ArrayWriter.Backend.GPU if effective_use_gpu else ArrayWriter.Backend.TS)
             )
         )
-        self._active = DatasetWriter(config, storage, self._ring, backend=effective_backend, use_gpu=effective_use_gpu)
+        self._active = DatasetWriter(
+            config,
+            storage,
+            self._ring,
+            backend=effective_backend,
+            use_gpu=effective_use_gpu,
+            gpu_concurrent_workers=gpu_concurrent_workers,
+        )
         return self._active
 
     @contextmanager
