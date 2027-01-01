@@ -45,7 +45,15 @@ from vxlib.schema import FrozenModel
 from rigup import DeviceHandle, DeviceInterface, DeviceProps, PropResults, Result
 from vxl.devices.axes import ContinuousAxisHandle, StepMode, TTLStepperConfig
 from vxl.devices.axes.continuous import ContinuousScanInfo
-from vxl.devices.camera import CameraHandle, CaptureState, FrameNumbers, SensorROI, StackIdentity
+from vxl.devices.camera import (
+    CameraHandle,
+    CaptureState,
+    FrameNumbers,
+    LiveResamplePlan,
+    LiveResampleResult,
+    SensorROI,
+    StackIdentity,
+)
 from vxl.devices.camera.base import SnapshotFrameInfo, TriggerMode
 from vxl.devices.daq.clocked import EdgePacing, GenerationCountDiscrepancy, Signals
 from vxl.devices.daq.recording import FreeRunArm, FreeRunRecording, PositionRecorderHandle, RecordedPass, RecorderArm
@@ -75,6 +83,7 @@ from .config import (
     XYMode,
     ZRange,
 )
+from .direct_resample import build_live_resample_plan, write_direct_resample_records
 from .errors import (
     InstrumentBusyError,
     OperationRejectedError,
@@ -3838,6 +3847,7 @@ class Instrument:
         capture_error: BaseException | None = None
         planned: ContinuousPass | None = None
         progress = _PassProgress() if self._uses_continuous(volume) else None
+        direct_resample_out: dict[str, tuple[str, LiveResamplePlan, LiveResampleResult, FreeRunOutputs, str]] = {}
         try:
             await self._inhibit_laser_outputs()
             await self._apply_profile(volume.profile)
@@ -3859,8 +3869,19 @@ class Instrument:
                 if planned is not None and planned.free_run is not None
                 else None
             )
+            live_resample_plans = (
+                await self._build_live_resample_plans(manifest, volume, subpath, channels, planned)
+                if planned is not None and self._should_direct_gpu_resample(volume, planned)
+                else None
+            )
             manifest = await self._open_stacks(
-                manifest, volume_index, subpath, channels, darkfield=darkfield, frames=frames
+                manifest,
+                volume_index,
+                subpath,
+                channels,
+                darkfield=darkfield,
+                frames=frames,
+                live_resample_plans=live_resample_plans,
             )
             await self._update_acquisition(manifest, phase=AcquisitionPhase.CAPTURING)
 
@@ -3874,6 +3895,8 @@ class Instrument:
                     progress,
                     darkfield=darkfield,
                     volume_index=volume_index,
+                    live_resample_plans=live_resample_plans,
+                    direct_resample_out=direct_resample_out,
                 )
                 frames_done = num_frames
                 # _await_pass reports actual saved frames, including tolerated shortfalls.
@@ -3907,8 +3930,9 @@ class Instrument:
             self._cleanup_errors.extend(cleanup_errors)
         if capture_error is None and not cleanup_errors:
             try:
-                if not self._is_stage_camera_strip(volume):
-                    await self._maybe_live_resample(manifest, subpath, planned, list(channels))
+                await self._finalize_volume_resample(
+                    manifest, volume, subpath, planned, list(channels), direct_resample_out
+                )
                 manifest = await self._records.acquisitions.complete_volume(
                     manifest.id, volume_index=volume_index, warnings=capture_warnings
                 )
@@ -3966,6 +3990,32 @@ class Instrument:
             await self._update_acquisition(manifest)
         except Exception:
             logger.exception("Failed to persist volume failure for task %s / profile %s", volume.task, volume.profile)
+
+    async def _finalize_volume_resample(
+        self,
+        manifest: AcquisitionManifest,
+        volume: PlannedVolume,
+        subpath: PurePosixPath,
+        planned: ContinuousPass | None,
+        channel_ids: Sequence[str],
+        direct_resample_out: Mapping[str, tuple[str, LiveResamplePlan, LiveResampleResult, FreeRunOutputs, str]],
+    ) -> None:
+        if direct_resample_out:
+            pass_dir = self._system.resolve_storage(manifest.storage, subpath).target
+            if isinstance(pass_dir, Path):
+                for ch_id, (cid, plan, res, outs, dtype_str) in direct_resample_out.items():
+                    await asyncio.to_thread(
+                        write_direct_resample_records,
+                        pass_dir=pass_dir,
+                        channel_id=ch_id,
+                        camera_id=cid,
+                        plan=plan,
+                        result=res,
+                        outputs=outs,
+                        dtype_str=dtype_str,
+                    )
+        elif not self._is_stage_camera_strip(volume):
+            await self._maybe_live_resample(manifest, subpath, planned, channel_ids)
 
     async def _maybe_live_resample(
         self,
@@ -4131,6 +4181,105 @@ class Instrument:
                 await self._update_acquisition(manifest, frames_captured=min((batch_idx + 1) * batch_z, total))
         return total
 
+    def _should_direct_gpu_resample(self, volume: PlannedVolume, planned: ContinuousPass | None) -> bool:
+        """True when free-run capture should stream raw frames straight into the camera GPU resampler."""
+        from ome_zarr_writer.resample_gpu import gpu_resample_available  # noqa: PLC0415
+
+        output = self._store.value.output
+        return (
+            planned is not None
+            and planned.free_run is not None
+            and output.live_resample
+            and output.direct_gpu_resample
+            and output.use_gpu
+            and not output.keep_sensor_stream
+            and not self._is_stage_camera_strip(volume)
+            and gpu_resample_available()
+        )
+
+    async def _build_live_resample_plans(
+        self,
+        manifest: AcquisitionManifest,
+        volume: PlannedVolume,
+        subpath: PurePosixPath,
+        channels: Mapping[str, Channel],
+        planned: ContinuousPass,
+    ) -> dict[str, LiveResamplePlan]:
+        """Compute per-channel C1 output geometry before capture starts for in-flight Straight-to-GPU resampling."""
+        free = planned.free_run
+        if free is None:
+            return {}
+        output = self._store.value.output
+        scan = self._continuous_scan()
+        raw_axis = volume.scan.axis if volume.scan is not None else scan.axis
+        scan_axis: Literal["x", "y", "z"] = "x" if raw_axis == "x" else "y" if raw_axis == "y" else "z"
+        direction: Literal[1, -1] = 1 if planned.end >= planned.start else -1
+        first_boundary = (
+            (volume.scan.end if direction == -1 else volume.scan.start) if volume.scan is not None else volume.z_start
+        )
+        stage_position = await self._stage_position()
+        target = self._system.resolve_storage(manifest.storage, subpath).target
+        pass_dir = target if isinstance(target, Path) else None
+
+        plans: dict[str, LiveResamplePlan] = {}
+        for ch_id, ch in channels.items():
+            cam_id = self._channel_config(ch_id).detection
+            cam = ch.camera
+            roi = await cam.roi.get()
+            cam_bin = max(1, int(await cam.props.get_value("binning")))
+            gpu_bin_y = max(1, int(await cam.props.get_value("gpu_bin_y")))
+            gpu_bin_x = max(1, int(await cam.props.get_value("gpu_bin_x")))
+            raw_h = max(1, roi.h // cam_bin)
+            raw_w = max(1, roi.w // cam_bin)
+            binned_h = max(1, raw_h // gpu_bin_y)
+            binned_w = max(1, raw_w // gpu_bin_x)
+            exposure_s = float(await cam.props.get_value("exposure_time_ms")) / 1000.0
+            row_timing = await _nominal_calibration(cam)
+
+            voxel_yx = await self._resolve_voxel_size_yx(volume, cam_id, cam)
+            if voxel_yx is None:
+                px = await cam.pixel_size_um.get()
+                mag = self._hal.topology.detection[cam_id].magnification
+                voxel_yx = (float(px.y) * cam_bin / mag, float(px.x) * cam_bin / mag)
+
+            det_geom = self._hal.topology.detection[cam_id].acquisition_geometry
+            src_origin = None
+            src_shear_xz = 0.0
+            src_shear_yz = 0.0
+            if det_geom is not None:
+                pos = {"x": volume.x, "y": volume.y, "z": volume.z_start}
+                if volume.scan is not None:
+                    pos[scan_axis] = volume.scan.start
+                src_origin = det_geom.writer_origin(pos)
+                src_shear_xz = det_geom.shear_xz
+                src_shear_yz = det_geom.shear_yz
+
+            plans[ch_id] = build_live_resample_plan(
+                pass_dir=pass_dir,
+                channel_id=ch_id,
+                binned_shape_yx=(binned_h, binned_w),
+                raw_voxel_yx=voxel_yx,
+                roi_offset_yx=(roi.y, roi.x),
+                binning_yx=(cam_bin * gpu_bin_y, cam_bin * gpu_bin_x),
+                optics_meta=self._camera_optics_metadata(cam_id),
+                stage_position_um=stage_position,
+                scan_axis=scan_axis,
+                first_boundary=first_boundary,
+                n_planes=free.n_planes,
+                plane_spacing=free.plane_spacing,
+                direction=direction,
+                planned_speed=planned.speed,
+                exposure_s=exposure_s,
+                row_timing=row_timing,
+                output=output,
+                save_2d_image=volume.save_2d_image,
+                source_origin=src_origin,
+                source_shear_xz=src_shear_xz,
+                source_shear_yz=src_shear_yz,
+                in_stage_coordinates=det_geom is not None,
+            )
+        return plans
+
     async def _open_stacks(
         self,
         manifest: AcquisitionManifest,
@@ -4140,6 +4289,7 @@ class Instrument:
         *,
         darkfield: _DarkfieldTracker | None = None,
         frames: Mapping[str, int] | None = None,
+        live_resample_plans: Mapping[str, LiveResamplePlan] | None = None,
     ) -> AcquisitionManifest:
         """Open every channel's dataset for the volume and register where each is written.
 
@@ -4153,6 +4303,7 @@ class Instrument:
         settings = self._store.value.output
         if (
             frames is not None
+            and not live_resample_plans
             and settings.live_resample
             and not settings.keep_sensor_stream
             and not self._is_stage_camera_strip(volume)
@@ -4224,6 +4375,7 @@ class Instrument:
                     z_step=volume.z_step,
                     magnification=self._hal.topology.detection[self._channel_config(ch_id).detection].magnification,
                     settings=settings,
+                    live_resample=None if live_resample_plans is None else live_resample_plans.get(ch_id),
                     **kwargs_by_channel[ch_id],
                 )
                 for ch_id, ch in channels.items()
@@ -4618,14 +4770,29 @@ class Instrument:
         *,
         darkfield: _DarkfieldTracker | None = None,
         volume_index: int = 0,
+        live_resample_plans: Mapping[str, LiveResamplePlan] | None = None,
+        direct_resample_out: dict[str, tuple[str, LiveResamplePlan, LiveResampleResult, FreeRunOutputs, str]]
+        | None = None,
     ) -> list[str]:
         """Capture the volume in one constant-speed pass: free-running when the plan has a free-run part.
 
         The plan decides, not the instrument's mode: legacy Z volumes stay triggered on a free-run instrument.
         ``progress`` tells teardown what to undo if any step fails.
         """
-        capture = self._capture_free_run if planned.free_run is not None else self._capture_triggered
-        return await capture(
+        if planned.free_run is not None:
+            return await self._capture_free_run(
+                manifest,
+                volume,
+                subpath,
+                channels,
+                planned,
+                progress,
+                darkfield=darkfield,
+                volume_index=volume_index,
+                live_resample_plans=live_resample_plans,
+                direct_resample_out=direct_resample_out,
+            )
+        return await self._capture_triggered(
             manifest, volume, subpath, channels, planned, progress, darkfield=darkfield, volume_index=volume_index
         )
 
@@ -4806,6 +4973,9 @@ class Instrument:
         *,
         darkfield: _DarkfieldTracker | None = None,
         volume_index: int = 0,
+        live_resample_plans: Mapping[str, LiveResamplePlan] | None = None,
+        direct_resample_out: dict[str, tuple[str, LiveResamplePlan, LiveResampleResult, FreeRunOutputs, str]]
+        | None = None,
     ) -> list[str]:
         """Capture one free-run pass and time-tag every frame on the recorder's clock.
 
@@ -4878,8 +5048,16 @@ class Instrument:
         await recorder.mark_motion()
         progress.moving = True
         await axis.start_continuous_scan(planned.end)
+        trace_cursor = 0
         try:
-            await self._await_free_run_pass(cameras, axis, planned, manifest, stop_on_drop=scan.stop_on_frame_drop)
+            trace_cursor = await self._await_free_run_pass(
+                cameras,
+                axis,
+                planned,
+                manifest,
+                stop_on_drop=scan.stop_on_frame_drop,
+                recorder=recorder if live_resample_plans else None,
+            )
         except Exception as capture_error:
             await _disable_lasers_and_halt(self._all_lasers(), axis, halt=True)
             try:
@@ -4924,6 +5102,17 @@ class Instrument:
             "final": final,
         }
         await self._write_free_run(manifest, subpath, outputs, record, name="scan.json")
+        if live_resample_plans:
+            await self._finish_direct_gpu_resample(
+                cameras,
+                camera_ids,
+                camera_channels,
+                recording,
+                trace_cursor,
+                outputs,
+                live_resample_plans,
+                direct_resample_out,
+            )
         await self._update_acquisition(
             manifest, frames_captured=min((len(numbers[cid].numbers) for cid in camera_ids), default=0)
         )
@@ -4935,6 +5124,35 @@ class Instrument:
         if warnings:
             logger.warning("Free-run pass completed with warnings: %s", "; ".join(warnings))
         return warnings
+
+    async def _finish_direct_gpu_resample(
+        self,
+        cameras: Mapping[str, CameraHandle],
+        camera_ids: Sequence[str],
+        camera_channels: Mapping[str, str],
+        recording: FreeRunRecording,
+        trace_cursor: int,
+        outputs: FreeRunOutputs,
+        live_resample_plans: Mapping[str, LiveResamplePlan],
+        direct_resample_out: dict[str, tuple[str, LiveResamplePlan, LiveResampleResult, FreeRunOutputs, str]] | None,
+    ) -> None:
+        enc_t_tail = recording.encoder_t_s[trace_cursor:]
+        enc_um_tail = recording.encoder_position[trace_cursor:]
+        if not enc_t_tail and recording.encoder_t_s:
+            enc_t_tail = recording.encoder_t_s[-1:]
+            enc_um_tail = recording.encoder_position[-1:]
+        fin_results = await _gather_hardware(
+            *(
+                cameras[cid].finish_live_resample(recording.exposure_s.get(cid, []), enc_t_tail, enc_um_tail)
+                for cid in camera_ids
+            )
+        )
+        if direct_resample_out is not None:
+            for cid, res in zip(camera_ids, fin_results, strict=True):
+                ch_id = camera_channels[cid]
+                if ch_id in live_resample_plans:
+                    dtype_str = str(await cameras[cid].props.get_value("pixel_type"))
+                    direct_resample_out[ch_id] = (cid, live_resample_plans[ch_id], res, outputs, dtype_str)
 
     async def _write_free_run(
         self,
@@ -4959,8 +5177,13 @@ class Instrument:
         manifest: AcquisitionManifest,
         *,
         stop_on_drop: bool,
-    ) -> None:
+        recorder: PositionRecorderHandle | None = None,
+    ) -> int:
         """Wait for the axis to finish the pass while every camera keeps collecting.
+
+        When ``recorder`` is given (Straight-to-GPU resample mode), streams incremental encoder &
+        exposure timing deltas to each camera every 20 ms while the stage moves, and returns the
+        last encoder trace cursor streamed.
 
         Raises:
             RuntimeError: A camera failed or reached its frame bound before the axis stopped, or
@@ -4971,6 +5194,9 @@ class Instrument:
         deadline = loop.time() + planned.timeout_s
         progress_camera = next(iter(cameras.values()))
         last_count = -1
+        trace_cursor = 0
+        exp_cursors: dict[str, int] = dict.fromkeys(cameras, 0)
+        poll_s = 0.02 if recorder is not None else 0.05
         while await axis.continuous_scan_moving():
             states = await asyncio.gather(*(camera.capture_state() for camera in cameras.values()))
             for camera_id, state in zip(cameras, states, strict=True):
@@ -4985,12 +5211,28 @@ class Instrument:
                         raise RuntimeError(
                             f"camera '{camera_id}' dropped {dropped} frames and stop_on_frame_drop is set"
                         )
+            if recorder is not None:
+                delta = await recorder.read_live_free_run(trace_cursor, exp_cursors)
+                trace_cursor = delta.trace_next
+                exp_cursors = dict(delta.exposure_next)
+                if delta.trace_t_s or any(delta.exposure_s.get(cid) for cid in cameras):
+                    await _gather_hardware(
+                        *(
+                            camera.push_resample_timing(
+                                delta.exposure_s.get(cid, []),
+                                delta.trace_t_s,
+                                delta.trace_um,
+                            )
+                            for cid, camera in cameras.items()
+                        )
+                    )
             if (count := await progress_camera.captured_frames()) != last_count:
                 await self._update_acquisition(manifest, frames_captured=count)
                 last_count = count
             if loop.time() > deadline:
                 raise TimeoutError(f"the free-run pass did not finish within {planned.timeout_s:g} s")
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(poll_s)
+        return trace_cursor
 
     async def _finish_scan_axis(
         self, axis: ContinuousAxisHandle, planned: ContinuousPass, progress: "_PassProgress"

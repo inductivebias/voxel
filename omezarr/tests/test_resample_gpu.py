@@ -2,27 +2,32 @@
 
 import numpy as np
 import pytest
+from ome_zarr_writer.dataset import BinningMode, PreFilterType
+from ome_zarr_writer.preprocess import PreprocessConfig, filter_and_bin_volume
 from ome_zarr_writer.resample import (
     CalibratedGeometry,
     FrameResampler,
     FrameTiming,
     KeystoneSpec,
+    TimeModel,
     calibrated_stage_frame_mapping,
     camera_frame_mapping,
+    row_delays,
     stage_frame_mapping,
+    time_model,
 )
-from ome_zarr_writer.resample_gpu import gpu_resample_available
+from ome_zarr_writer.resample_gpu import StreamingCudaResampler, gpu_resample_available
 
 pytestmark = pytest.mark.skipif(not gpu_resample_available(), reason="CUDA GPU not available")
 
 
 def _run_pair(
-    ttl: np.ndarray,
+    ttl: np.ndarray | TimeModel,
     timing: FrameTiming,
     mapping,
     frames: np.ndarray,
     *,
-    dtype=np.float32,
+    dtype: type[np.floating] | type[np.integer] = np.float32,
     cval: float = 0.0,
 ):
     cpu = FrameResampler(ttl, timing, mapping, dtype=dtype, cval=cval, use_gpu=False)
@@ -216,3 +221,114 @@ def test_calibrated_stage_frame_with_keystone_roll_and_offset_aligns_two_cameras
     _, gpu_noks, *_ = _run_pair(ttl, timing, map_1_noks, stack_1, dtype=np.float32)
     pos_noks = centroid_stage_xyz(gpu_noks, orig_noks, vox_noks)
     assert float(np.linalg.norm(pos_noks - bead_stage)) > 0.6
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_streaming_cuda_resampler_matches_offline_with_fused_preprocess_and_keystone(direction: int) -> None:
+    """StreamingCudaResampler fed incremental encoder chunks + raw frames matches offline preprocess + GPU resample."""
+    rng = np.random.default_rng(7 if direction == 1 else 13)
+    raw_h, raw_w = 32, 96  # bin_x=3 -> binned (32, 32)
+    prep = PreprocessConfig(bin_y=1, bin_x=3, bin_mode=BinningMode.MEAN, pre_filter=PreFilterType.MEDIAN, filter_size=3)
+    binned_h, binned_w = raw_h // prep.bin_y, raw_w // prep.bin_x
+
+    n_planes = 24
+    plane_spacing = 1.0
+    speed = 200.0  # um/s -> 5 ms per plane
+    first_boundary = 1000.0 if direction == 1 else 1024.0
+    # Include runway before first_boundary and overrun after last boundary
+    t_total = 0.20
+    enc_t = np.linspace(0.0, t_total, 2001)
+    start_pos = first_boundary - direction * 8.0
+    enc_um = start_pos + direction * speed * enc_t
+    # Virtual TTLs where encoder crosses boundaries 0..n_planes
+    boundaries = first_boundary + direction * plane_spacing * np.arange(n_planes + 1)
+    signed_pos = direction * enc_um
+    ttl_idx = np.searchsorted(np.maximum.accumulate(signed_pos), direction * boundaries, side="left")
+    ttl_s = enc_t[ttl_idx]
+    model = time_model(ttl_s, enc_t, enc_um, direction=1 if direction == 1 else -1)
+
+    # Free-running frames at 500 Hz (2 ms period, 0.8 ms exposure) spanning runway, window, and overrun
+    n_frames = 90
+    f_start = 0.005 + np.arange(n_frames) * 0.002
+    f_end = f_start + 0.0008
+    raw_stack = rng.integers(100, 2000, size=(n_frames, raw_h, raw_w), dtype=np.uint16)
+
+    s2s = np.array([[0.08, -0.005], [-0.012, 0.175], [0.165, -0.001]], dtype=np.float64)
+    ks = KeystoneSpec(
+        center_yx_px=(16.0, 48.0),
+        scale_yx_px=(16.0, 48.0),
+        row_coeffs_px=(-1.2, 0.4, 0.3),
+        col_coeffs_px=(0.2, -1.8, 0.9),
+    )
+    cal = CalibratedGeometry(
+        sensor_to_stage=s2s,
+        scan_axis="x",
+        stage_start_um=np.array([first_boundary, 50.0, 20.0]),
+        binning_yx=(1, 3),
+        keystone=ks,
+    )
+    mapping, _, _, _ = calibrated_stage_frame_mapping(
+        (binned_h, binned_w),
+        n_planes,
+        cal,
+        scan_direction=1 if direction == 1 else -1,
+        plane_spacing=plane_spacing,
+    )
+    timing = FrameTiming(
+        frame_start_s=f_start,
+        frame_end_s=f_end,
+        delta_s=0.0001,
+        line_time_s=1e-5,
+        readout_order="top_down",
+    )
+
+    # 1) Offline reference: preprocess volume then CudaPlaneAccumulator
+    binned_stack = filter_and_bin_volume(
+        raw_stack,
+        bin_y=prep.bin_y,
+        bin_x=prep.bin_x,
+        bin_mode=prep.bin_mode,
+        pre_filter=prep.pre_filter,
+        filter_size=prep.filter_size,
+        use_gpu=True,
+    )
+    _, offline_gpu, *_ = _run_pair(model, timing, mapping, binned_stack, dtype=np.uint16)
+
+    # 2) StreamingCudaResampler fed in 20 ms encoder chunks + raw frames one by one
+    resampler = StreamingCudaResampler(
+        (raw_h, raw_w),
+        mapping.matrix,
+        mapping.out_shape,
+        first_plane=mapping.first_plane,
+        n_planes=n_planes,
+        first_boundary=first_boundary,
+        plane_spacing=plane_spacing,
+        direction=1 if direction == 1 else -1,
+        planned_speed=speed,
+        exposure_s=0.0008,
+        preprocess=prep,
+        row_delay_s=row_delays(binned_h, timing.line_time_s, timing.readout_order),
+        delta_s=timing.delta_s,
+        dtype=np.uint16,
+        cval=0.0,
+        keystone=mapping.keystone,
+    )
+    emitted: list[np.ndarray] = []
+    chunk_step = 200  # 20 ms at 10 kHz
+    enc_cursor = 0
+    for i in range(n_frames):
+        need_t = f_end[i] + timing.delta_s + binned_h * timing.line_time_s
+        while enc_cursor < len(enc_t) and (enc_cursor == 0 or enc_t[enc_cursor - 1] < need_t):
+            nxt = min(len(enc_t), enc_cursor + chunk_step)
+            resampler.append_encoder_trace(enc_t[enc_cursor:nxt], enc_um[enc_cursor:nxt])
+            enc_cursor = nxt
+        emitted.extend(resampler.splat_raw_frame(raw_stack[i], float(f_start[i]), float(f_end[i])))
+    if enc_cursor < len(enc_t):
+        resampler.append_encoder_trace(enc_t[enc_cursor:], enc_um[enc_cursor:])
+    emitted.extend(resampler.close_all())
+
+    streaming_out = np.stack(emitted)
+    assert streaming_out.shape == offline_gpu.shape
+    diff = np.abs(streaming_out.astype(np.int32) - offline_gpu.astype(np.int32))
+    assert int(diff.max()) <= 1, f"max diff={diff.max()}, p99.9={np.percentile(diff, 99.9)}"
+    assert float((diff == 0).mean()) > 0.995

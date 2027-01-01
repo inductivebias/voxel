@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 from ome_zarr_writer import Compression, OMEZarrWriter, ScaleLevel, WriterConfig
 from ome_zarr_writer.array.ts import TSArrayReader
+from ome_zarr_writer.resample_gpu import gpu_resample_available
 from ome_zarr_writer.storage import Local
 from vxl_records import (
     AcquisitionStatus,
@@ -38,6 +39,7 @@ from vxl.cli.resample import resample_pass
 from vxl.devices.camera import CaptureState, FrameNumbers
 from vxl.devices.camera.base import TriggerMode
 from vxl.devices.daq.clocked import EdgeDivision, GenerationCountDiscrepancy, Signals
+from vxl.devices.daq.recording import FreeRunArm, FreeRunTracker
 from vxl.devices.daq.recording.base import RecordedPass
 from vxl.instrument import (
     AcquisitionPhase,
@@ -2034,6 +2036,7 @@ async def test_live_resample_writes_raw_l0_s1_when_sensor_stream_not_kept(
     await instrument.update_output(
         WriterPatch(
             live_resample=True,
+            direct_gpu_resample=False,
             keep_sensor_stream=keep_sensor_stream,
             max_level=ScaleLevel.L3,
             compression=Compression.BLOSC_ZSTD,
@@ -2359,3 +2362,109 @@ async def test_line_scan_per_task_mode_overrides_instrument_default_and_guards_f
 
     violations = await instrument._pass_violations([vols["ttl-override"]])
     assert any("free_run=true" in msg and cam_id in msg for msg in violations)
+
+
+def test_free_run_tracker_read_live_delta_matches_final_recording() -> None:
+    """Incremental read_live_delta chunks concatenate cleanly to match the final FreeRunRecording."""
+    arm = FreeRunArm(
+        origin=100.0,
+        edge_spacing=1.0,
+        speed=100.0,
+        plane_spacing=10.0,
+        first_boundary=110.0,
+        n_planes=5,
+        direction=1,
+        max_frames={"camera_1": 500},
+        expose_out_s={"camera_1": 0.001},
+        max_trace_entries=50_000,
+    )
+    rate_hz = 10_000.0
+    tracker = FreeRunTracker(arm, ["camera_1"], rate_hz=rate_hz, filter_s=0.0, filter_clock_s=0.0)
+    tracker.mark_motion(50)
+
+    total = 8000
+    idx = np.arange(total)
+    pos = 100.0 + np.floor(np.maximum(idx - 50, 0) / rate_hz * 100.0 / 0.25) * 0.25
+    exp_samples = np.arange(20, total, 100)
+    counts = np.searchsorted(exp_samples, idx, side="right")
+
+    trace_t: list[float] = []
+    trace_um: list[float] = []
+    exps: list[float] = []
+    trace_cur = 0
+    exp_cur: dict[str, int] = {"camera_1": 0}
+
+    for start in range(0, total, 200):
+        sl = slice(start, min(total, start + 200))
+        tracker.add_block(pos[sl], {"camera_1": counts[sl]})
+        delta = tracker.read_live_delta(trace_cur, exp_cur)
+        trace_t.extend(delta.trace_t_s)
+        trace_um.extend(delta.trace_um)
+        exps.extend(delta.exposure_s["camera_1"])
+        trace_cur = delta.trace_next
+        exp_cur = dict(delta.exposure_next)
+
+    final = tracker.result({})
+    assert exps == final.exposure_s["camera_1"]
+    # Final recording may append one closing sample at total-1 if position was unchanged at the end.
+    assert trace_t == final.encoder_t_s[: len(trace_t)]
+    assert trace_um == final.encoder_position[: len(trace_um)]
+
+
+@pytest.mark.parametrize("scan_options", [{"axis": "x", "free_run": {}}], indirect=True)
+async def test_direct_gpu_resample_streams_c1_without_writing_s1(
+    opened_instrument: Instrument,
+    records: SQLiteRecords,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end Straight-to-GPU acquisition streams C1 directly without creating sensor-stream/ or post-pass."""
+    if not gpu_resample_available():
+        pytest.skip("CUDA GPU required for Straight-to-GPU resampling test")
+
+    instrument = opened_instrument
+    await instrument.update_output(
+        WriterPatch(
+            live_resample=True,
+            direct_gpu_resample=True,
+            keep_sensor_stream=False,
+            use_gpu=True,
+            deskew=True,
+            apply_keystone=True,
+        )
+    )
+    await add_free_run_line(instrument, dwell_time_ms=100.0)
+
+    def _forbid_post_pass(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("_finalize_live_resample must not run when direct_gpu_resample is active")
+
+    monkeypatch.setattr(instrument, "_finalize_live_resample", _forbid_post_pass)
+
+    started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
+    await asyncio.wait_for(instrument.wait_acquisition(), timeout=30)
+
+    manifest = await records.acquisitions.get(started.id)
+    assert manifest.status is AcquisitionStatus.COMPLETED, f"failed: {manifest.failure}"
+
+    volume = tmp_path / "data/run/volumes/000001/single_gfp"
+    assert not (volume / "sensor-stream").exists(), "S1 sensor-stream must never be written in Straight-to-GPU mode"
+    assert (volume / "gfp.ome.zarr").is_dir()
+    assert (volume / "gfp.2d.ome.zarr").is_dir()
+    assert (volume / "gfp.overview.ome.zarr").is_dir()
+    assert (volume / "gfp.coverage.npz").is_file()
+    assert (volume / "gfp.resample.json").is_file()
+
+    beside = json.loads((volume / "gfp.resample.json").read_text())
+    assert beside["direct_gpu_resample"] is True
+    assert beside["source"] is None
+    assert beside["frames_used"] > 0
+
+    c1_record = json.loads((volume / "gfp.ome.zarr/tform/voxel/resample.json").read_text())
+    assert c1_record["kind"] == "free_run_resample"
+    assert (volume / "gfp.ome.zarr/tform/voxel/source_acquisition.json").is_file()
+    assert not (volume / "gfp.ome.zarr/tform/voxel/acquisition.json").exists()
+
+    reader = TSArrayReader(volume / "gfp.ome.zarr/0")
+    arr = reader.read_3d(0, z1=reader.shape[-3])
+    assert arr.shape == tuple(beside["c1_shape"])
+    assert int(arr.max()) > 0

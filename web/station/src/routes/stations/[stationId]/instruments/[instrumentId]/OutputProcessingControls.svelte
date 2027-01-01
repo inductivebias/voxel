@@ -80,6 +80,17 @@
       </label>
       <label
         class="flex h-ui-sm items-center gap-2 text-sm whitespace-nowrap text-fg"
+        title="Stream raw frames straight through GPU filtering, binning, and resampling during the sweep without writing S1 to disk (requires Use GPU and Keep raw S1 off)"
+      >
+        <Checkbox
+          value={output.direct_gpu_resample}
+          disabled={disabled || !output.live_resample || !output.use_gpu || output.keep_sensor_stream}
+          onChange={(direct_gpu_resample) => reportError(instrument.updateOutput({ direct_gpu_resample }))}
+        />
+        Straight to GPU
+      </label>
+      <label
+        class="flex h-ui-sm items-center gap-2 text-sm whitespace-nowrap text-fg"
         title="Apply the accepted calibration's quadratic sensor-plane keystone correction during stage-frame resampling"
       >
         <Checkbox

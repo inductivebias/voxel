@@ -515,6 +515,7 @@ class WriterPatch(Patch):
     sheet_axis: Literal["x", "y"] | None = None
     compensate_rolling_shutter: bool | None = None
     apply_keystone: bool | None = None
+    direct_gpu_resample: bool | None = None
     downscale_type: DownscaleType | None = None
     target_shard_gb: Annotated[float, Field(gt=0)] | None = None
 
