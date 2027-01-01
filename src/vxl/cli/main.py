@@ -9,7 +9,7 @@ from types import ModuleType
 from typing import Any, TextIO
 from uuid import UUID
 
-_COMMANDS = {"check", "serve", "web", "qt", "node", "station", "resample", "backfill", "scout"}
+_COMMANDS = {"check", "serve", "web", "qt", "node", "station", "resample", "backfill", "calibrate-stage", "scout"}
 _DEFAULT_HOST = "127.0.0.1"
 
 # Lazily imported on dispatch; module-level placeholders allow direct monkeypatching in tests.
@@ -19,6 +19,7 @@ initialize_station: Any = None
 import_catalog: Any = None
 run_resample: Any = None
 run_backfill: Any = None
+run_calibrate_stage: Any = None
 run_scout: Any = None
 
 
@@ -91,6 +92,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     backfill.add_argument("run_dir", type=Path, help="run directory holding manifest.json and volumes/")
     backfill.add_argument("--dry-run", action="store_true", help="list the records that would be written; write none")
+
+    calibrate = commands.add_parser(
+        "calibrate-stage", help="solve the stage-to-camera calibration from a run of shifted strips"
+    )
+    calibrate.add_argument("run_dir", type=Path, help="run directory holding manifest.json and volumes/")
+    calibrate.add_argument("--task", help="task whose volumes are the strips (default: the run's only task)")
+    calibrate.add_argument(
+        "--output", "-o", type=Path, help="folder for the calibration file and report (default: <run_dir>/stage_camera)"
+    )
+    calibrate.add_argument(
+        "--coarse-size", type=int, default=160, help="largest side, in voxels, of the binned strips registered first"
+    )
+    calibrate.add_argument(
+        "--block",
+        type=int,
+        nargs=3,
+        default=[64, 256, 256],
+        metavar=("FRAMES", "ROWS", "COLUMNS"),
+        help="shape, in stored voxels, of the full-resolution blocks that refine each registration",
+    )
+    calibrate.add_argument("--max-blocks", type=int, default=24, help="most blocks used per pair of strips")
+    calibrate.add_argument(
+        "--cache-gb",
+        type=float,
+        default=8.0,
+        help="most memory, per strip, for decoded chunks kept between block reads",
+    )
 
     scout = commands.add_parser("scout", help="run a fast continuous no-Zarr scout and plan a clipped ScanStrip ROI")
     scout.add_argument("instrument", help="instrument name (under ~/.voxel/instruments) or .voxel directory path")
@@ -211,6 +239,19 @@ def run(
     if args.command == "backfill":
         return _resolve_handler("run_backfill", ".backfill", "run_backfill")(
             args.run_dir, dry_run=args.dry_run, stdout=output, stderr=errors
+        )
+
+    if args.command == "calibrate-stage":
+        return _resolve_handler("run_calibrate_stage", ".calibrate", "run_calibrate_stage")(
+            args.run_dir,
+            output=args.output,
+            task=args.task,
+            coarse_size=args.coarse_size,
+            block_shape=(args.block[0], args.block[1], args.block[2]),
+            max_blocks=args.max_blocks,
+            cache_gb=args.cache_gb,
+            stdout=output,
+            stderr=errors,
         )
 
     if args.command == "scout":
