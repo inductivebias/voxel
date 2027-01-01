@@ -96,7 +96,13 @@
         <span class="font-medium text-accent-fg">Calibrated geometry active</span> for
         {#each calibratedCameras as entry, idx (entry.id)}
           {@const features = [
-            entry.cal?.keystone ? (output.apply_keystone ? 'keystone' : 'keystone off') : null,
+            entry.cal?.keystone
+              ? output.apply_keystone
+                ? 'keystone'
+                : 'keystone off'
+              : output.apply_keystone
+                ? 'no keystone — re-accept calibration'
+                : null,
             entry.cal?.offset_origin_um ? 'offset' : null
           ].filter(Boolean)}
           {#if idx > 0},
