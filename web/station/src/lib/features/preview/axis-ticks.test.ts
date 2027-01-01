@@ -154,6 +154,26 @@ test('places a channel inside the bounding box the way the renderer does', () =>
   assertClose(rect.h, 273.66 / 951.22);
   assertClose(rect.x, (1 - rect.w) / 2);
   assertClose(rect.y, (1 - rect.h) / 2);
+
+  // Calibrated physical offset shifts the channel rect inside the union bounding box.
+  const shiftedBox = { minX: -500, minY: -300, maxW: 1000, maxH: 600, physical: true };
+  const shifted = channelRectInBoundingBox(
+    {
+      rotationDeg: 0,
+      sensorWidth: 3200,
+      sensorHeight: 1400,
+      displayWidth: 900,
+      displayHeight: 400,
+      displayOffsetX: 50,
+      displayOffsetY: 30
+    },
+    shiftedBox
+  );
+  assert.ok(shifted);
+  assertClose(shifted.w, 0.9);
+  assertClose(shifted.h, 400 / 600);
+  assertClose(shifted.x, (50 - -500) / 1000 - 0.45);
+  assertClose(shifted.y, (30 - -300) / 600 - 200 / 600);
 });
 
 test('clips the visible image window to the viewport', () => {

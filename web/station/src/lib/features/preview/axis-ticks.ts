@@ -126,20 +126,29 @@ export function channelRectInBoundingBox(
     sensorHeight: number;
     displayWidth?: number;
     displayHeight?: number;
+    displayOffsetX?: number;
+    displayOffsetY?: number;
     scale?: number;
   },
-  box: { maxW: number; maxH: number; physical?: boolean }
+  box: { minX?: number; minY?: number; maxW: number; maxH: number; physical?: boolean }
 ): NormalizedRect | null {
   if (box.maxW <= 0 || box.maxH <= 0) return null;
   const width = box.physical && (channel.displayWidth ?? 0) > 0 ? channel.displayWidth! : channel.sensorWidth;
   const height = box.physical && (channel.displayHeight ?? 0) > 0 ? channel.displayHeight! : channel.sensorHeight;
   if (width <= 0 || height <= 0) return null;
-  const swapped = ((Math.round(channel.rotationDeg / 90) % 2) + 2) % 2 === 1;
+  const turns = ((Math.round(channel.rotationDeg / 90) % 4) + 4) % 4;
+  const swapped = turns % 2 === 1;
   const scale =
     typeof channel.scale === 'number' && Number.isFinite(channel.scale) && channel.scale > 0 ? channel.scale : 1;
   const w = ((swapped ? height : width) / box.maxW) * scale;
   const h = ((swapped ? width : height) / box.maxH) * scale;
-  return { x: (1 - w) / 2, y: (1 - h) / 2, w, h };
+  const rawDx = box.physical ? (channel.displayOffsetX ?? 0) : 0;
+  const rawDy = box.physical ? (channel.displayOffsetY ?? 0) : 0;
+  const cx = turns === 1 ? -rawDy : turns === 2 ? -rawDx : turns === 3 ? rawDy : rawDx;
+  const cy = turns === 1 ? rawDx : turns === 2 ? -rawDy : turns === 3 ? -rawDx : rawDy;
+  const minX = box.minX ?? -box.maxW / 2;
+  const minY = box.minY ?? -box.maxH / 2;
+  return { x: (cx - minX) / box.maxW - w / 2, y: (cy - minY) / box.maxH - h / 2, w, h };
 }
 
 /**
