@@ -612,6 +612,211 @@ def solve(
     )
 
 
+@dataclass(frozen=True)
+class KeystoneModel:
+    """Quadratic sensor-plane keystone displacement field solved jointly with the encoder-pinned optics affine.
+
+    For whole-sensor coordinates ``(r, c)`` with ``u = (r - center_row) / scale_row`` and
+    ``v = (c - center_col) / scale_col``, the keystone-corrected sensor coordinate is::
+
+        r' = r + row_coeffs[0]*u^2 + row_coeffs[1]*u*v + row_coeffs[2]*v^2
+        c' = c + col_coeffs[0]*u^2 + col_coeffs[1]*u*v + col_coeffs[2]*v^2
+
+    where ``row_coeffs = (k_rr, k_rc, k_cc)`` and ``col_coeffs = (m_rr, m_rc, m_cc)`` are in whole-sensor pixels.
+    """
+
+    center_yx_px: tuple[float, float]
+    scale_yx_px: tuple[float, float]
+    sensor_shape_yx: tuple[int, int]
+    row_coeffs_px: np.ndarray
+    col_coeffs_px: np.ndarray
+    row_coeffs_se_px: np.ndarray
+    col_coeffs_se_px: np.ndarray
+    joint_sensor_to_stage: np.ndarray
+    joint_sensor_to_stage_se: np.ndarray
+    blocks_used: int
+    rms_without_keystone_px: tuple[float, float]
+    rms_with_keystone_px: tuple[float, float]
+    rms_without_keystone_um: float
+    rms_with_keystone_um: float
+    corner_max_displacement_px: float
+    grid_shape_yx: tuple[int, int]
+    grid_spacing_yx_px: tuple[float, float]
+    grid_max_interpolation_error_px: float
+    displacement_grid_yx_px: np.ndarray  # (grid_r, grid_c, 2): [dr, dc] in whole-sensor pixels
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "model": "quadratic_sensor_plane",
+            "convention": "corrected_yx = observed_yx + displacement_yx",
+            "units": "whole_sensor_pixels",
+            "center_yx_px": list(self.center_yx_px),
+            "scale_yx_px": list(self.scale_yx_px),
+            "sensor_shape_yx": list(self.sensor_shape_yx),
+            "terms": ["u^2", "u*v", "v^2"],
+            "row_coeffs_px": self.row_coeffs_px,
+            "col_coeffs_px": self.col_coeffs_px,
+            "row_coeffs_se_px": self.row_coeffs_se_px,
+            "col_coeffs_se_px": self.col_coeffs_se_px,
+            "joint_sensor_to_stage": self.joint_sensor_to_stage,
+            "joint_sensor_to_stage_se": self.joint_sensor_to_stage_se,
+            "blocks_used": self.blocks_used,
+            "rms_without_keystone_px": {
+                "row": self.rms_without_keystone_px[0],
+                "column": self.rms_without_keystone_px[1],
+            },
+            "rms_with_keystone_px": {
+                "row": self.rms_with_keystone_px[0],
+                "column": self.rms_with_keystone_px[1],
+            },
+            "rms_without_keystone_um": self.rms_without_keystone_um,
+            "rms_with_keystone_um": self.rms_with_keystone_um,
+            "corner_max_displacement_px": self.corner_max_displacement_px,
+            "displacement_grid": {
+                "shape_yx": list(self.grid_shape_yx),
+                "spacing_yx_px": list(self.grid_spacing_yx_px),
+                "max_interpolation_error_px": self.grid_max_interpolation_error_px,
+                "displacement_yx_px": self.displacement_grid_yx_px,
+            },
+        }
+
+
+def _sample_keystone_grid(
+    sensor_shape_yx: tuple[int, int],
+    center_yx: tuple[float, float],
+    scale_yx: tuple[float, float],
+    row_coeffs: np.ndarray,
+    col_coeffs: np.ndarray,
+    grid_size: int,
+) -> tuple[np.ndarray, float, float]:
+    """Sample the quadratic keystone field on a ``grid_size x grid_size`` whole-sensor grid."""
+    grid_r = np.linspace(0.0, float(sensor_shape_yx[0]), grid_size)
+    grid_c = np.linspace(0.0, float(sensor_shape_yx[1]), grid_size)
+    ug = (grid_r[:, None] - center_yx[0]) / scale_yx[0]
+    vg = (grid_c[None, :] - center_yx[1]) / scale_yx[1]
+    dr = row_coeffs[0] * ug**2 + row_coeffs[1] * ug * vg + row_coeffs[2] * vg**2
+    dc = col_coeffs[0] * ug**2 + col_coeffs[1] * ug * vg + col_coeffs[2] * vg**2
+    grid = np.stack([dr, dc], axis=-1).astype(np.float64)
+    h = 2.0 / max(grid_size - 1, 1)
+    interp_err = max(
+        0.125 * h**2 * (abs(2 * row_coeffs[0]) + abs(2 * row_coeffs[2])) + 0.25 * h**2 * abs(row_coeffs[1]),
+        0.125 * h**2 * (abs(2 * col_coeffs[0]) + abs(2 * col_coeffs[2])) + 0.25 * h**2 * abs(col_coeffs[1]),
+    )
+    corners = np.hypot(grid[[0, 0, -1, -1], [0, -1, 0, -1], 0], grid[[0, 0, -1, -1], [0, -1, 0, -1], 1])
+    return grid, float(interp_err), float(corners.max())
+
+
+def solve_keystone(
+    block_stage_shifts_um: np.ndarray,
+    block_centers_a_yx: np.ndarray,
+    block_shifts_frc: np.ndarray,
+    *,
+    sensor_shape_yx: tuple[int, int],
+    encoder_frame_pitch_um: float,
+    scan_axis: str = "x",
+    grid_size: int = 17,
+) -> KeystoneModel | None:
+    """Jointly fit the encoder-pinned 6-parameter optics affine and quadratic sensor-plane keystone field.
+
+    Returns ``None`` when there are too few blocks or insufficient spatial spread across the sensor.
+    """
+    n_blocks = block_shifts_frc.shape[0]
+    if n_blocks < 12 or sensor_shape_yx[0] <= 0 or sensor_shape_yx[1] <= 0 or abs(encoder_frame_pitch_um) <= 0:
+        return None
+    scan_idx = STAGE_AXES.index(scan_axis)
+    other_idx = [idx for idx in range(3) if idx != scan_idx]
+    center_r, center_c = sensor_shape_yx[0] / 2.0, sensor_shape_yx[1] / 2.0
+    scale_r, scale_c = max(center_r, 1.0), max(center_c, 1.0)
+
+    ua = (block_centers_a_yx[:, 0] - center_r) / scale_r
+    va = (block_centers_a_yx[:, 1] - center_c) / scale_c
+    ub = (block_centers_a_yx[:, 0] + block_shifts_frc[:, 1] - center_r) / scale_r
+    vb = (block_centers_a_yx[:, 1] + block_shifts_frc[:, 2] - center_c) / scale_c
+
+    x_other = block_stage_shifts_um[:, other_idx]
+    q_diff = np.column_stack([ub**2 - ua**2, ub * vb - ua * va, vb**2 - va**2])
+    design = np.column_stack([-x_other, -q_diff])
+
+    def _well_conditioned(mat: np.ndarray) -> bool:
+        svals = np.linalg.svd(mat, compute_uv=False)
+        return svals.size >= 5 and bool(svals[-1] >= 1e-4 * svals[0])
+
+    if not _well_conditioned(design):
+        return None
+
+    p_row = np.linalg.lstsq(design, block_shifts_frc[:, 1], rcond=None)[0]
+    p_col = np.linalg.lstsq(design, block_shifts_frc[:, 2], rcond=None)[0]
+    err = np.hypot(block_shifts_frc[:, 1] - design @ p_row, block_shifts_frc[:, 2] - design @ p_col)
+    mad = 1.4826 * float(np.median(np.abs(err - np.median(err))))
+    inliers = err <= max(4.0 * mad, 3.0)
+    if int(inliers.sum()) >= 12 and not bool(np.all(inliers)):
+        block_stage_shifts_um = block_stage_shifts_um[inliers]
+        block_shifts_frc = block_shifts_frc[inliers]
+        x_other, design, n_blocks = x_other[inliers], design[inliers], int(inliers.sum())
+        if not _well_conditioned(design):
+            return None
+        p_row = np.linalg.lstsq(design, block_shifts_frc[:, 1], rcond=None)[0]
+        p_col = np.linalg.lstsq(design, block_shifts_frc[:, 2], rcond=None)[0]
+
+    frame_target = block_shifts_frc[:, 0] + block_stage_shifts_um[:, scan_idx] / encoder_frame_pitch_um
+    s0_other = -np.linalg.lstsq(x_other, frame_target, rcond=None)[0]
+    res_f = frame_target + x_other @ s0_other
+    res_r_no = block_shifts_frc[:, 1] - x_other @ np.linalg.lstsq(x_other, block_shifts_frc[:, 1], rcond=None)[0]
+    res_c_no = block_shifts_frc[:, 2] - x_other @ np.linalg.lstsq(x_other, block_shifts_frc[:, 2], rcond=None)[0]
+    res_r_yes = block_shifts_frc[:, 1] - design @ p_row
+    res_c_yes = block_shifts_frc[:, 2] - design @ p_col
+
+    stage_to_camera = np.zeros((3, 3), dtype=np.float64)
+    stage_to_camera[0, scan_idx] = 1.0 / encoder_frame_pitch_um
+    stage_to_camera[0, other_idx] = s0_other
+    stage_to_camera[1, other_idx] = p_row[:2]
+    stage_to_camera[2, other_idx] = p_col[:2]
+    if abs(float(np.linalg.det(stage_to_camera))) < 1e-12:
+        return None
+    camera_to_stage = np.linalg.inv(stage_to_camera)
+
+    xtx_inv_f = np.linalg.pinv(x_other.T @ x_other)
+    dtd_inv = np.linalg.pinv(design.T @ design)
+    var_f = float(np.sum(res_f**2)) / max(1, n_blocks - 2)
+    var_r = float(np.sum(res_r_yes**2)) / max(1, n_blocks - 5)
+    var_c = float(np.sum(res_c_yes**2)) / max(1, n_blocks - 5)
+    row_se = np.sqrt(np.maximum(np.diag(dtd_inv)[2:] * var_r, 0.0))
+    col_se = np.sqrt(np.maximum(np.diag(dtd_inv)[2:] * var_c, 0.0))
+
+    cov_s = _pinned_cov_s(other_idx, (xtx_inv_f * var_f, dtd_inv[:2, :2] * var_r, dtd_inv[:2, :2] * var_c))
+    se_m, _, _ = _propagate_uncertainty(camera_to_stage, cov_s, scan_axis=scan_axis)
+
+    res_no_um = np.column_stack([res_f, res_r_no, res_c_no]) @ camera_to_stage.T
+    res_yes_um = np.column_stack([res_f, res_r_yes, res_c_yes]) @ camera_to_stage.T
+    grid, interp_err, corner_max = _sample_keystone_grid(
+        sensor_shape_yx, (center_r, center_c), (scale_r, scale_c), p_row[2:], p_col[2:], grid_size
+    )
+    return KeystoneModel(
+        center_yx_px=(center_r, center_c),
+        scale_yx_px=(scale_r, scale_c),
+        sensor_shape_yx=sensor_shape_yx,
+        row_coeffs_px=p_row[2:],
+        col_coeffs_px=p_col[2:],
+        row_coeffs_se_px=row_se,
+        col_coeffs_se_px=col_se,
+        joint_sensor_to_stage=camera_to_stage[:, 1:3],
+        joint_sensor_to_stage_se=se_m[:, 1:3],
+        blocks_used=n_blocks,
+        rms_without_keystone_px=(float(np.sqrt(np.mean(res_r_no**2))), float(np.sqrt(np.mean(res_c_no**2)))),
+        rms_with_keystone_px=(float(np.sqrt(np.mean(res_r_yes**2))), float(np.sqrt(np.mean(res_c_yes**2)))),
+        rms_without_keystone_um=float(np.sqrt(np.mean(np.sum(res_no_um**2, axis=1)))),
+        rms_with_keystone_um=float(np.sqrt(np.mean(np.sum(res_yes_um**2, axis=1)))),
+        corner_max_displacement_px=corner_max,
+        grid_shape_yx=(grid_size, grid_size),
+        grid_spacing_yx_px=(
+            float(sensor_shape_yx[0]) / max(grid_size - 1, 1),
+            float(sensor_shape_yx[1]) / max(grid_size - 1, 1),
+        ),
+        grid_max_interpolation_error_px=interp_err,
+        displacement_grid_yx_px=grid,
+    )
+
+
 def describe(camera_to_stage: np.ndarray, *, scan_axis: str = "x") -> dict[str, Any]:
     """Read the instrument's geometry off a ``camera_to_stage`` matrix.
 
@@ -671,6 +876,7 @@ class CameraCalibration:
 
     solution: Solution
     pairs: list[dict[str, Any]]
+    keystone: KeystoneModel | None = None
     sensor_shape_yx: tuple[int, int] = (0, 0)
     sensor_offset_yx: tuple[int, int] = (0, 0)
     strip_labels: tuple[str, ...] = ()
@@ -722,6 +928,29 @@ def _repair_inconsistent_pairs(
                 pairs[idx] = repaired
             else:
                 pairs[idx]["excluded"] = True
+
+
+def _keystone_from_pairs(
+    pairs: Sequence[Mapping[str, Any]],
+    *,
+    sensor_shape_yx: tuple[int, int],
+    encoder_frame_pitch_um: float,
+    scan_axis: str,
+) -> KeystoneModel | None:
+    active = [pair for pair in pairs if not pair.get("excluded")]
+    blk_stage = [pair["stage_shift_um"] for pair in active for _ in pair["block_shifts"]]
+    blk_centers = [entry["center"][1:3] for pair in active for entry in pair["block_shifts"]]
+    blk_shifts = [entry["shift"] for pair in active for entry in pair["block_shifts"]]
+    if not blk_shifts:
+        return None
+    return solve_keystone(
+        np.stack(blk_stage),
+        np.stack(blk_centers),
+        np.stack(blk_shifts),
+        sensor_shape_yx=sensor_shape_yx,
+        encoder_frame_pitch_um=encoder_frame_pitch_um,
+        scan_axis=scan_axis,
+    )
 
 
 def calibrate_camera(
@@ -817,9 +1046,22 @@ def calibrate_camera(
         res_cam = pair["camera_shift"] + solution.stage_to_camera @ pair["stage_shift_um"]
         pair["residual_camera"], pair["residual_um"] = res_cam, solution.camera_to_stage @ res_cam
 
+    pitch_for_keystone = (
+        encoder_frame_pitch_um
+        if encoder_frame_pitch_um is not None
+        else float(solution.camera_to_stage[STAGE_AXES.index(scan_axis), 0])
+    )
+    keystone = _keystone_from_pairs(
+        pairs,
+        sensor_shape_yx=inferred_sensor,
+        encoder_frame_pitch_um=pitch_for_keystone,
+        scan_axis=scan_axis,
+    )
+
     return CameraCalibration(
         solution,
         pairs,
+        keystone=keystone,
         sensor_shape_yx=inferred_sensor,
         sensor_offset_yx=sensor_offset_yx,
         strip_labels=tuple(volume.label for volume in volumes),

@@ -14,6 +14,7 @@ from vxl.instrument.stage_camera import (
     phase_correlation,
     register_volumes,
     solve,
+    solve_keystone,
 )
 
 SHEET_ANGLE_DEG = 40.0
@@ -325,3 +326,91 @@ def test_describe_maps_all_three_stage_axes_uniquely_when_sheet_angle_below_45_d
         "sensor_row": {"stage_axis": "y", "sign": -1},
         "sensor_column": {"stage_axis": "z", "sign": 1},
     }
+
+
+def test_solve_keystone_recovers_quadratic_sensor_displacement_and_grid_error_bound() -> None:
+    rng = np.random.default_rng(seed=42)
+    sensor_shape = (1600, 4608)
+    center_r, center_c = sensor_shape[0] / 2.0, sensor_shape[1] / 2.0
+    true_m = np.array([[0.5, 0.07, 0.0], [0.0, 0.0, -0.175], [0.0, 0.165, 0.0]])
+    true_s = np.linalg.inv(true_m)
+    true_row_k = np.array([12.0, -4.5, 2.0])  # [u^2, u*v, v^2] in px
+    true_col_k = np.array([-3.0, 14.0, -6.5])
+
+    def quad(r: np.ndarray, c: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        u = (r - center_r) / center_r
+        v = (c - center_c) / center_c
+        basis = np.column_stack([u**2, u * v, v**2])
+        return basis @ true_row_k, basis @ true_col_k
+
+    # Generate 96 synthetic block observations across 4 pairs with distinct Y/Z shifts.
+    pair_moves = [
+        np.array([0.0, 220.0, 0.0]),
+        np.array([0.0, 0.0, 90.0]),
+        np.array([100.0, 0.0, 0.0]),
+        np.array([0.0, -220.0, 90.0]),
+    ]
+    stage_list, centers_list, shifts_list = [], [], []
+    for move in pair_moves:
+        ra = rng.uniform(150.0, sensor_shape[0] - 150.0, size=24)
+        ca = rng.uniform(300.0, sensor_shape[1] - 300.0, size=24)
+        ideal_shift = -true_s @ move
+        # Fixed-point iteration for observed shift satisfying (cam_b + d(b)) - (cam_a + d(a)) = ideal_shift.
+        dr_a, dc_a = quad(ra, ca)
+        rb, cb = ra + ideal_shift[1], ca + ideal_shift[2]
+        for _ in range(8):
+            dr_b, dc_b = quad(rb, cb)
+            rb = ra + ideal_shift[1] - (dr_b - dr_a)
+            cb = ca + ideal_shift[2] - (dc_b - dc_a)
+        df = np.full_like(ra, ideal_shift[0])
+        noise = rng.normal(scale=0.05, size=(24, 3))
+        stage_list.append(np.repeat(move[None, :], 24, axis=0))
+        centers_list.append(np.column_stack([ra, ca]))
+        shifts_list.append(np.column_stack([df, rb - ra, cb - ca]) + noise)
+
+    # Inject one stray outlier corner block to verify MAD trimming protects the fit.
+    shifts_all = np.vstack(shifts_list)
+    shifts_all[0, 1] += 25.0
+
+    keystone = solve_keystone(
+        np.vstack(stage_list),
+        np.vstack(centers_list),
+        shifts_all,
+        sensor_shape_yx=sensor_shape,
+        encoder_frame_pitch_um=0.5,
+        scan_axis="x",
+    )
+
+    assert keystone is not None
+    assert keystone.blocks_used == 95
+    assert keystone.row_coeffs_px == pytest.approx(true_row_k, abs=0.2)
+    assert keystone.col_coeffs_px == pytest.approx(true_col_k, abs=0.2)
+    assert keystone.joint_sensor_to_stage == pytest.approx(true_m[:, 1:3], abs=5e-4)
+    assert keystone.rms_with_keystone_px[0] < 0.1 * keystone.rms_without_keystone_px[0]
+    assert keystone.rms_with_keystone_px[1] < 0.1 * keystone.rms_without_keystone_px[1]
+    assert keystone.grid_shape_yx == (17, 17)
+    # Verify bilinear interpolation of displacement_grid stays within stated error bound at random points.
+    grid = keystone.displacement_grid_yx_px
+    sp_r, sp_c = keystone.grid_spacing_yx_px
+    test_r = rng.uniform(0.0, sensor_shape[0] - 1.0, size=50)
+    test_c = rng.uniform(0.0, sensor_shape[1] - 1.0, size=50)
+    exact_dr, exact_dc = quad(test_r, test_c)
+    ir = np.minimum(15, (test_r / sp_r).astype(int))
+    ic = np.minimum(15, (test_c / sp_c).astype(int))
+    fr = test_r / sp_r - ir
+    fc = test_c / sp_c - ic
+    interp = (
+        (1 - fr)[:, None] * (1 - fc)[:, None] * grid[ir, ic]
+        + (1 - fr)[:, None] * fc[:, None] * grid[ir, ic + 1]
+        + fr[:, None] * (1 - fc)[:, None] * grid[ir + 1, ic]
+        + fr[:, None] * fc[:, None] * grid[ir + 1, ic + 1]
+    )
+    # Fitted coefficients have small estimation noise; compare grid bilinear interp against fitted quadratic.
+    u_t = (test_r - center_r) / center_r
+    v_t = (test_c - center_c) / center_c
+    basis_t = np.column_stack([u_t**2, u_t * v_t, v_t**2])
+    fit_dr = basis_t @ keystone.row_coeffs_px
+    fit_dc = basis_t @ keystone.col_coeffs_px
+    assert float(np.abs(interp[:, 0] - fit_dr).max()) <= keystone.grid_max_interpolation_error_px + 1e-9
+    assert float(np.abs(interp[:, 1] - fit_dc).max()) <= keystone.grid_max_interpolation_error_px + 1e-9
+    assert np.allclose(np.column_stack([exact_dr, exact_dc]), interp, atol=0.3)
