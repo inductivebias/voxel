@@ -828,3 +828,48 @@ def test_resample_command_auto_uses_calibrated_optics_keystone_offset_and_honors
     )
     rec_nors = json.loads((out_nors / "green.ome.zarr" / RESAMPLE_RECORD).read_text())
     assert rec_nors["row_timing"]["line_time_s"] == 0.0
+
+
+def test_calibrated_reverse_serpentine_pass_places_c1_origin_at_low_end_and_reverse_projection(tmp_path: Path) -> None:
+    """A reverse pass (direction=-1, X: 1006 -> 1000) anchors C1 origin at the low end and 2D track in reverse."""
+    pass_dir = _make_pass(
+        tmp_path / "rev_pass",
+        channels={"cam_a": "green"},
+        scan_axis="x",
+        scan_direction=-1,
+    )
+    with np.load(pass_dir / "scan_events.npz") as ev:
+        ev_dict = dict(ev)
+    # Reverse encoder trace from 1006.0 down to 1000.0 over the pass's 6 planes (spacing = 1.0 um).
+    t_enc = ev_dict["encoder_t_s"]
+    ev_dict["encoder_um"] = np.linspace(1006.0, 1000.0, t_enc.size)
+    np.savez(pass_dir / "scan_events.npz", **ev_dict)
+
+    scan_path = pass_dir / "scan.json"
+    scan = json.loads(scan_path.read_text(encoding="utf-8"))
+    s2s_a = [[0.2, 0.0], [0.0, 0.4], [0.35, 0.0]]
+    scan["stage_position_um"] = {"x": 1006.0, "y": 50.0, "z": 20.0}
+    scan["line_scan"] = {"axis": "x", "start": 1000.0, "end": 1006.0}
+    scan["optics"] = {
+        "cam_a": {
+            "calibration_id": "stage-camera-20261231-230112",
+            "calibration_sha256": "abc123",
+            "sensor_to_stage": s2s_a,
+        }
+    }
+    scan_path.write_text(json.dumps(scan), encoding="utf-8")
+    _write_acquisition_record(pass_dir, json.dumps({"image_id": _S1_IMAGE_ID}), channel="green")
+
+    out_rev = tmp_path / "out_rev"
+    status, _, stderr = _run_cli(pass_dir, "-o", str(out_rev), "--frame", "stage")
+    assert (status, stderr) == (0, "")
+    rec = json.loads((out_rev / "green.ome.zarr" / RESAMPLE_RECORD).read_text())
+    origin_z = rec["output_grid"]["origin_um"][0]
+    # Low end is ~1000.0 (minus Tilted-sheet first_plane margin), NOT ~1006.0!
+    assert 997.0 <= origin_z <= 1001.0
+    track = json.loads((out_rev / "green.2d.ome.zarr" / TFORM_TRACK_RECORD).read_text())
+    p2u = np.asarray(track["position"]["pixel_to_um"])
+    assert p2u.shape == (3, 3)
+    # Column step along C1 planes is negative (-plane_spacing = -2.0) starting from the high end (~1006 um).
+    assert p2u[0, 1] == pytest.approx(-2.0)
+    assert 1005.0 <= p2u[0, 2] <= 1008.0

@@ -331,6 +331,25 @@ class CalibratedGeometry:
     offset_origin_um: np.ndarray | None = None
     keystone: KeystoneSpec | None = None
 
+    def p0_stage_um(self) -> np.ndarray:
+        """Physical stage `(x, y, z)` position (um) of stored pixel `(0, 0)` at TTL 0."""
+        b_r, b_c = max(1, int(self.binning_yx[0])), max(1, int(self.binning_yx[1]))
+        r_off, c_off = self.roi_offset_yx
+        p0_sensor = np.array([r_off + 0.5 * (b_r - 1), c_off + 0.5 * (b_c - 1)], dtype=np.float64)
+        offset_um = (
+            np.zeros(3, dtype=np.float64)
+            if self.offset_origin_um is None
+            else np.asarray(self.offset_origin_um, dtype=np.float64)
+        )
+        return (
+            np.asarray(self.stage_start_um, dtype=np.float64) + offset_um + np.asarray(self.sensor_to_stage) @ p0_sensor
+        )
+
+    def low_scan_origin_um(self, n_planes: int, plane_spacing: float, scan_direction: Literal[1, -1]) -> float:
+        """Low-end stage coordinate along `scan_axis` for stored pixel `(0, 0)` across a forward or reverse sweep."""
+        z_ttl0 = float(self.p0_stage_um()[("x", "y", "z").index(self.scan_axis)])
+        return z_ttl0 if scan_direction == 1 else z_ttl0 - n_planes * plane_spacing
+
 
 @dataclass(frozen=True)
 class OutputMapping:
@@ -561,16 +580,10 @@ def calibrated_stage_frame_mapping(
     out_rows = math.ceil(u_max - u_min - _EXTENT_TOLERANCE) + 1
     out_cols = math.ceil(v_max - v_min - _EXTENT_TOLERANCE) + 1
 
-    r_off, c_off = calibration.roi_offset_yx
-    p0_sensor = np.array([r_off + 0.5 * (b_r - 1), c_off + 0.5 * (b_c - 1)], dtype=np.float64)
-    offset_um = (
-        np.zeros(3, dtype=np.float64)
-        if calibration.offset_origin_um is None
-        else np.asarray(calibration.offset_origin_um, dtype=np.float64)
-    )
-    p0_stage = np.asarray(calibration.stage_start_um, dtype=np.float64) + offset_um + a_mat @ p0_sensor
+    p0_stage = calibration.p0_stage_um()
+    low_z = calibration.low_scan_origin_um(n_planes, plane_spacing, scan_direction)
     origin = Vec3D(
-        z=float(p0_stage[scan_idx] + sign * (first + 0.5) * plane_spacing),
+        z=float(low_z + (first + 0.5) * plane_spacing),
         y=float(p0_stage[u_idx] + u_min * du),
         x=float(p0_stage[v_idx] + v_min * dv),
     )
@@ -1486,6 +1499,10 @@ def _resolve_source_geometry(
     calibration: CalibratedGeometry | None,
     sheet_angle_deg: float | None,
     sheet_axis: Literal["x", "y"],
+    *,
+    n_planes: int = 0,
+    plane_spacing: float = 1.0,
+    scan_direction: Literal[1, -1] = 1,
 ) -> SourceGeometry:
     geometry = SourceGeometry.read(meta)
     if calibration is not None and sheet_angle_deg is None:
@@ -1493,10 +1510,15 @@ def _resolve_source_geometry(
         b_r, b_c = max(1, int(calibration.binning_yx[0])), max(1, int(calibration.binning_yx[1]))
         b_mat = a_mat * np.array([[float(b_r), float(b_c)]], dtype=np.float64)
         scan_idx = ("x", "y", "z").index(calibration.scan_axis)
+        other = [idx for idx in range(3) if idx != scan_idx]
+        u_idx = other[0] if abs(b_mat[other[0], 0]) >= abs(b_mat[other[1], 0]) else other[1]
+        v_idx = other[1] if u_idx == other[0] else other[0]
+        p0_stage = calibration.p0_stage_um()
+        low_z = calibration.low_scan_origin_um(n_planes, plane_spacing, scan_direction)
         row_step, col_step = float(np.linalg.norm(b_mat[:, 0])), float(np.linalg.norm(b_mat[:, 1]))
         return SourceGeometry(
             UVec3D(z=geometry.voxel_size.z, y=row_step, x=col_step),
-            geometry.origin,
+            Vec3D(z=low_z, y=float(p0_stage[u_idx]), x=float(p0_stage[v_idx])),
             float(b_mat[scan_idx, 1] / max(col_step, 1e-12)),
             float(b_mat[scan_idx, 0] / max(row_step, 1e-12)),
         )
@@ -1567,7 +1589,15 @@ def resample_dataset(  # noqa: C901
     n_frames = timing.frame_start_s.size
     if n_frames > shape.z:
         raise ValueError(f"Timing lists {n_frames} frames but {source} holds {shape.z}")
-    geometry = _resolve_source_geometry(meta, calibration, sheet_angle_deg, sheet_axis)
+    geometry = _resolve_source_geometry(
+        meta,
+        calibration,
+        sheet_angle_deg,
+        sheet_axis,
+        n_planes=model.n_planes,
+        plane_spacing=plane_spacing,
+        scan_direction=scan_direction,
+    )
     calibrated_stage_axes: tuple[str, str, str] | None = None
     anchor_geometry = geometry
     if scan_direction == -1:

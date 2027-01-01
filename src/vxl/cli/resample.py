@@ -416,27 +416,26 @@ def _stored_roi_and_binning(acquired: AcquiredImage | None) -> tuple[tuple[int, 
     return roi_offset, (bin_r, bin_c)
 
 
-def _calibrated_geometry(
-    scan: FreeRunPass,
-    camera_id: str,
-    acquired: AcquiredImage | None,
+def parse_calibrated_optics(
+    optics: Mapping[str, Any] | None,
     *,
-    use_calibration: bool,
-    apply_keystone: bool,
+    scan_axis: str,
+    stage_position_um: Mapping[str, float] | None,
+    start_along_scan: float | None,
+    roi_offset_yx: tuple[int, int] = (0, 0),
+    binning_yx: tuple[int, int] = (1, 1),
+    use_calibration: bool = True,
+    apply_keystone: bool = True,
 ) -> tuple[CalibratedGeometry | None, dict[str, Any]]:
-    """Build ``CalibratedGeometry`` and provenance metadata from ``scan.json -> optics.<camera_id>``."""
+    """Build ``CalibratedGeometry`` and provenance metadata from an ``optics.<camera_id>`` mapping."""
     provenance: dict[str, Any] = {
         "geometry_source": "manual",
         "calibration_id": None,
         "calibration_sha256": None,
         "keystone_applied": False,
     }
-    if not use_calibration or scan.scan_axis not in ("x", "y", "z"):
+    if not use_calibration or scan_axis not in ("x", "y", "z") or not isinstance(optics, Mapping):
         return None, provenance
-    optics = scan.optics.get(camera_id)
-    if not isinstance(optics, Mapping):
-        return None, provenance
-
     raw_s2s = optics.get("sensor_to_stage")
     if not (
         isinstance(raw_s2s, Sequence)
@@ -445,23 +444,18 @@ def _calibrated_geometry(
     ):
         return None, provenance
     sensor_to_stage = np.array([[float(r[0]), float(r[1])] for r in raw_s2s], dtype=np.float64)
-
     raw_off = optics.get("offset_origin_um")
     offset_origin = (
         np.array([float(v) for v in raw_off], dtype=np.float64)
         if isinstance(raw_off, Sequence) and len(raw_off) == 3 and all(isinstance(v, int | float) for v in raw_off)
         else None
     )
-
     keystone_spec: KeystoneSpec | None = None
     raw_ks = optics.get("keystone") if apply_keystone else None
     if isinstance(raw_ks, Mapping):
         with suppress(KeyError, TypeError, ValueError):
-            c_yx = raw_ks["center_yx_px"]
-            s_yx = raw_ks["scale_yx_px"]
-            r_c = raw_ks["row_coeffs_px"]
-            c_c = raw_ks["col_coeffs_px"]
-            j_mat = raw_ks["joint_sensor_to_stage"]
+            c_yx, s_yx = raw_ks["center_yx_px"], raw_ks["scale_yx_px"]
+            r_c, c_c, j_mat = raw_ks["row_coeffs_px"], raw_ks["col_coeffs_px"], raw_ks["joint_sensor_to_stage"]
             keystone_spec = KeystoneSpec(
                 center_yx_px=(float(c_yx[0]), float(c_yx[1])),
                 scale_yx_px=(float(s_yx[0]), float(s_yx[1])),
@@ -469,21 +463,15 @@ def _calibrated_geometry(
                 col_coeffs_px=(float(c_c[0]), float(c_c[1]), float(c_c[2])),
             )
             joint_s2s = np.array([[float(r[0]), float(r[1])] for r in j_mat], dtype=np.float64)
-            # Keep the sensor centre (where keystone = 0) anchored at the affine-calibrated stage position so
-            # inter-camera offset_origin_um / offset_center_um remains exact when switching to joint_sensor_to_stage.
             center_shift = (sensor_to_stage - joint_s2s) @ np.array(keystone_spec.center_yx_px, dtype=np.float64)
             offset_origin = center_shift if offset_origin is None else offset_origin + center_shift
             sensor_to_stage = joint_s2s
 
-    stage_pos = dict(scan.stage_position_um or {})
-    scan_axis: Literal["x", "y", "z"] = "x" if scan.scan_axis == "x" else "y" if scan.scan_axis == "y" else "z"
-    if scan.ttl0_encoder_um is not None:
-        stage_pos[scan_axis] = scan.ttl0_encoder_um
-    elif scan.line_scan_start_um is not None:
-        stage_pos[scan_axis] = scan.line_scan_start_um
+    stage_pos = dict(stage_position_um or {})
+    axis_lit: Literal["x", "y", "z"] = "x" if scan_axis == "x" else "y" if scan_axis == "y" else "z"
+    if start_along_scan is not None:
+        stage_pos[axis_lit] = start_along_scan
     stage_start = np.array([float(stage_pos.get(axis, 0.0)) for axis in ("x", "y", "z")], dtype=np.float64)
-    roi_offset_yx, binning_yx = _stored_roi_and_binning(acquired)
-
     provenance = {
         "geometry_source": "calibrated",
         "calibration_id": optics.get("calibration_id"),
@@ -493,7 +481,7 @@ def _calibrated_geometry(
     return (
         CalibratedGeometry(
             sensor_to_stage=sensor_to_stage,
-            scan_axis=scan_axis,
+            scan_axis=axis_lit,
             stage_start_um=stage_start,
             binning_yx=binning_yx,
             roi_offset_yx=roi_offset_yx,
@@ -504,20 +492,44 @@ def _calibrated_geometry(
     )
 
 
-def _write_picture_records(
+def _calibrated_geometry(
+    scan: FreeRunPass,
+    camera_id: str,
+    acquired: AcquiredImage | None,
+    *,
+    use_calibration: bool,
+    apply_keystone: bool,
+) -> tuple[CalibratedGeometry | None, dict[str, Any]]:
+    roi_offset_yx, binning_yx = _stored_roi_and_binning(acquired)
+    start_along = scan.ttl0_encoder_um if scan.ttl0_encoder_um is not None else scan.line_scan_start_um
+    raw_optics = scan.optics.get(camera_id)
+    return parse_calibrated_optics(
+        raw_optics if isinstance(raw_optics, Mapping) else None,
+        scan_axis=scan.scan_axis,
+        stage_position_um=scan.stage_position_um,
+        start_along_scan=start_along,
+        roi_offset_yx=roi_offset_yx,
+        binning_yx=binning_yx,
+        use_calibration=use_calibration,
+        apply_keystone=apply_keystone,
+    )
+
+
+def write_picture_records(
     pictures: Sequence[Projection | None],
     *,
     c1: Path,
     frame: OutputFrame,
     scan_direction: Literal[1, -1] | None,
     image_id: str,
-    acquired: AcquiredImage | None,
+    acquisition_id: str | None = None,
+    image_axes_to_stage: Mapping[str, str] | None = None,
     stage_axes: tuple[str, str, str] | None = None,
 ) -> None:
     """Write ``tform/voxel/tform_track.json`` inside each generated 2D picture dataset."""
     axes_to_stage = (
-        acquired.image_axes_to_stage
-        if acquired is not None and acquired.image_axes_to_stage is not None
+        dict(image_axes_to_stage)
+        if image_axes_to_stage is not None
         else ({"z": stage_axes[0], "y": stage_axes[1], "x": stage_axes[2]} if stage_axes is not None else None)
     )
     for picture in pictures:
@@ -525,7 +537,7 @@ def _write_picture_records(
             continue
         staged = Path(picture.target)
         record = mean_projection_record(
-            acquisition_id=None if acquired is None else acquired.acquisition_id,
+            acquisition_id=acquisition_id,
             image_id=image_id,
             record=_relative(c1 / RESAMPLE_RECORD, (c1.parent / staged.name / TFORM_TRACK_RECORD).parent),
             mean_along=picture.dropped_axis,
@@ -719,13 +731,14 @@ def _resample_camera(run: _Run, camera_id: str, acquired: AcquiredImage | None, 
         row_timing_source=camera.calibration_source,
         cval=run.cval,
     )
-    _write_picture_records(
+    write_picture_records(
         (result.image_2d, result.overview),
         c1=placed,
         frame=result.mapping.frame,
         scan_direction=scan.scan_direction,
         image_id=image_id,
-        acquired=acquired,
+        acquisition_id=None if acquired is None else acquired.acquisition_id,
+        image_axes_to_stage=None if acquired is None else acquired.image_axes_to_stage,
         stage_axes=result.stage_axes,
     )
     for name in (outputs.c1,):
