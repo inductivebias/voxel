@@ -78,6 +78,17 @@
         />
         Rolling-shutter compensation
       </label>
+      <label
+        class="flex h-ui-sm items-center gap-2 text-sm whitespace-nowrap text-fg"
+        title="Apply the accepted calibration's quadratic sensor-plane keystone correction during stage-frame resampling"
+      >
+        <Checkbox
+          value={output.apply_keystone}
+          disabled={disabled || !output.live_resample || !output.deskew}
+          onChange={(apply_keystone) => reportError(instrument.updateOutput({ apply_keystone }))}
+        />
+        Keystone correction
+      </label>
     </div>
 
     {#if calibratedCameras.length > 0}
@@ -85,7 +96,7 @@
         <span class="font-medium text-accent-fg">Calibrated geometry active</span> for
         {#each calibratedCameras as entry, idx (entry.id)}
           {@const features = [
-            entry.cal?.keystone ? 'keystone' : null,
+            entry.cal?.keystone ? (output.apply_keystone ? 'keystone' : 'keystone off') : null,
             entry.cal?.offset_origin_um ? 'offset' : null
           ].filter(Boolean)}
           {#if idx > 0},
