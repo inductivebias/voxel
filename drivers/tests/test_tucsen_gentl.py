@@ -16,9 +16,12 @@ W, H = 8, 4
 class FakeGenTL:
     """In-memory fake GenTL producer matching the subset of C calls used by TucsenGenTLCamera."""
 
-    def __init__(self, *, cameras: int = 1, serial: bytes = b"RBSI-TEST") -> None:
+    def __init__(
+        self, *, cameras: int = 1, serial: bytes = b"RBSI-TEST", model: bytes = b"Libra 5514 Pro-100G"
+    ) -> None:
         self.cameras = cameras
         self.serial = serial
+        self.model = model
         self.calls: list[str] = []
         self.regs: dict[int, bytes] = {
             tucsen_gentl._REG_WIDTH_MAX: struct.pack(">I", W),
@@ -90,9 +93,10 @@ class FakeGenTL:
         sz_ptr._obj.value = len(buf.value) + 1
         return self._ok("IFGetDeviceID")
 
-    def IFGetDeviceInfo(self, _iface, _dev_id, _cmd, _dtype, buf, sz_ptr) -> int:  # noqa: N802
-        buf.value = self.serial
-        sz_ptr._obj.value = len(self.serial) + 1
+    def IFGetDeviceInfo(self, _iface, _dev_id, cmd, _dtype, buf, sz_ptr) -> int:  # noqa: N802
+        value = self.model if cmd.value == tucsen_gentl._DEVICE_INFO_MODEL else self.serial
+        buf.value = value
+        sz_ptr._obj.value = len(value) + 1
         return self._ok("IFGetDeviceInfo")
 
     def IFOpenDevice(self, _iface, _dev_id, _access, dev_ptr) -> int:  # noqa: N802
@@ -187,6 +191,9 @@ def test_properties_and_grab(gentl: FakeGenTL, monkeypatch: pytest.MonkeyPatch) 
     cam = TucsenGenTLCamera("camera", buffer_count=2)
     try:
         assert (cam.sensor_size_px.x, cam.sensor_size_px.y) == (W, H)
+        assert cam.serial == "RBSI-TEST"
+        assert cam.model == "Libra 5514 Pro-100G"
+        assert cam.sensor_readout.sensor_mode == "Dynamic"
         assert cam.pixel_format == "MONO16"
         assert cam.exposure_time_ms == pytest.approx(10.0)
         cam.exposure_time_ms = 25.0
