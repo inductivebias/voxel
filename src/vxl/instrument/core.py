@@ -62,6 +62,7 @@ from vxl.preview import PreviewLayer, PreviewSourceEmission, PreviewViewport, pr
 from vxl.preview.protocol import PreviewFrame, StagePosition
 from vxl.system import Remote, System, remote_store_fingerprint
 
+from .c1_live_preview import C1LivePreviewMonitor, emit_final_c1_preview
 from .config import (
     AcquisitionTask,
     Bounds,
@@ -3919,6 +3920,18 @@ class Instrument:
                         outputs=outs,
                         dtype_str=dtype_str,
                     )
+                loop = asyncio.get_running_loop()
+                await emit_final_c1_preview(
+                    pass_dir=pass_dir,
+                    plans={ch_id: plan for ch_id, (_, plan, _, _, _) in direct_resample_out.items()},
+                    planes_written={
+                        ch_id: res.planes_written for ch_id, (_, _, res, _, _) in direct_resample_out.items()
+                    },
+                    batch_z=self._store.value.output.batch_z,
+                    emit_frame=lambda ch_id, plane: self._schedule_output_preview(
+                        ch_id, plane, stream_id="direct-gpu-c1", loop=loop
+                    ),
+                )
         elif not self._is_stage_camera_strip(volume):
             await self._maybe_live_resample(manifest, subpath, planned, channel_ids)
 
@@ -4270,11 +4283,11 @@ class Instrument:
 
         # Validate every channel before any writer starts opening a dataset.
         kwargs_by_channel = {ch_id: stack_kwargs(ch_id) for ch_id in channels}
-        suppress_raw_preview = bool(
-            frames is not None
-            and settings.live_resample
-            and not live_resample_plans
-            and not self._is_stage_camera_strip(volume)
+        # Suppress camera-subprocess preview during live resampling: offline resampling emits C1 planes
+        # during post-pass resampling, and Straight-to-GPU resampling is displayed by the decoupled
+        # on-disk C1 live preview monitor so GPU capture/resampling never competes with preview encoding.
+        suppress_camera_preview = bool(
+            frames is not None and settings.live_resample and not self._is_stage_camera_strip(volume)
         )
         opened = await _gather_hardware(
             *(
@@ -4286,7 +4299,7 @@ class Instrument:
                     magnification=self._hal.topology.detection[self._channel_config(ch_id).detection].magnification,
                     settings=settings,
                     live_resample=None if live_resample_plans is None else live_resample_plans.get(ch_id),
-                    emit_preview=not suppress_raw_preview,
+                    emit_preview=not suppress_camera_preview,
                     **kwargs_by_channel[ch_id],
                 )
                 for ch_id, ch in channels.items()
@@ -4933,71 +4946,74 @@ class Instrument:
         await recorder.mark_motion()
         progress.moving = True
         await axis.start_continuous_scan(planned.end)
-        trace_cursor = 0
-        try:
-            trace_cursor = await self._await_free_run_pass(
-                cameras,
-                axis,
-                planned,
-                manifest,
-                stop_on_drop=scan.stop_on_frame_drop,
-                recorder=recorder if live_resample_plans else None,
-            )
-        except Exception as capture_error:
-            await _disable_lasers_and_halt(self._all_lasers(), axis, halt=True)
+        async with self._c1_live_preview_session(manifest, subpath, cameras, live_resample_plans):
+            trace_cursor = 0
             try:
-                recording, numbers, _, _ = await self._end_free_run(cameras, axis, recorder, progress)
-                outputs = await self._free_run_outputs(volume, planned, free, recording, numbers, camera_channels)
-                report = {"error": _error_text(capture_error), "prepared": prepared, "pacing": pacing}
-                await self._write_free_run(manifest, subpath, outputs, report, name="scan_failure.json")
-            except Exception:
-                logger.exception("Could not save free-run scan failure diagnostics; teardown retries cleanup")
-            raise
+                trace_cursor = await self._await_free_run_pass(
+                    cameras,
+                    axis,
+                    planned,
+                    manifest,
+                    stop_on_drop=scan.stop_on_frame_drop,
+                    recorder=recorder if live_resample_plans else None,
+                )
+            except Exception as capture_error:
+                await _disable_lasers_and_halt(self._all_lasers(), axis, halt=True)
+                try:
+                    recording, numbers, _, _ = await self._end_free_run(cameras, axis, recorder, progress)
+                    outputs = await self._free_run_outputs(volume, planned, free, recording, numbers, camera_channels)
+                    report = {"error": _error_text(capture_error), "prepared": prepared, "pacing": pacing}
+                    await self._write_free_run(manifest, subpath, outputs, report, name="scan_failure.json")
+                except Exception:
+                    logger.exception("Could not save free-run scan failure diagnostics; teardown retries cleanup")
+                raise
 
-        recording, numbers, rest_warnings, stop_errors = await self._end_free_run(cameras, axis, recorder, progress)
-        outputs = await self._free_run_outputs(volume, planned, free, recording, numbers, camera_channels)
-        if stop_errors:
-            report = {"error": "; ".join(map(_error_text, stop_errors)), "prepared": prepared, "pacing": pacing}
-            await self._write_free_run(manifest, subpath, outputs, report, name="scan_failure.json")
-            raise stop_errors[0]
-        final, final_error = await self._finish_scan_axis(axis, planned, progress)
-        record = {
-            "task": volume.task,
-            "profile": volume.profile,
-            "axis": getattr(self._hal.topology.stage, volume.scan.axis if volume.scan else "z"),
-            "stage_position_um": stage_position,
-            "line_scan": volume.scan.model_dump() if volume.scan else None,
-            "optics": {cam_id: self._camera_optics_metadata(cam_id) for cam_id in camera_ids},
-            "darkfield": (
-                darkfield.volume_meta(volume_index, volume.profile, list(channels)) if darkfield is not None else None
-            ),
-            "plan": {
-                "window": planned.window,
-                "start": planned.start,
-                "end": planned.end,
-                "speed": planned.speed,
-                "ttl_division": free.ttl_division.model_dump(),
-                "n_planes": free.n_planes,
-                "max_frames": free.max_frames,
-                "warnings": list(free.warnings),
-            },
-            "scan_info": info.model_dump(),
-            "pacing": pacing,
-            "prepared": prepared,
-            "final": final,
-        }
-        await self._write_free_run(manifest, subpath, outputs, record, name="scan.json")
-        if live_resample_plans:
-            await self._finish_direct_gpu_resample(
-                cameras,
-                camera_ids,
-                camera_channels,
-                recording,
-                trace_cursor,
-                outputs,
-                live_resample_plans,
-                direct_resample_out,
-            )
+            recording, numbers, rest_warnings, stop_errors = await self._end_free_run(cameras, axis, recorder, progress)
+            outputs = await self._free_run_outputs(volume, planned, free, recording, numbers, camera_channels)
+            if stop_errors:
+                report = {"error": "; ".join(map(_error_text, stop_errors)), "prepared": prepared, "pacing": pacing}
+                await self._write_free_run(manifest, subpath, outputs, report, name="scan_failure.json")
+                raise stop_errors[0]
+            final, final_error = await self._finish_scan_axis(axis, planned, progress)
+            record = {
+                "task": volume.task,
+                "profile": volume.profile,
+                "axis": getattr(self._hal.topology.stage, volume.scan.axis if volume.scan else "z"),
+                "stage_position_um": stage_position,
+                "line_scan": volume.scan.model_dump() if volume.scan else None,
+                "optics": {cam_id: self._camera_optics_metadata(cam_id) for cam_id in camera_ids},
+                "darkfield": (
+                    darkfield.volume_meta(volume_index, volume.profile, list(channels))
+                    if darkfield is not None
+                    else None
+                ),
+                "plan": {
+                    "window": planned.window,
+                    "start": planned.start,
+                    "end": planned.end,
+                    "speed": planned.speed,
+                    "ttl_division": free.ttl_division.model_dump(),
+                    "n_planes": free.n_planes,
+                    "max_frames": free.max_frames,
+                    "warnings": list(free.warnings),
+                },
+                "scan_info": info.model_dump(),
+                "pacing": pacing,
+                "prepared": prepared,
+                "final": final,
+            }
+            await self._write_free_run(manifest, subpath, outputs, record, name="scan.json")
+            if live_resample_plans:
+                await self._finish_direct_gpu_resample(
+                    cameras,
+                    camera_ids,
+                    camera_channels,
+                    recording,
+                    trace_cursor,
+                    outputs,
+                    live_resample_plans,
+                    direct_resample_out,
+                )
         await self._update_acquisition(
             manifest, frames_captured=min((len(numbers[cid].numbers) for cid in camera_ids), default=0)
         )
@@ -5009,6 +5025,42 @@ class Instrument:
         if warnings:
             logger.warning("Free-run pass completed with warnings: %s", "; ".join(warnings))
         return warnings
+
+    @asynccontextmanager
+    async def _c1_live_preview_session(
+        self,
+        manifest: AcquisitionManifest,
+        subpath: PurePosixPath,
+        cameras: Mapping[str, CameraHandle],
+        live_resample_plans: Mapping[str, LiveResamplePlan] | None,
+    ) -> AsyncIterator[None]:
+        """Run the decoupled on-disk C1 preview monitor across a local Straight-to-GPU pass."""
+        monitor: C1LivePreviewMonitor | None = None
+        if live_resample_plans and isinstance(
+            pass_dir := self._system.resolve_storage(manifest.storage, subpath).target, Path
+        ):
+            cam_by_ch = {
+                ch_id: cameras[self._channel_config(ch_id).detection]
+                for ch_id in live_resample_plans
+                if self._channel_config(ch_id).detection in cameras
+            }
+            if len(cam_by_ch) == len(live_resample_plans):
+                loop = asyncio.get_running_loop()
+                monitor = C1LivePreviewMonitor(
+                    pass_dir=pass_dir,
+                    plans=live_resample_plans,
+                    cameras=cam_by_ch,
+                    batch_z=self._store.value.output.batch_z,
+                    emit_frame=lambda ch_id, plane: self._schedule_output_preview(
+                        ch_id, plane, stream_id="direct-gpu-c1", loop=loop
+                    ),
+                )
+                monitor.start()
+        try:
+            yield
+        finally:
+            if monitor is not None:
+                await monitor.stop()
 
     async def _finish_direct_gpu_resample(
         self,

@@ -819,6 +819,10 @@ class CameraController(DeviceController["Camera"]):
 
         if live_resample is not None:
             loop = asyncio.get_running_loop()
+
+            def _forward_plane(lease: FrameLease, idx: int) -> None:
+                self._on_live_resample_plane(loop, lease, idx)
+
             try:
                 self._live_resample = await self._run_sync(
                     lambda: LiveResamplePipeline(
@@ -828,7 +832,7 @@ class CameraController(DeviceController["Camera"]):
                         writer=self._writer,  # type: ignore[arg-type]
                         writer_config=cfg,
                         ram_budget_bytes=self.ram_budget_bytes,
-                        on_plane=lambda lease, idx: self._on_live_resample_plane(loop, lease, idx),
+                        on_plane=_forward_plane if emit_preview else None,
                     )
                 )
             except BaseException:
