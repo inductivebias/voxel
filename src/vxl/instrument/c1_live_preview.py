@@ -208,14 +208,17 @@ def advance_playback_cursor(
     cursor_x: float | None,
     dt_s: float,
     batch_z: int,
+    playback_speed_um_s: float | None = None,
     target_hz: float = DEFAULT_TARGET_HZ,
 ) -> tuple[float, dict[str, int]] | None:
-    """Advance a smooth playback cursor through the common flushed window at real scan speed.
+    """Advance a smooth playback cursor through the common flushed window using buffer-level pacing.
 
     - Starts at the beginning of the first flushed batch (bounded to at most one batch behind the
       frontier ``x_end``) so playback immediately streams smoothly through all flushed planes.
-    - Advances by ``planned_speed * dt_s`` each tick, gently accelerating if more than one batch
-      of flushed runway builds up so display latency stays bounded at ~1 batch behind the stage.
+    - Uses ``playback_speed_um_s`` (the measured frontier arrival velocity from the slowest active
+      camera) when provided, falling back to ``planned_speed``, and smoothly modulates speed around
+      a ``0.75 * batch`` cushion: gently slowing as runway dips low so playback doesn't burst and
+      stall between shard flushes, and accelerating if runway grows beyond one batch.
     - Returns ``None`` when no common flushed planes exist or the cursor has already reached
       ``x_end`` while waiting for the next shard to flush.
     """
@@ -230,7 +233,8 @@ def advance_playback_cursor(
     use_physical = _uses_physical_coords(plans)
     ds = min(float(plan.plane_spacing) for plan in plans.values()) if use_physical else 1.0
     batch_span = max(ds, float(max(1, batch_z)) * ds)
-    speed = max(float(plan.planned_speed) for plan in plans.values()) if use_physical else 0.0
+    planned_speed = max(float(plan.planned_speed) for plan in plans.values()) if use_physical else 0.0
+    base_speed = playback_speed_um_s if (playback_speed_um_s is not None and playback_speed_um_s > 0) else planned_speed
     step_dt = max(0.0, min(float(dt_s), 0.25))
 
     if cursor_x is None:
@@ -241,9 +245,10 @@ def advance_playback_cursor(
     if remaining <= _EPS_UM:
         return None
 
-    nominal_step = speed * step_dt if speed > 0 else max(1.0, batch_span / max(1.0, target_hz))
-    catchup_factor = max(1.0, remaining / batch_span)
-    step = min(remaining, nominal_step * catchup_factor)
+    nominal_step = base_speed * step_dt if base_speed > 0 else max(1.0, batch_span / max(1.0, target_hz))
+    target_buffer = max(ds, 0.75 * batch_span)
+    pace_scale = max(0.25, min(2.5, remaining / target_buffer))
+    step = min(remaining, nominal_step * pace_scale)
     if step <= _EPS_UM:
         return None
 
@@ -382,8 +387,12 @@ class C1LivePreviewMonitor:
             else None
         )
         self._flushed: dict[str, int] = dict.fromkeys(self._plans, 0)
+        self._started_t = time.monotonic()
         self._last_metrics_t = float("-inf")
         self._last_tick_t: float | None = None
+        self._last_x_end: float | None = None
+        self._last_x_end_t = self._started_t
+        self._measured_speed: float | None = None
         self._cursor_x: float | None = None
         self._last_iz: dict[str, int] | None = None
         self._at_frontier = True
@@ -395,6 +404,8 @@ class C1LivePreviewMonitor:
 
     def start(self) -> None:
         if self._task is None and self._plans:
+            self._started_t = time.monotonic()
+            self._last_x_end_t = self._started_t
             self._task = asyncio.create_task(self._run(), name="c1-live-preview-monitor")
 
     async def stop(self) -> None:
@@ -426,7 +437,34 @@ class C1LivePreviewMonitor:
             )
         self._flushed = updated
         self._last_metrics_t = time.monotonic()
+        self._update_measured_speed(self._last_metrics_t)
         return True
+
+    def _update_measured_speed(self, now: float) -> None:
+        """Track the slowest active camera's actual on-disk flush velocity via an EMA."""
+        span = common_flushed_range(self._plans, self._flushed)
+        if span is None:
+            return
+        x_start, x_end, _ = span
+        planned = max((float(plan.planned_speed) for plan in self._plans.values()), default=0.0)
+        lo = 0.05 * planned if planned > 0 else 1.0
+        hi = 2.0 * planned if planned > 0 else 1e6
+        if self._last_x_end is None:
+            dx = abs(x_end - x_start)
+            dt_f = max(0.05, now - self._started_t)
+            if dx > _EPS_UM:
+                self._measured_speed = max(lo, min(hi, dx / dt_f))
+            self._last_x_end = x_end
+            self._last_x_end_t = now
+            return
+        dx = abs(x_end - self._last_x_end)
+        if dx <= _EPS_UM:
+            return
+        dt_f = max(0.05, now - self._last_x_end_t)
+        inst = max(lo, min(hi, dx / dt_f))
+        self._measured_speed = inst if self._measured_speed is None else (0.6 * self._measured_speed + 0.4 * inst)
+        self._last_x_end = x_end
+        self._last_x_end_t = now
 
     async def step(self, *, dt_s: float | None = None, force_metrics_refresh: bool = False) -> bool:
         """Run one playback tick; returns True if a synchronized multi-channel preview set was emitted."""
@@ -450,6 +488,7 @@ class C1LivePreviewMonitor:
             cursor_x=self._cursor_x,
             dt_s=elapsed,
             batch_z=self._batch_z,
+            playback_speed_um_s=self._measured_speed,
             target_hz=self._target_hz,
         )
         if selected is None:
