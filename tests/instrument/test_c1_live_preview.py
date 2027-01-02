@@ -1,8 +1,9 @@
-"""Tests for decoupled on-disk C1 live preview synchronization and reading."""
+"""Tests for decoupled on-disk C1 live preview synchronization and 24 Hz playback."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -22,6 +23,7 @@ from ome_zarr_writer.writer import BatchMetrics, Timing
 from vxl.devices.camera.live_resample import LiveResamplePlan
 from vxl.instrument.c1_live_preview import (
     C1LivePreviewMonitor,
+    advance_playback_cursor,
     emit_final_c1_preview,
     flushed_plane_count,
     plane_stage_x_um,
@@ -40,6 +42,7 @@ def _make_plan(
     c1_shape: tuple[int, int, int] = (512, 32, 64),
     c1_origin: tuple[float, float, float] | None = (1000.0, 0.0, 0.0),
     plane_spacing: float = 1.0,
+    planned_speed: float = 166.7,
     direction: int = 1,
     reverse_pass: bool = False,
     source_z_um: float = 1000.0,
@@ -55,7 +58,7 @@ def _make_plan(
         first_boundary=source_z_um,
         plane_spacing=plane_spacing,
         direction=1 if direction >= 0 else -1,
-        planned_speed=100.0,
+        planned_speed=planned_speed,
         exposure_s=0.001,
         reverse_pass=reverse_pass,
         source_z_um=source_z_um,
@@ -215,6 +218,63 @@ def test_select_common_planes_uncalibrated_fallback() -> None:
     assert select_common_planes({"ch1": plan_1, "ch2": plan_2}, {"ch1": 192, "ch2": 64}, last_stage_x=63.0) is None
 
 
+def test_advance_playback_cursor_streams_smoothly_through_flushed_batches() -> None:
+    # Forward pass: 166.7 um/s at 24 Hz (~6.95 um per frame) across a 128-plane flushed batch.
+    plan_1 = _make_plan(c1_shape=(1000, 32, 64), c1_origin=(135043.7, 0.0, 0.0), planned_speed=166.7)
+    plan_2 = _make_plan(c1_shape=(1000, 32, 64), c1_origin=(135045.2, 0.0, 0.0), planned_speed=166.7)
+    plans = {"ch1": plan_1, "ch2": plan_2}
+    dt = 1.0 / 24.0
+
+    cursor: float | None = None
+    xs: list[float] = []
+    for _ in range(30):
+        step = advance_playback_cursor(plans, {"ch1": 384, "ch2": 128}, cursor_x=cursor, dt_s=dt, batch_z=128)
+        if step is None:
+            break
+        cursor, iz = step
+        xs.append(cursor)
+        assert abs(plane_stage_x_um(plan_1, iz["ch1"]) - plane_stage_x_um(plan_2, iz["ch2"])) <= 0.51
+
+    # Should produce ~19 smooth frames across the 126 um batch (not 1 jump!), strictly increasing.
+    assert 15 <= len(xs) <= 22
+    assert all(b > a for a, b in pairwise(xs))
+    # Once caught up to the end of batch 0, returns None until ch2 flushes batch 1.
+    assert advance_playback_cursor(plans, {"ch1": 384, "ch2": 128}, cursor_x=cursor, dt_s=dt, batch_z=128) is None
+
+    # Reverse pass streams smoothly downward too.
+    rplan_1 = _make_plan(
+        c1_shape=(1000, 32, 64),
+        c1_origin=(135043.7, 0.0, 0.0),
+        planned_speed=166.7,
+        direction=-1,
+        reverse_pass=True,
+        source_z_um=135000.0,
+        n_planes=1000,
+    )
+    rplan_2 = _make_plan(
+        c1_shape=(1000, 32, 64),
+        c1_origin=(135045.2, 0.0, 0.0),
+        planned_speed=166.7,
+        direction=-1,
+        reverse_pass=True,
+        source_z_um=135000.0,
+        n_planes=1000,
+    )
+    rcursor: float | None = None
+    rxs: list[float] = []
+    for _ in range(30):
+        rstep = advance_playback_cursor(
+            {"ch1": rplan_1, "ch2": rplan_2}, {"ch1": 256, "ch2": 128}, cursor_x=rcursor, dt_s=dt, batch_z=128
+        )
+        if rstep is None:
+            break
+        rcursor, riz = rstep
+        rxs.append(rcursor)
+        assert abs(plane_stage_x_um(rplan_1, riz["ch1"]) - plane_stage_x_um(rplan_2, riz["ch2"])) <= 0.51
+    assert 15 <= len(rxs) <= 22
+    assert all(b < a for a, b in pairwise(rxs))
+
+
 class _FakeProps:
     def __init__(self, metrics_fn: Any) -> None:
         self._metrics_fn = metrics_fn
@@ -263,7 +323,7 @@ def _write_test_c1_zarr(
 
 
 @pytest.mark.asyncio
-async def test_monitor_reads_synchronized_on_disk_c1_planes_and_handles_errors(tmp_path: Path) -> None:
+async def test_monitor_streams_synchronized_on_disk_c1_planes_at_24hz(tmp_path: Path) -> None:
     batch_z = _write_test_c1_zarr(
         tmp_path / "ch1.ome.zarr",
         shape=(192, 32, 64),
@@ -278,8 +338,8 @@ async def test_monitor_reads_synchronized_on_disk_c1_planes_and_handles_errors(t
     )
     assert batch_z == batch_z_2
 
-    plan_1 = _make_plan(c1_shape=(192, 32, 64), c1_origin=(1000.0, 0.0, 0.0), n_planes=192)
-    plan_2 = _make_plan(c1_shape=(192, 32, 128), c1_origin=(1002.0, 0.0, 0.0), n_planes=192)
+    plan_1 = _make_plan(c1_shape=(192, 32, 64), c1_origin=(1000.0, 0.0, 0.0), planned_speed=160.0, n_planes=192)
+    plan_2 = _make_plan(c1_shape=(192, 32, 128), c1_origin=(1002.0, 0.0, 0.0), planned_speed=160.0, n_planes=192)
 
     state = {"m1": [_metric_dict(0, expected=batch_z, collected=batch_z, flushed=True)], "m2": []}
     emitted: list[tuple[str, int, tuple[int, int]]] = []
@@ -296,29 +356,36 @@ async def test_monitor_reads_synchronized_on_disk_c1_planes_and_handles_errors(t
         },
         batch_z=batch_z,
         emit_frame=_emit,
+        target_hz=24.0,
         target_width=64,  # Allows ch2 (width 128 -> L1 width 64) to read pyramid L1!
     )
 
-    # ch2 not flushed yet -> nothing emitted.
-    assert await monitor.step() is False
-    assert emitted == []
+    try:
+        # ch2 not flushed yet -> nothing emitted.
+        assert await monitor.step(dt_s=1.0 / 24.0) is False
+        assert emitted == []
 
-    # ch1 races ahead to 3 batches while ch2 finishes batch 0.
-    state["m1"] = [_metric_dict(i, expected=batch_z, collected=batch_z, flushed=True) for i in range(3)]
-    state["m2"] = [_metric_dict(0, expected=batch_z, collected=batch_z, flushed=True)]
-    assert await monitor.step() is True
-    assert len(emitted) == 2
-    by_ch = {ch: (val, shape) for ch, val, shape in emitted}
-    expected_x = 1002 + batch_z - 1
-    # ch2 flushed x = 1002..expected_x, so ch1 pulls back from batch 2 to match expected_x!
-    assert by_ch["ch1"] == (expected_x, (32, 64))
-    # ch2 used L1 (width 64 >= target_width 64) so iz_l1 = (batch_z - 1) // 2.
-    assert by_ch["ch2"][1] == (16, 64)
-    assert abs(by_ch["ch2"][0] - expected_x) <= 1
-
-    # Polling again with no new ch2 batch is a no-op.
-    assert await monitor.step() is False
-    assert len(emitted) == 2
+        # ch1 races ahead to 3 batches while ch2 finishes batch 0 -> monitor plays smoothly through batch 0!
+        state["m1"] = [_metric_dict(i, expected=batch_z, collected=batch_z, flushed=True) for i in range(3)]
+        state["m2"] = [_metric_dict(0, expected=batch_z, collected=batch_z, flushed=True)]
+        frames_emitted = 0
+        for _ in range(20):
+            if await monitor.step(dt_s=1.0 / 24.0):
+                frames_emitted += 1
+        assert frames_emitted >= 8  # Smooth multi-frame playback through batch 0, NOT a single 1 Hz jump!
+        assert len(emitted) == 2 * frames_emitted
+        # Every paired dual-channel emission matches in physical stage_x_um (within L1 1-plane rounding).
+        for i in range(0, len(emitted), 2):
+            ch_a, val_a, shape_a = emitted[i]
+            ch_b, val_b, shape_b = emitted[i + 1]
+            pair = {ch_a: (val_a, shape_a), ch_b: (val_b, shape_b)}
+            assert pair["ch1"][1] == (32, 64)
+            assert pair["ch2"][1] == (16, 64)
+            assert abs(pair["ch1"][0] - pair["ch2"][0]) <= 1
+        # Caught up to the end of batch 0 (1002 + batch_z - 1), next tick holds without emitting.
+        assert await monitor.step(dt_s=1.0 / 24.0) is False
+    finally:
+        await monitor.stop()
 
     # Transient RPC error from a camera never raises out of step().
     def _boom() -> Any:
@@ -331,7 +398,10 @@ async def test_monitor_reads_synchronized_on_disk_c1_planes_and_handles_errors(t
         batch_z=batch_z,
         emit_frame=_emit,
     )
-    assert await failing_monitor.step() is False
+    try:
+        assert await failing_monitor.step(dt_s=1.0 / 24.0) is False
+    finally:
+        await failing_monitor.stop()
 
     # emit_final_c1_preview emits the final synchronized end-of-strip plane across both channels.
     final_emitted: list[tuple[str, int]] = []
