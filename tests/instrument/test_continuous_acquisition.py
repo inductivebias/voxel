@@ -2064,7 +2064,9 @@ async def test_live_resample_writes_raw_l0_s1_when_sensor_stream_not_kept(
     await asyncio.wait_for(instrument.wait_acquisition(), timeout=30)
 
     assert len(captured_settings) == 1
-    assert captured_emit_preview == [False], "raw preview must be suppressed whenever live_resample is active"
+    assert captured_emit_preview == [True], (
+        "raw sensor stream preview stays active by default when display_resample_during_acquisition is off"
+    )
     s1_settings = captured_settings[0]
     if keep_sensor_stream:
         assert s1_settings.max_level == ScaleLevel.L3
@@ -2354,12 +2356,14 @@ def test_free_run_tracker_read_live_delta_matches_final_recording() -> None:
     assert trace_um == final.encoder_position[: len(trace_um)]
 
 
+@pytest.mark.parametrize("display_resample", [False, True])
 @pytest.mark.parametrize("scan_options", [{"axis": "x", "free_run": {}}], indirect=True)
 async def test_direct_gpu_resample_streams_c1_without_writing_s1(
     opened_instrument: Instrument,
     records: SQLiteRecords,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    display_resample: bool,
 ) -> None:
     """End-to-end Straight-to-GPU acquisition streams C1 directly without creating sensor-stream/ or post-pass."""
     if not gpu_resample_available():
@@ -2370,6 +2374,7 @@ async def test_direct_gpu_resample_streams_c1_without_writing_s1(
         WriterPatch(
             live_resample=True,
             direct_gpu_resample=True,
+            display_resample_during_acquisition=display_resample,
             keep_sensor_stream=False,
             use_gpu=True,
             deskew=True,
@@ -2383,11 +2388,37 @@ async def test_direct_gpu_resample_streams_c1_without_writing_s1(
 
     monkeypatch.setattr(instrument, "_finalize_live_resample", _forbid_post_pass)
 
+    # Verify display toggle: default False streams live raw sensor preview; True uses decoupled on-disk C1.
+    captured_emit_preview: list[bool] = []
+    cam = instrument._hal.cameras["camera_1"]
+    orig_open_stack = cam.open_stack
+
+    async def _recording_open_stack(*args: Any, **kwargs: Any) -> Any:
+        captured_emit_preview.append(bool(kwargs.get("emit_preview", True)))
+        return await orig_open_stack(*args, **kwargs)
+
+    monkeypatch.setattr(cam, "open_stack", _recording_open_stack)
+
+    decoupled_previews: list[tuple[str, str, tuple[int, ...]]] = []
+    orig_schedule_preview = instrument._schedule_output_preview
+
+    def _recording_schedule_preview(ch_id: str, frame: Any, *, stream_id: str, loop: Any = None) -> None:
+        decoupled_previews.append((ch_id, stream_id, tuple(frame.shape)))
+        orig_schedule_preview(ch_id, frame, stream_id=stream_id, loop=loop)
+
+    monkeypatch.setattr(instrument, "_schedule_output_preview", _recording_schedule_preview)
+
     started = await instrument.start_acquisition(AcquisitionRequest(storage=STORAGE))
     await asyncio.wait_for(instrument.wait_acquisition(), timeout=30)
 
     manifest = await records.acquisitions.get(started.id)
     assert manifest.status is AcquisitionStatus.COMPLETED, f"failed: {manifest.failure}"
+    if display_resample:
+        assert captured_emit_preview == [False]
+        assert any(ch == "gfp" and sid == "direct-gpu-c1" for ch, sid, _ in decoupled_previews)
+    else:
+        assert captured_emit_preview == [True]
+        assert decoupled_previews == []
 
     volume = tmp_path / "data/run/volumes/000001/single_gfp"
     assert not (volume / "sensor-stream").exists(), "S1 sensor-stream must never be written in Straight-to-GPU mode"

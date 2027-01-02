@@ -516,6 +516,7 @@ class WriterPatch(Patch):
     compensate_rolling_shutter: bool | None = None
     apply_keystone: bool | None = None
     direct_gpu_resample: bool | None = None
+    display_resample_during_acquisition: bool | None = None
     downscale_type: DownscaleType | None = None
     target_shard_gb: Annotated[float, Field(gt=0)] | None = None
 
