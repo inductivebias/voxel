@@ -227,7 +227,7 @@ def test_advance_playback_cursor_streams_smoothly_through_flushed_batches() -> N
 
     cursor: float | None = None
     xs: list[float] = []
-    for _ in range(30):
+    for _ in range(80):
         step = advance_playback_cursor(plans, {"ch1": 384, "ch2": 128}, cursor_x=cursor, dt_s=dt, batch_z=128)
         if step is None:
             break
@@ -235,8 +235,8 @@ def test_advance_playback_cursor_streams_smoothly_through_flushed_batches() -> N
         xs.append(cursor)
         assert abs(plane_stage_x_um(plan_1, iz["ch1"]) - plane_stage_x_um(plan_2, iz["ch2"])) <= 0.51
 
-    # Should produce ~19 smooth frames across the 126 um batch (not 1 jump!), strictly increasing.
-    assert 15 <= len(xs) <= 22
+    # Buffer-level pacing smoothly stretches as runway gets low (no burst+freeze), strictly increasing.
+    assert len(xs) >= 20
     assert all(b > a for a, b in pairwise(xs))
     # Once caught up to the end of batch 0, returns None until ch2 flushes batch 1.
     assert advance_playback_cursor(plans, {"ch1": 384, "ch2": 128}, cursor_x=cursor, dt_s=dt, batch_z=128) is None
@@ -262,7 +262,7 @@ def test_advance_playback_cursor_streams_smoothly_through_flushed_batches() -> N
     )
     rcursor: float | None = None
     rxs: list[float] = []
-    for _ in range(30):
+    for _ in range(80):
         rstep = advance_playback_cursor(
             {"ch1": rplan_1, "ch2": rplan_2}, {"ch1": 256, "ch2": 128}, cursor_x=rcursor, dt_s=dt, batch_z=128
         )
@@ -271,8 +271,27 @@ def test_advance_playback_cursor_streams_smoothly_through_flushed_batches() -> N
         rcursor, riz = rstep
         rxs.append(rcursor)
         assert abs(plane_stage_x_um(rplan_1, riz["ch1"]) - plane_stage_x_um(rplan_2, riz["ch2"])) <= 0.51
-    assert 15 <= len(rxs) <= 22
+    assert len(rxs) >= 20
     assert all(b < a for a, b in pairwise(rxs))
+
+    # Measured slower flush speed (e.g. 68 um/s vs 166.7 um/s planned) paces smoothly across batch arrivals
+    # with zero stalls between 64-plane batches arriving every 0.94 s.
+    slow_plans = {
+        "ch1": _make_plan(c1_shape=(512, 32, 64), c1_origin=(1000.0, 0.0, 0.0), planned_speed=166.7),
+        "ch2": _make_plan(c1_shape=(512, 32, 64), c1_origin=(1001.5, 0.0, 0.0), planned_speed=166.7),
+    }
+    scursor: float | None = None
+    emitted_count = 0
+    for batch_k in range(1, 6):
+        flushed = {"ch1": batch_k * 64, "ch2": batch_k * 64}
+        for _ in range(22):  # ~0.92 s of 24 Hz ticks per batch
+            sstep = advance_playback_cursor(
+                slow_plans, flushed, cursor_x=scursor, dt_s=dt, batch_z=64, playback_speed_um_s=68.0
+            )
+            assert sstep is not None, "PLL buffer pacing must not run dry and stall between steady batches"
+            scursor, _ = sstep
+            emitted_count += 1
+    assert emitted_count == 5 * 22
 
 
 class _FakeProps:
@@ -369,7 +388,7 @@ async def test_monitor_streams_synchronized_on_disk_c1_planes_at_24hz(tmp_path: 
         state["m1"] = [_metric_dict(i, expected=batch_z, collected=batch_z, flushed=True) for i in range(3)]
         state["m2"] = [_metric_dict(0, expected=batch_z, collected=batch_z, flushed=True)]
         frames_emitted = 0
-        for _ in range(20):
+        for _ in range(40):
             if await monitor.step(dt_s=1.0 / 24.0):
                 frames_emitted += 1
         assert frames_emitted >= 8  # Smooth multi-frame playback through batch 0, NOT a single 1 Hz jump!
@@ -383,6 +402,9 @@ async def test_monitor_streams_synchronized_on_disk_c1_planes_at_24hz(tmp_path: 
             assert pair["ch2"][1] == (16, 64)
             assert abs(pair["ch1"][0] - pair["ch2"][0]) <= 1
         # Caught up to the end of batch 0 (1002 + batch_z - 1), next tick holds without emitting.
+        for _ in range(40):
+            if not await monitor.step(dt_s=1.0 / 24.0):
+                break
         assert await monitor.step(dt_s=1.0 / 24.0) is False
     finally:
         await monitor.stop()
