@@ -944,11 +944,13 @@ class Kinetix(Camera):
         with self._lock:
             if value not in self._scan_directions:
                 raise ValueError(f"unknown scan direction {value!r}; options: {list(self._scan_directions)}")
-            self._scan_direction = self._scan_directions[value]
+            target = self._scan_directions[value]
             if not self._running:
-                self._device.set_scan_direction(self._scan_direction)
+                self._device.set_scan_direction(target)
+                self._scan_direction = target
                 self._timing_queried = False
             else:
+                self._scan_direction = target
                 self._restart_needed = True
 
     @numeric_int(options=lambda self: list(self._binning_options))
