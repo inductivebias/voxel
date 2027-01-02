@@ -25,7 +25,7 @@ from ome_zarr_writer.resample import (
     shear_xz_from_angle,
 )
 from vxl_records import new_image_id
-from vxl_records.tform import RESAMPLE_RECORD, SOURCE_ACQUISITION_RECORD
+from vxl_records.tform import CALIBRATION_RECORD, RESAMPLE_RECORD, SOURCE_ACQUISITION_RECORD
 from vxl_records.tform.acquisition import acquisition_record_copy, stored_array
 from vxl_records.tform.resample import resample_record
 
@@ -208,6 +208,7 @@ def write_direct_resample_records(
     result: LiveResampleResult,
     outputs: FreeRunOutputs,
     dtype_str: str,
+    calibration_record: Mapping[str, Any] | None = None,
 ) -> None:
     """Write ``*.coverage.npz``, ``*.resample.json``, and C1/2D ``tform/voxel/`` records after direct-GPU capture."""
     c1_dir = pass_dir / f"{channel_id}.ome.zarr"
@@ -332,6 +333,8 @@ def write_direct_resample_records(
             beside={**beside, **located},
         )
         write_whole(c1_dir / RESAMPLE_RECORD, f"{json.dumps(record, indent=2)}\n")
+        if calibration_record is not None:
+            write_whole(c1_dir / CALIBRATION_RECORD, f"{json.dumps(calibration_record, indent=2)}\n")
         if acq_dict is not None:
             source_record = acquisition_record_copy(
                 acq_dict,

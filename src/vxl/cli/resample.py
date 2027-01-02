@@ -38,8 +38,15 @@ from ome_zarr_writer.resample import (
 )
 from ome_zarr_writer.sizing import RingSizingError
 from vxl_records import new_image_id
-from vxl_records.tform import ACQUISITION_RECORD, RESAMPLE_RECORD, SOURCE_ACQUISITION_RECORD, TFORM_TRACK_RECORD
+from vxl_records.tform import (
+    ACQUISITION_RECORD,
+    CALIBRATION_RECORD,
+    RESAMPLE_RECORD,
+    SOURCE_ACQUISITION_RECORD,
+    TFORM_TRACK_RECORD,
+)
 from vxl_records.tform.acquisition import acquisition_record_copy, stored_array
+from vxl_records.tform.calibration import calibration_record_from_optics
 from vxl_records.tform.resample import resample_record
 from vxl_records.tform.tform_track import mean_projection_record
 from vxlib.schema import check_identifier
@@ -388,6 +395,21 @@ def _write_c1_record(
             stored=stored_array((shape.z, shape.y, shape.x), (voxel.z, voxel.y, voxel.x)),
         )
         write_whole(Path(result.target) / SOURCE_ACQUISITION_RECORD, f"{json.dumps(source_record, indent=2)}\n")
+    source_cal = source / CALIBRATION_RECORD
+    if source_cal.is_file():
+        write_whole(Path(result.target) / CALIBRATION_RECORD, source_cal.read_text(encoding="utf-8"))
+    elif (
+        isinstance(cam_id := beside.get("camera_id"), str)
+        and (
+            cal_rec := calibration_record_from_optics(
+                cam_id,
+                scan.optics.get(cam_id) if isinstance(scan.optics, Mapping) else None,
+                software=software_version(),
+            )
+        )
+        is not None
+    ):
+        write_whole(Path(result.target) / CALIBRATION_RECORD, f"{json.dumps(cal_rec, indent=2)}\n")
 
 
 def _stored_roi_and_binning(acquired: AcquiredImage | None) -> tuple[tuple[int, int], tuple[int, int]]:
