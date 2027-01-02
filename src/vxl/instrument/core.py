@@ -36,6 +36,7 @@ from vxl_records import (
     resolve_subject,
 )
 from vxl_records.models.acquisition import LineScan
+from vxl_records.tform.calibration import calibration_record_from_optics
 from vxlib.asyncio import settle
 from vxlib.history import Change, HistoryState, UndoHistory
 from vxlib.lifecycle import Teardown  # noqa: TC002 — runtime annotation alias
@@ -43,6 +44,7 @@ from vxlib.reactivity import Cell, Computed, Derived, Emitter, ReactiveQuery, Re
 from vxlib.schema import FrozenModel
 
 from rigup import DeviceHandle, DeviceInterface, DeviceProps, PropResults, Result
+from vxl._utils.software import software_version
 from vxl.devices.axes import ContinuousAxisHandle, StepMode, TTLStepperConfig
 from vxl.devices.axes.continuous import ContinuousScanInfo
 from vxl.devices.camera import (
@@ -907,6 +909,30 @@ class Instrument:
                 meta["effective_pixel_size_um"] = theoretical
             meta["pixel_size_source"] = "theoretical"
         return meta
+
+    def _build_calibration_record(self, camera_id: str) -> dict[str, Any] | None:
+        """Build a compact ``tform/voxel/calibration.json`` payload for ``camera_id``, or ``None`` if uncalibrated."""
+        optics_meta = self._camera_optics_metadata(camera_id)
+        if "sensor_to_stage" not in optics_meta:
+            return None
+        source_cal: dict[str, Any] | None = None
+        cal_id = optics_meta.get("calibration_id")
+        expected_sha = optics_meta.get("calibration_sha256")
+        if isinstance(cal_id, str):
+            cal_path = self._stage_camera_dir / f"{cal_id}.json"
+            if cal_path.is_file():
+                with suppress(Exception):
+                    raw = cal_path.read_bytes()
+                    if expected_sha is None or hashlib.sha256(raw).hexdigest() == expected_sha:
+                        parsed = json.loads(raw.decode("utf-8"))
+                        if isinstance(parsed, dict):
+                            source_cal = parsed
+        return calibration_record_from_optics(
+            camera_id,
+            optics_meta,
+            source_calibration=source_cal,
+            software=software_version(),
+        )
 
     def _camera_frame_extent_um(self, camera_id: str, frame_area_um: Any) -> tuple[float, float]:
         """Convert sensor-space ROI ``frame_area_um`` into sample-space ``(width_um, height_um)``."""
@@ -3918,6 +3944,7 @@ class Instrument:
                         result=res,
                         outputs=outs,
                         dtype_str=dtype_str,
+                        calibration_record=self._build_calibration_record(cid),
                     )
                 if self._store.value.output.display_resample_during_acquisition:
                     loop = asyncio.get_running_loop()
@@ -4260,6 +4287,7 @@ class Instrument:
                     ),
                     # Only a free-run pass lists the camera frames that never arrived.
                     dropped_frames_file=EVENTS_FILE if frames is not None else None,
+                    calibration_record=self._build_calibration_record(channel.detection),
                 ),
             }
             if (vyx := voxel_size_by_channel[ch_id]) is not None:

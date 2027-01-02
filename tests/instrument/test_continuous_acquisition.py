@@ -33,7 +33,8 @@ from vxl_records import (
     default_camera_sampling_yz,
 )
 from vxl_records.models.acquisition import YScanRows, ZScanPlanes
-from vxl_records.tform import ACQUISITION_RECORD, SOURCE_ACQUISITION_RECORD
+from vxl_records.tform import ACQUISITION_RECORD, CALIBRATION_RECORD, SOURCE_ACQUISITION_RECORD
+from vxl_records.tform.calibration import calibration_record_from_optics
 from vxlib.dtype import Dtype
 from vxlib.vector import UIVec3D, UVec3D, Vec3D
 
@@ -2454,6 +2455,11 @@ def test_direct_resample_reverse_plan_and_picture_tform_records(tmp_path: Path) 
     (pass_dir / "scan_events.npz").write_bytes(b"")
     (pass_dir / "gfp.ome.zarr").mkdir()
 
+    optics_meta: dict[str, Any] = {
+        "calibration_id": "stage-camera-20261231-230112",
+        "calibration_sha256": "abc123",
+        "sensor_to_stage": [[0.2, 0.0], [0.0, 0.4], [0.35, 0.0]],
+    }
     plan = build_live_resample_plan(
         pass_dir=pass_dir,
         channel_id="gfp",
@@ -2461,11 +2467,7 @@ def test_direct_resample_reverse_plan_and_picture_tform_records(tmp_path: Path) 
         raw_voxel_yx=(0.2, 0.2),
         roi_offset_yx=(0, 0),
         binning_yx=(1, 1),
-        optics_meta={
-            "calibration_id": "stage-camera-20261231-230112",
-            "calibration_sha256": "abc123",
-            "sensor_to_stage": [[0.2, 0.0], [0.0, 0.4], [0.35, 0.0]],
-        },
+        optics_meta=optics_meta,
         stage_position_um={"x": 1006.0, "y": 50.0, "z": 20.0},
         scan_axis="x",
         first_boundary=1006.0,
@@ -2537,6 +2539,11 @@ def test_direct_resample_reverse_plan_and_picture_tform_records(tmp_path: Path) 
         warnings=[],
         errors=[],
     )
+    cal_rec = calibration_record_from_optics(
+        "camera_1",
+        optics_meta,
+        software={"name": "voxel", "version": "0.1.0", "commit": "test", "dirty": False},
+    )
     write_direct_resample_records(
         pass_dir=pass_dir,
         channel_id="gfp",
@@ -2545,7 +2552,13 @@ def test_direct_resample_reverse_plan_and_picture_tform_records(tmp_path: Path) 
         result=res,
         outputs=outputs,
         dtype_str="uint16",
+        calibration_record=cal_rec,
     )
+    written_cal = json.loads((pass_dir / "gfp.ome.zarr" / CALIBRATION_RECORD).read_text())
+    assert written_cal["kind"] == "stage_camera_calibration"
+    assert written_cal["calibration_id"] == optics_meta["calibration_id"]
+    assert written_cal["sensor_to_stage"] == optics_meta["sensor_to_stage"]
+    assert "block_shifts" not in json.dumps(written_cal)
     track_2d = json.loads((pass_dir / "gfp.2d.ome.zarr/tform/voxel/tform_track.json").read_text())
     track_ov = json.loads((pass_dir / "gfp.overview.ome.zarr/tform/voxel/tform_track.json").read_text())
     p2u = np.asarray(track_2d["position"]["pixel_to_um"])
