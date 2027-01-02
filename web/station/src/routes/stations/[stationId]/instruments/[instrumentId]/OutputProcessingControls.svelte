@@ -100,6 +100,18 @@
         />
         Keystone correction
       </label>
+      <label
+        class="flex h-ui-sm items-center gap-2 text-sm whitespace-nowrap text-fg"
+        title="Display resampled C1 planes during acquisition instead of the real-time raw sensor stream"
+      >
+        <Checkbox
+          value={output.display_resample_during_acquisition}
+          disabled={disabled || !output.live_resample}
+          onChange={(display_resample_during_acquisition) =>
+            reportError(instrument.updateOutput({ display_resample_during_acquisition }))}
+        />
+        Display resample during acquisition
+      </label>
     </div>
 
     {#if calibratedCameras.length > 0}

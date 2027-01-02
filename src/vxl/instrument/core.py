@@ -3919,18 +3919,19 @@ class Instrument:
                         outputs=outs,
                         dtype_str=dtype_str,
                     )
-                loop = asyncio.get_running_loop()
-                await emit_final_c1_preview(
-                    pass_dir=pass_dir,
-                    plans={ch_id: plan for ch_id, (_, plan, _, _, _) in direct_resample_out.items()},
-                    planes_written={
-                        ch_id: res.planes_written for ch_id, (_, _, res, _, _) in direct_resample_out.items()
-                    },
-                    batch_z=self._store.value.output.batch_z,
-                    emit_frame=lambda ch_id, plane: self._schedule_output_preview(
-                        ch_id, plane, stream_id="direct-gpu-c1", loop=loop
-                    ),
-                )
+                if self._store.value.output.display_resample_during_acquisition:
+                    loop = asyncio.get_running_loop()
+                    await emit_final_c1_preview(
+                        pass_dir=pass_dir,
+                        plans={ch_id: plan for ch_id, (_, plan, _, _, _) in direct_resample_out.items()},
+                        planes_written={
+                            ch_id: res.planes_written for ch_id, (_, _, res, _, _) in direct_resample_out.items()
+                        },
+                        batch_z=self._store.value.output.batch_z,
+                        emit_frame=lambda ch_id, plane: self._schedule_output_preview(
+                            ch_id, plane, stream_id="direct-gpu-c1", loop=loop
+                        ),
+                    )
         elif not self._is_stage_camera_strip(volume):
             await self._maybe_live_resample(manifest, subpath, planned, channel_ids)
 
@@ -4037,7 +4038,7 @@ class Instrument:
                 compensate_rolling_shutter=output.compensate_rolling_shutter,
                 use_gpu=output.use_gpu,
                 output_settings=output,
-                on_plane=_on_plane if loop is not None else None,
+                on_plane=_on_plane if (loop is not None and output.display_resample_during_acquisition) else None,
                 stdout=io.StringIO(),
             )
         except BaseException:
@@ -4282,11 +4283,13 @@ class Instrument:
 
         # Validate every channel before any writer starts opening a dataset.
         kwargs_by_channel = {ch_id: stack_kwargs(ch_id) for ch_id in channels}
-        # Suppress camera-subprocess preview during live resampling: offline resampling emits C1 planes
-        # during post-pass resampling, and Straight-to-GPU resampling is displayed by the decoupled
-        # on-disk C1 live preview monitor so GPU capture/resampling never competes with preview encoding.
+        # Suppress raw camera preview during live resampling only when displaying resampled C1 planes
+        # (offline post-pass or decoupled on-disk C1 monitor); otherwise keep the real-time sensor stream.
         suppress_camera_preview = bool(
-            frames is not None and settings.live_resample and not self._is_stage_camera_strip(volume)
+            frames is not None
+            and settings.live_resample
+            and settings.display_resample_during_acquisition
+            and not self._is_stage_camera_strip(volume)
         )
         opened = await _gather_hardware(
             *(
@@ -5067,8 +5070,10 @@ class Instrument:
     ) -> AsyncIterator[None]:
         """Run the decoupled on-disk C1 preview monitor across a local Straight-to-GPU pass."""
         monitor: C1LivePreviewMonitor | None = None
-        if live_resample_plans and isinstance(
-            pass_dir := self._system.resolve_storage(manifest.storage, subpath).target, Path
+        if (
+            live_resample_plans
+            and self._store.value.output.display_resample_during_acquisition
+            and isinstance(pass_dir := self._system.resolve_storage(manifest.storage, subpath).target, Path)
         ):
             cam_by_ch = {
                 ch_id: cameras[self._channel_config(ch_id).detection]
