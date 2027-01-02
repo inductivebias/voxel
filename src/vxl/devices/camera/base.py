@@ -311,6 +311,7 @@ class CameraController(DeviceController["Camera"]):
         self._frame_numbers_reported = True
         self._stack_record: _StackRecord | None = None
         self._emit_preview = True
+        self._last_raw_preview_t = float("-inf")
         self._stop_requested = False
         self._previewer = PreviewGenerator(sink=self._on_preview_frame, uid=device.uid)
         self._writer: OMEZarrWriter | None = None
@@ -724,6 +725,7 @@ class CameraController(DeviceController["Camera"]):
         self._stack_record = None
         self._live_resample = None
         self._emit_preview = emit_preview
+        self._last_raw_preview_t = float("-inf")
         self._previewer.reset_stream()
         self._task = None
         self._task_kind = None
@@ -818,11 +820,6 @@ class CameraController(DeviceController["Camera"]):
         )
 
         if live_resample is not None:
-            loop = asyncio.get_running_loop()
-
-            def _forward_plane(lease: FrameLease, idx: int) -> None:
-                self._on_live_resample_plane(loop, lease, idx)
-
             try:
                 self._live_resample = await self._run_sync(
                     lambda: LiveResamplePipeline(
@@ -832,7 +829,7 @@ class CameraController(DeviceController["Camera"]):
                         writer=self._writer,  # type: ignore[arg-type]
                         writer_config=cfg,
                         ram_budget_bytes=self.ram_budget_bytes,
-                        on_plane=_forward_plane if emit_preview else None,
+                        on_plane=None,
                     )
                 )
             except BaseException:
@@ -1066,19 +1063,6 @@ class CameraController(DeviceController["Camera"]):
         if self._live_resample is not None:
             self._live_resample.stop_accepting_frames()
 
-    def _on_live_resample_plane(self, loop: asyncio.AbstractEventLoop, frame: FrameLease, plane_idx: int) -> None:
-        def _submit() -> None:
-            try:
-                self._previewer.submit_frame(frame, plane_idx, valid_bits=self._valid_bits())
-            except Exception:
-                frame.close()
-                raise
-
-        try:
-            loop.call_soon_threadsafe(_submit)
-        except RuntimeError:
-            frame.close()
-
     @describe(label="Push Resample Timing")
     async def push_resample_timing(
         self,
@@ -1181,6 +1165,11 @@ class CameraController(DeviceController["Camera"]):
                 pipeline.submit_frame(buf, stack_idx, self._frame_numbers[-1])
             raise
         stack_idx = self._count_frame(number)
+        if self._emit_preview:
+            now = time.monotonic()
+            if (now - self._last_raw_preview_t) >= (1.0 / 24.0):
+                self._last_raw_preview_t = now
+                self._previewer.submit_frame(buf.copy(), stack_idx, valid_bits=self._valid_bits())
         pipeline.submit_frame(buf, stack_idx, self._frame_numbers[-1])
 
     def _count_frame(self, number: int | None) -> int:

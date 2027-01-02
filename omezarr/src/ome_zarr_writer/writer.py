@@ -144,6 +144,13 @@ class WriterSettings(BaseModel):
             "S1 to disk (requires use_gpu=True and keep_sensor_stream=False)"
         ),
     )
+    display_resample_during_acquisition: bool = Field(
+        default=False,
+        description=(
+            "Display resampled C1 planes during live-resample acquisitions instead of the real-time "
+            "raw sensor stream (off by default)"
+        ),
+    )
 
     @property
     def chunk_shape(self) -> UIVec3D:

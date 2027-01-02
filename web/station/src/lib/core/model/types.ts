@@ -428,6 +428,7 @@ export interface WriterSettings {
   compensate_rolling_shutter: boolean;
   apply_keystone: boolean;
   direct_gpu_resample: boolean;
+  display_resample_during_acquisition: boolean;
   downscale_type: DownscaleType;
   target_shard_gb: number;
 }
@@ -502,6 +503,7 @@ export interface WriterPatch {
   compensate_rolling_shutter?: boolean | null;
   apply_keystone?: boolean | null;
   direct_gpu_resample?: boolean | null;
+  display_resample_during_acquisition?: boolean | null;
   downscale_type?: DownscaleType | null;
   target_shard_gb?: number | null;
 }
