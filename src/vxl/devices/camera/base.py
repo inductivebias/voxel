@@ -30,7 +30,7 @@ from ome_zarr_writer.sizing import per_slot_bytes, slots_for_budget
 from ome_zarr_writer.writer import BatchMetrics
 from pydantic import BaseModel, ConfigDict
 from vxl_records import DatasetLocation, StorageSpec
-from vxl_records.tform import ACQUISITION_RECORD
+from vxl_records.tform import ACQUISITION_RECORD, CALIBRATION_RECORD
 from vxl_records.tform.acquisition import Prefilter, SensorToStore, acquisition_record
 from vxlib.dtype import Dtype
 from vxlib.schema import FrozenModel
@@ -209,6 +209,7 @@ class StackIdentity(FrozenModel):
     volume: str
     image_axes_to_stage: dict[str, str] | None = None
     dropped_frames_file: str | None = None
+    calibration_record: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -994,6 +995,11 @@ class CameraController(DeviceController["Camera"]):
             software=software_version(),
         )
         write_whole(record.target / ACQUISITION_RECORD, f"{json.dumps(content, indent=2)}\n")
+        if record.identity.calibration_record is not None:
+            write_whole(
+                record.target / CALIBRATION_RECORD,
+                f"{json.dumps(record.identity.calibration_record, indent=2)}\n",
+            )
 
     @describe(label="Release Writer")
     async def release_writer(self) -> None:
