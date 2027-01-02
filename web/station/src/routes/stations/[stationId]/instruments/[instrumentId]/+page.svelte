@@ -834,66 +834,7 @@
   </ol>
 {/snippet}
 
-<PageHeader items={[{ label: 'Run' }]}>
-  {#snippet trailing()}
-    <Button variant="outline" disabled={!canAddPosition} onclick={() => reportFailure(addAtCurrentPosition())}>
-      <Plus class="size-3.5" />
-      Position
-    </Button>
-    <Button
-      variant="outline"
-      disabled={!canAddPosition || instrument?.stage.z.position?.value == null || !instrument?.hal.continuous_scan}
-      onclick={() => reportFailure(addLine())}
-      title="Continuous encoder-paced sweep; the other axes remain stationary"
-    >
-      <Plus class="size-3.5" /> X-Scan
-    </Button>
-    <Button
-      variant="outline"
-      disabled={!canAddPosition ||
-        instrument?.stage.z.position?.value == null ||
-        instrument?.hal.continuous_scan?.axis !== 'x'}
-      onclick={() => reportFailure(addLine('xy_array'))}
-      title="Repeat X sweeps at successive Y positions, holding Z fixed"
-    >
-      <Plus class="size-3.5" /> XY-Scan
-    </Button>
-    <Button
-      variant="outline"
-      disabled={!canAddPosition ||
-        instrument?.stage.z.position?.value == null ||
-        instrument?.hal.continuous_scan?.axis !== 'x'}
-      onclick={() => reportFailure(addLine('xyz_array'))}
-      title="Repeat XY sweeps across stepped Z planes"
-    >
-      <Plus class="size-3.5" /> XYZ-Scan
-    </Button>
-    <Button
-      variant="outline"
-      disabled={!canAddPosition ||
-        instrument?.stage.z.position?.value == null ||
-        instrument?.hal.continuous_scan?.axis !== 'x'}
-      onclick={() => reportFailure(addCalibration())}
-      title="5-strip offset pattern (origin, +ΔY, +ΔZ, +ΔX, origin repeat) to solve stage-to-camera mapping"
-    >
-      <Plus class="size-3.5" /> Calibration
-    </Button>
-    <Button
-      variant="outline"
-      disabled={!canAddPosition ||
-        instrument?.stage.z.position?.value == null ||
-        instrument?.hal.continuous_scan?.axis !== 'x'}
-      onclick={() => reportFailure(addOverview())}
-      title="Fast 10 mm/s free-run XY overview sweep"
-    >
-      <Plus class="size-3.5" /> 2D overview
-    </Button>
-    <Button variant="outline" disabled={!canAddArea} onclick={() => reportFailure(addArea())}>
-      <Plus class="size-3.5" />
-      Area
-    </Button>
-  {/snippet}
-</PageHeader>
+<PageHeader items={[{ label: 'Run' }]} />
 
 <div class="page-body">
   <div class="flex min-w-0 flex-col gap-7">
@@ -923,6 +864,83 @@
       {#snippet trailing()}
         <span class="text-sm text-fg-muted tabular-nums">{selectedTaskIds.length} of {tasks.length} selected</span>
       {/snippet}
+      <div class="flex flex-col gap-1.5" role="group" aria-label="Add task">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="w-24 shrink-0 text-xs font-medium text-fg-muted">Scans</span>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!canAddPosition ||
+              instrument?.stage.z.position?.value == null ||
+              !instrument?.hal.continuous_scan}
+            onclick={() => reportFailure(addLine())}
+            title="Continuous encoder-paced sweep; the other axes remain stationary"
+          >
+            <Plus class="size-3.5" /> X-Scan
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!canAddPosition ||
+              instrument?.stage.z.position?.value == null ||
+              instrument?.hal.continuous_scan?.axis !== 'x'}
+            onclick={() => reportFailure(addLine('xy_array'))}
+            title="Repeat X sweeps at successive Y positions, holding Z fixed"
+          >
+            <Plus class="size-3.5" /> XY-Scan
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!canAddPosition ||
+              instrument?.stage.z.position?.value == null ||
+              instrument?.hal.continuous_scan?.axis !== 'x'}
+            onclick={() => reportFailure(addLine('xyz_array'))}
+            title="Repeat XY sweeps across stepped Z planes"
+          >
+            <Plus class="size-3.5" /> XYZ-Scan
+          </Button>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="w-24 shrink-0 text-xs font-medium text-fg-muted">Stepped</span>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!canAddPosition}
+            onclick={() => reportFailure(addAtCurrentPosition())}
+          >
+            <Plus class="size-3.5" /> Position
+          </Button>
+          <Button size="sm" variant="outline" disabled={!canAddArea} onclick={() => reportFailure(addArea())}>
+            <Plus class="size-3.5" /> Area
+          </Button>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="w-24 shrink-0 text-xs font-medium text-fg-muted">Survey &amp; Cal</span>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!canAddPosition ||
+              instrument?.stage.z.position?.value == null ||
+              instrument?.hal.continuous_scan?.axis !== 'x'}
+            onclick={() => reportFailure(addOverview())}
+            title="Fast 10 mm/s free-run XY overview sweep"
+          >
+            <Plus class="size-3.5" /> 2D overview
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!canAddPosition ||
+              instrument?.stage.z.position?.value == null ||
+              instrument?.hal.continuous_scan?.axis !== 'x'}
+            onclick={() => reportFailure(addCalibration())}
+            title="5-strip offset pattern (origin, +ΔY, +ΔZ, +ΔX, origin repeat) to solve stage-to-camera mapping"
+          >
+            <Plus class="size-3.5" /> Calibration
+          </Button>
+        </div>
+      </div>
       {#if tasks.length}
         <Sortable.Root
           items={tasks}
